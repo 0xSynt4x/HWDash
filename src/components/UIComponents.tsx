@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import type { LucideIcon } from 'lucide-react';
 
 interface PanelProps {
@@ -109,24 +109,38 @@ export const BarGraph: React.FC<BarGraphProps> = ({ load = 0 }) => {
   useEffect(() => {
     setHistory((prev) => [...prev.slice(1), load]);
   }, [load]);
+
+  // 🔴 缓存渲染用的数组,避免每次父组件重渲染都重建 30 个 div。
+  //
+  //   这个组件挂在 CPU/GPU 卡片里,父组件每 500ms 至少渲染两次
+  //   (hwData 变化 + 自己的 setHistory)⇒ 每秒重建 60 次 × 30 个 div。
+  //   而且 div 上有 transition-all,重建 DOM 会让过渡动画重新开始 ——
+  //   缓存后只有 history 真变了才重建,视觉更稳(不是更花)。
+  const bars = useMemo(
+    () =>
+      history.map((h, i) => ({
+        h,
+        opacity: Math.max(0.3, (i + 1) / history.length),
+        isLast: i === history.length - 1,
+      })),
+    [history]
+  );
+
   return (
     <div className="flex items-end justify-between h-7 px-1 pt-1 gap-[2px]">
-      {history.map((h, i) => {
-        const opacity = Math.max(0.3, (i + 1) / history.length);
-        return (
-          <div key={i} className="w-full bg-[var(--border-color)]/30 rounded-t-sm relative" style={{ height: '100%' }}>
-            <div
-              className="absolute bottom-0 w-full rounded-t-sm transition-all duration-300"
-              style={{
-                height: `${Math.max(2, h)}%`,
-                backgroundColor: 'var(--accent)',
-                opacity,
-                boxShadow: i === history.length - 1 ? '0 0 8px var(--accent-glow)' : 'none',
-              }}
-            />
-          </div>
-        );
-      })}
+      {bars.map((b, i) => (
+        <div key={i} className="w-full bg-[var(--border-color)]/30 rounded-t-sm relative" style={{ height: '100%' }}>
+          <div
+            className="absolute bottom-0 w-full rounded-t-sm transition-all duration-300"
+            style={{
+              height: `${Math.max(2, b.h)}%`,
+              backgroundColor: 'var(--accent)',
+              opacity: b.opacity,
+              boxShadow: b.isLast ? '0 0 8px var(--accent-glow)' : 'none',
+            }}
+          />
+        </div>
+      ))}
     </div>
   );
 };
@@ -157,15 +171,26 @@ export const DynamicLineGraph: React.FC<DynamicLineGraphProps> = ({
 
   const maxValues = { cpu: 150, gpu: 350, fps: 144 };
 
-  const createPath = (key: 'cpu' | 'gpu' | 'fps') => {
-    return history
-      .map((data, i) => {
-        const x = (i / (history.length - 1)) * 100;
-        const y = 100 - (Math.min(data[key], maxValues[key]) / maxValues[key]) * 100;
-        return `${x},${y}`;
-      })
-      .join(' ');
-  };
+  // 🔴 path 用 useMemo 缓存。
+  //
+  //   原来 createPath 每次渲染都要跑一遍:60 个点 × 3 条线 = 180 个模板字符串,
+  //   再 join 成大字符串。而这个组件每 500ms 至少渲染两次
+  //   (一次来自父组件的 hwData 变化,一次来自自己的 setHistory)。
+  //   也就是说每秒要白白重建 6 次 × 180 个字符串 —— 纯浪费。
+  //
+  //   useMemo 只在 history 真的变了才重算 —— 渲染次数和视觉完全不变。
+  const paths = useMemo(() => {
+    const build = (key: 'cpu' | 'gpu' | 'fps') =>
+      history
+        .map((data, i) => {
+          const x = (i / (history.length - 1)) * 100;
+          const y = 100 - (Math.min(data[key], maxValues[key]) / maxValues[key]) * 100;
+          return `${x},${y}`;
+        })
+        .join(' ');
+
+    return { cpu: build('cpu'), gpu: build('gpu'), fps: build('fps') };
+  }, [history]);
 
   return (
     <div className="relative w-full h-full">
@@ -186,9 +211,9 @@ export const DynamicLineGraph: React.FC<DynamicLineGraphProps> = ({
       </svg>
 
       <svg className="absolute inset-0 w-full h-full" preserveAspectRatio="none" viewBox="0 0 100 100">
-        <polyline points={createPath('cpu')} fill="none" stroke="var(--chart-cpu)" strokeWidth="1.5" opacity="0.9" />
-        <polyline points={createPath('gpu')} fill="none" stroke="var(--chart-gpu)" strokeWidth="1.5" opacity="0.9" />
-        <polyline points={createPath('fps')} fill="none" stroke="var(--chart-fps)" strokeWidth="1.5" opacity="0.9" />
+        <polyline points={paths.cpu} fill="none" stroke="var(--chart-cpu)" strokeWidth="1.5" opacity="0.9" />
+        <polyline points={paths.gpu} fill="none" stroke="var(--chart-gpu)" strokeWidth="1.5" opacity="0.9" />
+        <polyline points={paths.fps} fill="none" stroke="var(--chart-fps)" strokeWidth="1.5" opacity="0.9" />
       </svg>
     </div>
   );

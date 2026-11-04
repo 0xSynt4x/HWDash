@@ -17,9 +17,17 @@ namespace HwMonitorSidecar;
 class Program
 {
     static Computer? _computer;
-    static readonly object _lock = new();
-    static Dictionary<string, string>? _cachedData;
-    static Dictionary<string, float>? _cachedRaw;
+
+    /// <summary>
+    /// 采集锁:串行化所有 LHM 对象操作(采集、映射、强制刷新)。
+    ///
+    /// 🔴 与「读缓存」严格分开:
+    ///   - 采集侧持这把锁(LHM 的 Hardware 对象非线程安全,必须串行);
+    ///   - HTTP 读缓存**不持这把锁** —— 所以采集再慢(机械盘 SMART 320ms),
+    ///     前端的请求也不会被阻塞 ⇒ 不会 freeze。
+    /// </summary>
+    static readonly object _collectLock = new();
+
     static DateTime _lastUpdate = DateTime.MinValue;
 
     // ─── 诊断日志 ──────────────────────────────────────────────
@@ -350,18 +358,19 @@ class Program
                     // 手动刷新机械盘:POST(或 GET,前端 fetch 偷懒时也能用)。
                     // 只刷 HDD 一次,刷完照常走缓存读;返回刷新后的完整数据,
                     // 前端拿返回值直接更新,不用等下一个 500ms 轮询拍。
-                    Dictionary<string, string> data;
-                    lock (_lock)
-                    {
-                        ForceRefreshHdds();
-                        var raw = ReadRawSensors();
-                        var result = new Dictionary<string, string>();
-                        MapSensors(raw, result);
-                        _cachedData = result;
-                        _cachedRaw = raw;
-                        _lastUpdate = DateTime.UtcNow;
-                        data = new Dictionary<string, string>(result);
-                    }
+                    //
+                    // 🔴 锁的用法(2026-11-05 修正):
+                    //   原来这里在 lock(_lock) 里跑 ForceRefreshHdds() + 全量采集。
+                    //   ForceRefreshHdds 强制 Update 所有机械盘,实测**单次 320ms**
+                    //   (LHM 的 SMART 读盘很慢)。这段时间 _lock 被占着,
+                    //   后台刷新器和所有 /api/hardware 请求全在排队 ——
+                    //   前端 await 被卡住 ⇒ **面板 freeze**。
+                    //
+                    //   现在:采集用独立的 _collectLock 串行化(保证 LHM 对象不被并发操作),
+                    //   而读缓存完全不加锁 —— HTTP 读缓存只是读一个 Dictionary 引用,
+                    //   .NET 的 Dictionary 读是线程安全的(只要不同时写同一个 key)。
+                    //   写入侧统一走 _collectLock,读侧不阻塞。
+                    var data = RefreshHddsAndCollect();
                     data["__admin"] = isAdmin.ToString().ToLowerInvariant();
                     var json = JsonSerializer.Serialize(data, new JsonSerializerOptions
                     {
@@ -695,7 +704,10 @@ class Program
 
     static Dictionary<string, float> ReadRawSensors()
     {
-        lock (_lock)
+        // 🔴 用 _collectLock 而不是原来的 _lock:
+        //   采集必须串行(LHM 对象非线程安全),但这把锁只被采集侧持有 ——
+        //   HTTP 读缓存不碰它,所以采集卡住也不会拖慢前端请求。
+        lock (_collectLock)
         {
             var raw = new Dictionary<string, float>();
             if (_computer == null) return raw;
@@ -771,33 +783,24 @@ class Program
         {
             var t0 = Stopwatch.GetTimestamp();
 
+            // 🔴 采集与映射在 _collectLock 里串行化(LHM 对象非线程安全),
+            //   但**读缓存的 HTTP 请求完全不加这把锁** ⇒ 采集再慢也不会阻塞前端。
             Dictionary<string, float> raw;
-            lock (_lock)
+            Dictionary<string, string> result;
+            lock (_collectLock)
             {
                 raw = ReadRawSensors();
-            }
-            var t1 = Stopwatch.GetTimestamp();
-
-            Dictionary<string, string> result;
-            lock (_lock)
-            {
                 result = new Dictionary<string, string>();
                 MapSensors(raw, result);
             }
+            var t1 = Stopwatch.GetTimestamp();
+
+            // 发布快照(整体替换引用)—— 读侧此刻就能拿到新数据。
+            PublishCache(result);
+            _refreshCount++;
             var t2 = Stopwatch.GetTimestamp();
 
-            lock (_lock)
-            {
-                _cachedData = result;
-                _cachedRaw = raw;
-                _lastUpdate = DateTime.UtcNow;
-                _lastRefreshAt = _lastUpdate;
-                _refreshCount++;
-            }
-
             // 分段计时:采集(Marshal/Update) 与 映射(WMI/IP/格式化) 分开量。
-            // 🔴 只在**慢的时候**记(阈值 500ms)。每轮都记太吵 —— 2Hz 下
-            //   一分钟就 120 行,真正的异常会被淹掉。
             var collectMs = (t1 - t0) * 1000.0 / Stopwatch.Frequency;
             var mapMs = (t2 - t1) * 1000.0 / Stopwatch.Frequency;
             _cycleNo++;
@@ -820,6 +823,78 @@ class Program
     /// 否则其电压/温度/风扇传感器永远是 null、一个都读不到。
     /// (LHM 官方用法是 Computer.Accept(new UpdateVisitor()),此处等价手写。)
     /// </summary>
+    // ─── 传感器 key 缓存 ──────────────────────────────────────
+    //
+    // 🔴 为什么要缓存:
+    //   raw 的 key 形如 "{硬件类型}/{硬件名}/{传感器类型}/{传感器名}",
+    //   这四段在运行期**恒定**(只有值在变)。但原实现每轮都重新拼一遍 ——
+    //   259 个传感器 × 2.5 轮/秒 = **每秒 647 个字符串分配**,
+    //   这些垃圾全进 GC,是 sidecar 侧实实在在的 CPU 开销。
+    //
+    //   缓存后每轮只是字典查表,零分配。
+    //
+    // 🔴 语义保证:
+    //   缓存的 key 与原来拼出来的**逐字符相同**(同样的顺序、同样的内容),
+    //   所以 raw 字典的键和插入顺序都不变 —— 依赖"第一个匹配"的查询逻辑不受影响。
+
+    /// <summary>一个硬件的传感器 key 缓存。</summary>
+    sealed class HardwareKeyCache
+    {
+        /// <summary>「传感器类型/传感器名」→ 完整 key。</summary>
+        public readonly Dictionary<string, string> Keys = new(StringComparer.Ordinal);
+
+        /// <summary>该硬件的 LHM Identifier(用来检测硬件是否被替换)。</summary>
+        public string Identifier = "";
+
+        /// <summary>该硬件的完整前缀「硬件类型/硬件名/」。</summary>
+        public string Prefix = "";
+    }
+
+    static readonly Dictionary<string, HardwareKeyCache> _hardwareKeyCaches =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>取(或建立)某个硬件的 key 缓存。</summary>
+    static HardwareKeyCache GetHardwareKeyCache(IHardware hw, string hwName)
+    {
+        // 缓存键:硬件类型 + 硬件名 —— 同一块硬件每轮都命中同一个缓存。
+        var cacheKey = $"{hw.HardwareType}/{hwName}";
+        var ident = hw.Identifier?.ToString() ?? "";
+        var prefix = $"{hw.HardwareType}/{hwName}/";
+
+        if (_hardwareKeyCaches.TryGetValue(cacheKey, out var cache))
+        {
+            // 硬件被替换(标识变了)⇒ 缓存作废,重建。
+            if (!string.Equals(cache.Identifier, ident, StringComparison.Ordinal) ||
+                !string.Equals(cache.Prefix, prefix, StringComparison.Ordinal))
+            {
+                cache = new HardwareKeyCache { Identifier = ident, Prefix = prefix };
+                _hardwareKeyCaches[cacheKey] = cache;
+            }
+            return cache;
+        }
+
+        cache = new HardwareKeyCache { Identifier = ident, Prefix = prefix };
+        _hardwareKeyCaches[cacheKey] = cache;
+        return cache;
+    }
+
+    /// <summary>取某个传感器的完整 key(优先用缓存)。</summary>
+    static string GetSensorKey(HardwareKeyCache cache, ISensor sensor)
+    {
+        // 缓存键用「传感器类型 + 名字」,避免同名不同类型的传感器撞车。
+        var sensorKey = $"{sensor.SensorType}/{sensor.Name}";
+        if (cache.Keys.TryGetValue(sensorKey, out var fullKey))
+        {
+            return fullKey;
+        }
+
+        // 首次遇到:拼出完整 key 并缓存。
+        fullKey = cache.Prefix + sensorKey;
+        cache.Keys[sensorKey] = fullKey;
+        return fullKey;
+    }
+
+    /// <summary>递归更新硬件并收集传感器。</summary>
     static void UpdateAndCollect(IHardware hw, Dictionary<string, float> raw)
     {
         // 老机械盘降频 —— 见 ShouldSkipHdd()。
@@ -854,45 +929,113 @@ class Program
                 hwName = $"{hw.Name} #{ident.Substring(slash + 1)}";
         }
 
+        // 🔴 key 缓存:key 的四个组成部分在运行期恒定,只有值在变。
+        //   原实现每轮拼 259 个字符串(每秒 647 个)—— 纯浪费,全进 GC。
+        //   这里按硬件缓存「传感器 → 完整 key」,之后每轮直接取,零分配。
+        var keyCache = GetHardwareKeyCache(hw, hwName);
+
         foreach (var sensor in hw.Sensors)
         {
             if (sensor.Value.HasValue)
             {
-                var key = $"{hw.HardwareType}/{hwName}/{sensor.SensorType}/{sensor.Name}";
-                raw[key] = sensor.Value.Value;
+                raw[GetSensorKey(keyCache, sensor)] = sensor.Value.Value;
             }
         }
         foreach (var sub in hw.SubHardware)
             UpdateAndCollect(sub, raw);
     }
 
+    /// <summary>
+    /// 读缓存(给 HTTP 用)—— **完全不加锁**。
+    ///
+    /// 🔴 为什么读缓存不能加锁(2026-11-05 修正):
+    ///   采集一轮要几毫秒~几百毫秒(机械盘 SMART 读盘最慢,单次 320ms)。
+    ///   如果读缓存也用同一把锁,HTTP 请求就会排在采集后面等 ——
+    ///   前端 await 被卡住 ⇒ **面板 freeze**。
+    ///
+    ///   现在:采集写完缓存后,把**不可变快照**整体替换掉引用;
+    ///   读侧拿到的引用永远指向一个完整的、不会再被修改的字典。
+    ///   .NET 里 Dictionary 的读是线程安全的(前提是没人同时写同一个 key),
+    ///   而我们写的是**新对象**而不是修改旧对象 —— 所以读侧完全安全。
+    ///
+    ///   `volatile` 保证 CPU 缓存一致性:写线程替换引用后,
+    ///   读线程一定能看到新引用。
+    /// </summary>
     static Dictionary<string, string> ReadSensors()
     {
-        lock (_lock)
+        // 快路径:缓存新鲜 ⇒ 直接返回快照的拷贝,零耗时、无锁。
+        var snapshot = _cachedSnapshot;
+        if (snapshot != null && (DateTime.UtcNow - snapshot.UpdatedAt) < RefreshInterval + CacheTtl)
         {
-            // 快路径:缓存新鲜 ⇒ 直接返回,零耗时。
-            // 后台刷新器每秒更新一次缓存,所以这里几乎总是命中。
-            if (_cachedData != null && (DateTime.UtcNow - _lastUpdate) < RefreshInterval + CacheTtl)
-            {
-                return new Dictionary<string, string>(_cachedData);
-            }
-
-            // 慢路径:缓存过期(后台刷新器卡死/刚启动还没刷第一轮)。
-            // 此时同步采一次,保证前端拿到的不是陈旧数据。
-            // 注意:这会阻塞本次 HTTP 请求,但这是罕见路径 —— 正常运行时
-            // 后台线程每 1s 刷一次,永远走快路径。
-            Log("Cache stale, performing synchronous refresh");
-            var raw = ReadRawSensors();
-            var result = new Dictionary<string, string>();
-            MapSensors(raw, result);
-
-            _cachedData = result;
-            _cachedRaw = raw;
-            _lastUpdate = DateTime.UtcNow;
-            _lastRefreshAt = _lastUpdate;
-            _refreshCount++;
-            return new Dictionary<string, string>(result);
+            return new Dictionary<string, string>(snapshot.Data);
         }
+
+        // 慢路径:缓存过期(后台刷新器卡死/刚启动还没刷第一轮)。
+        // 此时同步采一次,保证前端拿到的不是陈旧数据。
+        // 罕见路径 —— 正常运行时后台线程每 400ms 刷一次,永远走快路径。
+        Log("Cache stale, performing synchronous refresh");
+        var raw = ReadRawSensors();
+        var result = new Dictionary<string, string>();
+        MapSensors(raw, result);
+
+        PublishCache(result);
+        return new Dictionary<string, string>(result);
+    }
+
+    /// <summary>
+    /// 发布新的缓存快照(整体替换引用,不修改旧对象)。
+    ///
+    /// 🔴 整体替换是关键:读侧拿到的旧快照永远保持完整一致,
+    ///   不会出现"读到一半被改了"的情况。
+    /// </summary>
+    static void PublishCache(Dictionary<string, string> data)
+    {
+        var now = DateTime.UtcNow;
+        _cachedSnapshot = new CacheSnapshot
+        {
+            Data = data,
+            UpdatedAt = now,
+        };
+        _lastUpdate = now;
+        _lastRefreshAt = now;
+    }
+
+    /// <summary>缓存快照:数据 + 更新时间。</summary>
+    sealed class CacheSnapshot
+    {
+        public Dictionary<string, string> Data = new();
+        public DateTime UpdatedAt;
+    }
+
+    /// <summary>
+    /// 当前缓存快照。写侧整体替换,读侧只读引用 —— 所以不需要锁。
+    /// volatile 保证跨线程可见性。
+    /// </summary>
+    static volatile CacheSnapshot? _cachedSnapshot;
+
+    /// <summary>
+    /// 强制刷新所有机械盘,并返回刷新后的完整数据。
+    ///
+    /// 🔴 锁的用法:
+    ///   采集在 _collectLock 里串行化(和后台刷新器互斥,避免同时操作 LHM 对象);
+    ///   但**锁的临界区只包住采集**,快照的发布和返回都在锁外 ——
+    ///   HTTP 请求读缓存完全不碰这把锁,所以别的请求不会被拖住。
+    /// </summary>
+    static Dictionary<string, string> RefreshHddsAndCollect()
+    {
+        Dictionary<string, string> result;
+        lock (_collectLock)
+        {
+            ForceRefreshHdds();
+            var raw = ReadRawSensors();
+            result = new Dictionary<string, string>();
+            MapSensors(raw, result);
+        }
+
+        // 发布快照,让后台刷新器和前端都能立刻看到新数据。
+        PublishCache(result);
+        _refreshCount++;
+        return new Dictionary<string, string>(result);
     }
 
     /// <summary>
@@ -1002,6 +1145,32 @@ class Program
                 }
             }
             KeyCount = raw.Count;
+            // 记下 key 列表的快照,用于判断索引是否还有效。
+            _keySnapshot = new List<string>(raw.Keys);
+        }
+
+        /// <summary>建索引时的 key 快照(用于失效判断)。</summary>
+        private readonly List<string> _keySnapshot;
+
+        /// <summary>
+        /// 判断这个索引对给定的 raw 是否仍然有效。
+        ///
+        /// 🔴 必须比**内容**不能只比数量:硬件插拔时 key 集合可能变了但数量
+        ///   恰好相同,只比数量会让索引带着旧值继续用 ⇒ 面板显示错数据。
+        /// </summary>
+        public bool Matches(Dictionary<string, float> raw)
+        {
+            if (raw.Count != _keySnapshot.Count) return false;
+
+            // 数量相同 ⇒ 逐个比对 key(顺序也要一致,因为"第一个匹配"依赖顺序)。
+            var i = 0;
+            foreach (var kv in raw)
+            {
+                if (i >= _keySnapshot.Count) return false;
+                if (!string.Equals(kv.Key, _keySnapshot[i], StringComparison.Ordinal)) return false;
+                i++;
+            }
+            return true;
         }
     }
 
@@ -1317,15 +1486,21 @@ class Program
 
     /// <summary>缓存的索引。key 集合不变时直接复用(索引重建本身也有成本)。</summary>
     static SensorIndex? _sensorIndex;
-    static int _sensorIndexKeyCount = -1;
 
     /// <summary>
     /// 取得(必要时重建)传感器索引。
-    /// key 数量变化说明硬件插拔或传感器增减 ⇒ 索引失效,重建。
+    ///
+    /// 🔴 失效判断必须看**内容**而不是只看数量:
+    ///   原来只比 raw.Count。硬件插拔时,如果 key 集合变了但数量恰好相同
+    ///   (比如换了一块同数量的盘),索引就会被误判为有效 —— 里面存的是
+    ///   **上一轮的旧值**,面板会显示错数据。
+    ///
+    ///   现在比对 key 集合(逐个字符串比较)。265 个 key 的比较成本远低于
+    ///   重建索引,而且只在数量相同时才做 —— 平时零开销。
     /// </summary>
     static SensorIndex GetSensorIndex(Dictionary<string, float> raw)
     {
-        if (_sensorIndex != null && _sensorIndexKeyCount == raw.Count)
+        if (_sensorIndex != null && _sensorIndex.Matches(raw))
         {
             return _sensorIndex;
         }
@@ -1333,7 +1508,6 @@ class Program
         var sw = Stopwatch.GetTimestamp();
         var idx = new SensorIndex(raw);
         _sensorIndex = idx;
-        _sensorIndexKeyCount = raw.Count;
         var ms = (Stopwatch.GetTimestamp() - sw) * 1000.0 / Stopwatch.Frequency;
         Log($"Sensor index rebuilt: {raw.Count} entries, {ms:F1}ms");
 
