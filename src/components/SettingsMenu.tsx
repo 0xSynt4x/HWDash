@@ -75,7 +75,7 @@ const Dropdown: React.FC<DropdownProps> = ({ value, options, onChange }) => {
         />
       </button>
       {open && (
-        <div className="absolute left-0 right-0 mt-1 z-[110] bg-[var(--bg-panel)] border border-[var(--border-color)] rounded shadow-lg backdrop-blur-md max-h-[180px] overflow-y-auto">
+        <div className="absolute left-0 right-0 mt-1 z-[110] bg-[var(--bg-panel)] border border-[var(--border-color)] rounded shadow-lg max-h-[180px] overflow-y-auto">
           {options.map((o) => {
             const active = o.value === value;
             return (
@@ -153,7 +153,7 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ x, y, onClose, setti
 
   return (
     <div
-      className="fixed z-[100] bg-[var(--bg-panel)] border border-[var(--border-color)] rounded-md shadow-2xl py-2 px-3 font-mono text-[13px] backdrop-blur-md flex flex-col gap-2 w-[200px]"
+      className="fixed z-[100] bg-[var(--bg-panel)] border border-[var(--border-color)] rounded-md shadow-2xl py-2 px-3 font-mono text-[13px] flex flex-col gap-2 w-[200px]"
       style={{ top: safeY, left: safeX }}
       onClick={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.stopPropagation()}

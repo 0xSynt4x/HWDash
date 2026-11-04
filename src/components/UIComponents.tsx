@@ -8,7 +8,7 @@ interface PanelProps {
 
 export const Panel: React.FC<PanelProps> = ({ children, className = '' }) => (
   <div
-    className={`flex flex-col mb-1 bg-[var(--glass-bg)] backdrop-blur-md border border-[var(--glass-border)] rounded-md p-1.5 shadow-[var(--shadow-sm)] hover:shadow-[var(--shadow-md)] hover:border-[var(--border-hover)] transition-all duration-300 ${className}`}
+    className={`flex flex-col mb-1 bg-[var(--glass-bg)] border border-[var(--glass-border)] rounded-md p-1.5 shadow-[var(--shadow-sm)] hover:shadow-[var(--shadow-md)] hover:border-[var(--border-hover)] transition-all duration-300 ${className}`}
   >
     {children}
   </div>

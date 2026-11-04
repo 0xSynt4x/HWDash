@@ -4,29 +4,40 @@ const GlobalStyles = React.memo(() => (
   <style>{`
     @keyframes we-spin { 100% { transform: rotate(360deg); } }
     @keyframes we-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-4px); } }
-    @keyframes we-rain { 
-      0% { transform: translateY(-4px) translateX(2px); opacity: 0; } 
-      20% { opacity: 1; } 
-      80% { opacity: 1; } 
-      100% { transform: translateY(12px) translateX(-6px); opacity: 0; } 
+    @keyframes we-rain {
+      0% { transform: translateY(-4px) translateX(2px); opacity: 0; }
+      20% { opacity: 1; }
+      80% { opacity: 1; }
+      100% { transform: translateY(12px) translateX(-6px); opacity: 0; }
     }
-    @keyframes we-snow { 
-      0% { transform: translateY(-4px) rotate(0deg); opacity: 0; } 
-      20% { opacity: 1; } 
-      80% { opacity: 1; } 
-      100% { transform: translateY(12px) rotate(180deg); opacity: 0; } 
+    @keyframes we-snow {
+      0% { transform: translateY(-4px) rotate(0deg); opacity: 0; }
+      20% { opacity: 1; }
+      80% { opacity: 1; }
+      100% { transform: translateY(12px) rotate(180deg); opacity: 0; }
     }
-    @keyframes we-flash { 
-      0%, 40%, 60%, 100% { opacity: 1; filter: drop-shadow(0 0 0px transparent); } 
-      50% { opacity: 0; filter: drop-shadow(0 0 8px currentColor); transform: scale(1.05); } 
+    @keyframes we-flash {
+      0%, 40%, 60%, 100% { opacity: 1; filter: drop-shadow(0 0 0px transparent); }
+      50% { opacity: 0; filter: drop-shadow(0 0 8px currentColor); transform: scale(1.05); }
     }
-    @keyframes we-drift { 
-      0%, 100% { transform: translateX(0); } 
-      50% { transform: translateX(6px); } 
+    @keyframes we-drift {
+      0%, 100% { transform: translateX(0); }
+      50% { transform: translateX(6px); }
     }
-    .we-spin-anim { transform-origin: center; animation: we-spin 8s linear infinite; }
-    .we-float-anim { animation: we-float 4s ease-in-out infinite; }
-    .we-flash-anim { transform-origin: center; animation: we-flash 3s infinite; }
+    /* 🔴 默认全部静止 —— 无限循环动画会让 WebView2 合成器永不休眠,
+       GPU 进程持续空转(实测累计烧了 8933 秒)。改成鼠标悬停才播。 */
+    .we-spin-anim { transform-origin: center; }
+    .we-float-anim { }
+    .we-flash-anim { transform-origin: center; }
+
+    /* 悬停时才激活动画:给父容器加 .we-hover 才生效,
+       避免污染页面上其它同名的工具类。 */
+    .we-hover:hover .we-spin-anim { animation: we-spin 8s linear infinite; }
+    .we-hover:hover .we-float-anim { animation: we-float 4s ease-in-out infinite; }
+    .we-hover:hover .we-flash-anim { animation: we-flash 3s infinite; }
+    .we-hover:hover [style*="we-rain"]  { animation: we-rain 1s linear infinite; }
+    .we-hover:hover [style*="we-snow"]  { animation: we-snow 2s linear infinite; }
+    .we-hover:hover [style*="we-drift"] { animation: we-drift 4s ease-in-out infinite; }
   `}</style>
 ));
 
@@ -135,7 +146,11 @@ export const AnimatedWeather: React.FC<AnimatedWeatherProps> = ({ icon, classNam
     <>
       <GlobalStyles />
       {/* 容器保持 1em 大小不影响外部排版，内部 SVG 使用 transform 放大并允许溢出可见 */}
-      <div className={`flex items-center justify-center ${className || ''}`} style={{ width: '1em', height: '1em' }}>
+      <div
+        className={`we-hover flex items-center justify-center ${className || ''}`}
+        style={{ width: '1em', height: '1em' }}
+        title="悬停查看动画"
+      >
         <div className="flex items-center justify-center w-full h-full" style={{ transform: 'scale(1.8)' }}>
           <IconComponent className="w-full h-full overflow-visible" />
         </div>

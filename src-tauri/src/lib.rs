@@ -21,6 +21,44 @@ const WEATHER_TTL: Duration = Duration::from_secs(60);
 /// Sidecar 子进程句柄(仅 Windows)
 static SIDECAR_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
 
+/// 共享的 HTTP 客户端。
+///
+/// 🔴 为什么必须复用(而不是每次请求新建):
+///   reqwest::Client 内部持有连接池,新建一个 Client 会连 TLS/TCP 连接池一起新建、
+///   旧的丢弃。面板 2Hz 轮询 ⇒ 每秒建 2 个连接池 ⇒ 连接反复建立/断开
+///   (TIME_WAIT 堆积)+ 每次分配缓冲池。复用同一个 Client 后连接保持长连,
+///   侧车响应从"每次握手"变成"复用 socket"。
+///
+/// 用 OnceLock 做懒初始化:第一次用时创建,之后永久复用。
+static HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+/// 硬件数据请求的超时。
+///
+/// 🔴 为什么不能太长:
+///   sidecar 启动要 ~7 秒(LHM 打开 3.7s + WMI 预热 1.5s + 传感器预热),
+///   这期间前端一直在轮询。超时长 ⇒ 每个请求都干等 ⇒ 前端 await 被挂住
+///   ⇒ React 渲染停摆 ⇒ **面板 freeze**。
+///
+///   所以:连接失败要**快速失败**(sidecar 没起来时直接报错,不等满超时),
+///   只有"已连上但响应慢"才需要较长的超时。
+const HARDWARE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 拿到共享的 HTTP 客户端。
+fn http_client(timeout: Duration) -> &'static reqwest::Client {
+    HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(timeout)
+            .pool_max_idle_per_host(2)
+            // 连接超时单独设短一点:sidecar 没起来时连接会被立刻拒绝
+            // (connection refused),不会真的等满 connect_timeout。
+            .connect_timeout(Duration::from_millis(500))
+            .build()
+            // 建不出客户端是极端情况(证书库损坏等),退回一个默认客户端,
+            // 让真正的错误在 send() 时以更明确的形式报出来。
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 struct WeatherEntry {
     key: (String, String),
     fetched_at: std::time::Instant,
@@ -133,7 +171,10 @@ fn spawn_sidecar_once(exe: &std::path::Path, attempt: u32) -> Result<std::proces
         .arg(format!("--parent-pid={}", std::process::id()))
         .creation_flags(0x08000000) // CREATE_NO_WINDOW
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        // 🔴 stderr 以前是 Stdio::null() —— sidecar 所有诊断信息(启动失败、
+        //    传感器读不到、慢操作埋点、异常堆栈)全被丢掉,一旦出问题毫无线索。
+        //    现在转存到 exe 同目录的 hwdash-sidecar.err.log。
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("Failed to spawn sidecar: {e}"))?;
 
@@ -141,7 +182,7 @@ fn spawn_sidecar_once(exe: &std::path::Path, attempt: u32) -> Result<std::proces
     let mut child = std::process::Command::new(exe)
         .arg(format!("--parent-pid={}", std::process::id()))
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("Failed to spawn sidecar: {e}"))?;
 
@@ -149,6 +190,55 @@ fn spawn_sidecar_once(exe: &std::path::Path, attempt: u32) -> Result<std::proces
         .stdout
         .take()
         .ok_or_else(|| "sidecar stdout pipe unavailable".to_string())?;
+
+    // stderr 也要一直读到进程结束 —— 读端提前关闭的话,sidecar 再往 stderr 写
+    // 会拿到 EPIPE,同样可能把 sidecar 卡死。
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "sidecar stderr pipe unavailable".to_string())?;
+
+    // stderr 转存到日志文件:sidecar 自己也会写 hwdash-sidecar.log,
+    // 这个是 Rust 侧的兜底副本 —— 万一 sidecar 自己写不了文件,这里还有一份。
+    {
+        let log_path = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("hwdash-sidecar.err.log")));
+        if let Some(path) = log_path {
+            std::thread::spawn(move || {
+                use std::io::{BufRead, Write};
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path);
+                let mut out = match file {
+                    Ok(f) => f,
+                    Err(_) => {
+                        // 落不了盘就把 stderr 丢进本进程的控制台,总比全丢好。
+                        let reader = std::io::BufReader::new(stderr);
+                        for line in reader.lines().map_while(Result::ok) {
+                            eprintln!("[sidecar] {line}");
+                        }
+                        return;
+                    }
+                };
+                let reader = std::io::BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    let _ = writeln!(out, "{line}");
+                    let _ = out.flush();
+                }
+            });
+        } else {
+            // 拿不到 exe 路径就直接丢弃读端,让 sidecar 的 stderr 变成 null。
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                let reader = std::io::BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    eprintln!("[sidecar] {line}");
+                }
+            });
+        }
+    }
 
     // 后台线程持续读 sidecar 的 stdout:
     //   ① 读到 "READY" 就发信号,表示监听已就绪;
@@ -207,48 +297,48 @@ fn kill_sidecar() {
 
 // ─── Tauri 命令 ───────────────────────────────────────
 
+/// 慢请求阈值(毫秒):超过就记一条日志,用来定位 freeze。
+const SLOW_REQUEST_MS: u128 = 500;
+
+/// 记录一次请求耗时。慢请求才记,免得日志被正常请求刷屏。
+fn log_request_duration(label: &str, started: std::time::Instant) {
+    let ms = started.elapsed().as_millis();
+    if ms >= SLOW_REQUEST_MS {
+        eprintln!("[HWDash] SLOW {ms}ms: {label}");
+    }
+}
+
 #[tauri::command]
 async fn get_hardware_data() -> Result<HashMap<String, String>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let started = std::time::Instant::now();
+    let client = http_client(HARDWARE_TIMEOUT);
 
     match client.get(SIDECAR_URL).send().await {
         Ok(resp) => {
             let data: HashMap<String, String> =
                 resp.json().await.map_err(|e| format!("Sidecar JSON error: {e}"))?;
+            log_request_duration("get_hardware_data", started);
             Ok(data)
         }
         Err(e) => {
-            // 如果连接失败,可能是 sidecar 还没起来,尝试重连
-            if e.is_connect() {
-                // 等一小会儿再试一次
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                match client.get(SIDECAR_URL).send().await {
-                    Ok(resp) => {
-                        let data: HashMap<String, String> =
-                            resp.json().await.map_err(|e| format!("Sidecar JSON error: {e}"))?;
-                        return Ok(data);
-                    }
-                    Err(e2) => {
-                        return Err(format!(
-                            "Hardware monitor not available. Is the sidecar running? ({e2})"
-                        ));
-                    }
-                }
-            }
-            Err(format!("Hardware monitor error: {e}"))
+            // 🔴 连接失败就**立刻**返回,不要 sleep 后重试。
+            //
+            //   以前这里是「等 500ms 再试一次」,而 reqwest 的超时是 3~5 秒,
+            //   所以每次失败要拖 3.5~5.5 秒。前端 500ms 轮询一次,
+            //   sidecar 启动那 7 秒里会堆积十几个这样的请求,
+            //   每个返回都触发一次 React 重渲染 —— **面板看上去就是冻住了**。
+            //
+            //   现在:失败就失败,前端下一拍(500ms 后)自然会再试。
+            //   sidecar 起来后数据自动补上,不需要在这里等。
+            log_request_duration("get_hardware_data (error)", started);
+            Err(format!("Hardware monitor not available. Is the sidecar running? ({e})"))
         }
     }
 }
 
 #[tauri::command]
 async fn check_sidecar_status() -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = http_client(Duration::from_secs(2));
 
     match client
         .get("http://localhost:7453/health")
@@ -258,6 +348,88 @@ async fn check_sidecar_status() -> Result<String, String> {
         Ok(_) => Ok("Connected".to_string()),
         Err(e) => Err(format!("Sidecar not reachable: {e}")),
     }
+}
+
+/// 前端诊断日志的落盘路径。
+///
+/// 与 settings.json / window-state.json 同策略:exe 同目录,不写 AppData。
+fn diagnostic_log_path() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("hwdash-webview.log")))
+        .unwrap_or_else(|| std::path::PathBuf::from("hwdash-webview.log"))
+}
+
+/// 写一条前端诊断日志。
+///
+/// 🔴 面板 freeze 的时候后端日志看不到任何线索 —— 采集正常、接口正常,
+///    但界面就是不动。必须从 webview 这一侧记录,所以有这个命令。
+///
+/// 日志文件上限 2MB,超了从头覆盖(不留一堆碎片文件)。
+#[tauri::command]
+async fn write_diagnostic(level: String, message: String) -> Result<(), String> {
+    use std::io::Write;
+
+    let path = diagnostic_log_path();
+    let line = format!(
+        "[{}] [{}] {}\n",
+        chrono_like_timestamp(),
+        level,
+        message
+    );
+
+    // 同步文件写:每条一行、几百字节,量级完全不构成负担。
+    // 用 append 模式 + 打开时检查大小,避免频繁读文件判断。
+    let result = (|| -> std::io::Result<()> {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > 2 * 1024 * 1024 {
+                let _ = std::fs::write(&path, "");
+            }
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        f.write_all(line.as_bytes())?;
+        f.flush()?;
+        Ok(())
+    })();
+
+    result.map_err(|e| e.to_string())
+}
+
+/// 生成 `YYYY-MM-DD HH:mm:ss.fff` 形式的时间戳(不引 chrono 依赖)。
+fn chrono_like_timestamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs();
+    let millis = now.subsec_millis();
+    let days = secs / 86400;
+    let tod = secs % 86400;
+
+    // 民用日期转换(Howard Hinnant 算法)
+    let z = days as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = if m <= 2 { y + 1 } else { y };
+
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        y,
+        m,
+        d,
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60,
+        millis
+    )
 }
 
 /// 手动刷新机械盘(HDD)后返回最新完整数据。
@@ -270,10 +442,8 @@ async fn check_sidecar_status() -> Result<String, String> {
 /// webview 里 fetch localhost:7453 会被直接拦掉(双击没反应就是这么来的)。
 #[tauri::command]
 async fn refresh_hdds() -> Result<HashMap<String, String>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let started = std::time::Instant::now();
+    let client = http_client(Duration::from_secs(20));
 
     let resp = client
         .get("http://localhost:7453/api/hdd-refresh")
@@ -281,9 +451,14 @@ async fn refresh_hdds() -> Result<HashMap<String, String>, String> {
         .await
         .map_err(|e| format!("HDD refresh request failed: {e}"))?;
 
-    resp.json::<HashMap<String, String>>()
+    let data = resp
+        .json::<HashMap<String, String>>()
         .await
-        .map_err(|e| format!("HDD refresh JSON error: {e}"))
+        .map_err(|e| format!("HDD refresh JSON error: {e}"))?;
+
+    // 手动刷盘必然是慢操作(SMART 读盘),每次都记一笔,便于日后追查。
+    log_request_duration("refresh_hdds", started);
+    Ok(data)
 }
 
 /// 腾讯天气 weather_code -> 图标
@@ -503,6 +678,7 @@ pub fn run() {
             refresh_hdds,
             get_weather,
             show_main_window,
+            write_diagnostic,
             settings::read_settings,
             settings::write_settings,
             settings::settings_file_path,

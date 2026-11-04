@@ -18,3 +18,7 @@ hwmon-sidecar/obj/
 src-tauri/binaries/
 # 构建输出目录
 build-output/
+# 本地 AI 工作记忆与工具目录(不随仓库分发)
+.workbuddy-ai/
+.freebuff/
+.kilo/

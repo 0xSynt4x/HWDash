@@ -351,7 +351,7 @@ export default function App() {
       {/* 网卡选择右键菜单 */}
       {showNicMenu && (
         <div
-          className="fixed z-[100] bg-[var(--bg-panel)] border border-[var(--accent)] rounded shadow-lg py-1 font-mono text-[13px] backdrop-blur-md"
+          className="fixed z-[100] bg-[var(--bg-panel)] border border-[var(--accent)] rounded shadow-lg py-1 font-mono text-[13px]"
           style={{ top: menuPos.y, left: menuPos.x }}
           onClick={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.stopPropagation()}

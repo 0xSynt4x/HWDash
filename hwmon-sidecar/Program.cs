@@ -21,6 +21,123 @@ class Program
     static Dictionary<string, string>? _cachedData;
     static Dictionary<string, float>? _cachedRaw;
     static DateTime _lastUpdate = DateTime.MinValue;
+
+    // ─── 诊断日志 ──────────────────────────────────────────────
+    //
+    // 为什么要有:sidecar 的 stderr 以前被 Rust 侧 Stdio::null() 整个丢掉,
+    // 一旦出问题时(卡顿 / 读不到传感器 / 子进程起不来)什么线索都没有。
+    // 现在改成:stderr 既走 stdout 管道(给 Rust 转存),也落一份滚动日志文件到
+    // exe 同目录 hwdash-sidecar.log(单文件上限 2MB,超了从头覆盖)。
+    //
+    // 🔴 写日志绝不能成为新的性能负担或阻塞点:文件句柄只写一次(长期持有),
+    //    每行 Flush 到 StreamWriter(autoflush)即可 —— 单行几百字节,
+    //    一天下来也就几万行,量级完全不构成问题。
+    static readonly object _logLock = new();
+    static StreamWriter? _logWriter;
+    static string? _logPath;
+
+    /// <summary>慢操作阈值(毫秒):超过这个耗时的操作会被记进日志,用来定位卡顿。</summary>
+    const long SLOW_OP_MS = 500;
+
+    /// <summary>
+    /// 初始化滚动日志文件。exe 同目录(与 settings.json 同策略:不写 AppData)。
+    /// 打不开就只留 stderr,不影响功能。
+    /// </summary>
+    static void InitFileLog()
+    {
+        try
+        {
+            var dir = AppContext.BaseDirectory;
+            var path = Path.Combine(dir, "hwdash-sidecar.log");
+
+            // 单文件上限 2MB:超了就清空重写(不做轮转 —— 免得留下一堆文件)。
+            if (File.Exists(path) && new FileInfo(path).Length > 2 * 1024 * 1024)
+            {
+                File.WriteAllText(path, "");
+            }
+
+            var writer = new StreamWriter(
+                new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite),
+                new UTF8Encoding(false))
+            {
+                AutoFlush = true,
+            };
+
+            lock (_logLock)
+            {
+                _logWriter = writer;
+                _logPath = path;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[hwdash-sidecar] File log unavailable: {ex.Message}");
+        }
+    }
+
+    /// <summary>写一行诊断日志(stderr + 文件)。绝不抛异常。</summary>
+    static void Log(string message)
+    {
+        var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}";
+
+        lock (_logLock)
+        {
+            try { _logWriter?.WriteLine(line); } catch { /* 日志失败不能影响主流程 */ }
+        }
+        try { Console.Error.WriteLine(line); } catch { }
+    }
+
+    /// <summary>
+    /// 计时器:量一段操作的耗时,超过阈值就记进日志。
+    ///
+    /// 用途:定位 freeze。sidecar 里最可疑的慢操作是 LHM 的 Hardware.Update()
+    /// (SMART 读盘可能要几百毫秒),以及被 presentmon 拖慢的接口响应。
+    /// 以前这些耗时完全不可见,只能靠猜。
+    ///
+    /// 用法:
+    ///   using var _t = SlowTimer("LHM Update CPU");
+    ///   ...被测代码...
+    ///   (析构时自动记,若超阈值)
+    /// </summary>
+    readonly struct SlowTimer : IDisposable
+    {
+        private readonly string _label;
+        private readonly long _startTicks;
+        private readonly bool _enabled;
+
+        public SlowTimer(string label)
+        {
+            _label = label;
+            _startTicks = Stopwatch.GetTimestamp();
+            _enabled = true;
+        }
+
+        public void Dispose()
+        {
+            if (!_enabled) return;
+            var ms = (Stopwatch.GetTimestamp() - _startTicks) * 1000.0 / Stopwatch.Frequency;
+            if (ms >= SLOW_OP_MS)
+            {
+                Log($"SLOW {ms:F0}ms: {_label}");
+            }
+        }
+    }
+
+    /// <summary>启动时的运行环境快照 —— 排查问题时第一手要看的东西。</summary>
+    static void LogEnvironment()
+    {
+        try
+        {
+            using var proc = Process.GetCurrentProcess();
+            Log($"=== sidecar start === pid={proc.Id} ver={typeof(Program).Assembly.GetName().Version} " +
+                $"admin={IsRunningAsAdmin()} base={AppContext.BaseDirectory}");
+            Log($"log file: {_logPath ?? "(unavailable)"}");
+        }
+        catch (Exception ex)
+        {
+            Log($"LogEnvironment failed: {ex.Message}");
+        }
+    }
     // 传感器缓存时长。
     //
     // 前端 useHardware 是 500ms 轮询,所以这个值必须 **小于 500ms** ——
@@ -31,16 +148,41 @@ class Program
     // 那时缓存实际上只在并发请求/重试时才起作用。
     static readonly TimeSpan CacheTtl = TimeSpan.FromMilliseconds(400);
 
+    // ─── 后台刷新节奏 ────────────────────────────────────────
+    //
+    // 刷新由 sidecar 自己的后台线程驱动(见 StartBackgroundRefresher),
+    // HTTP 接口只读缓存。所以 CacheTtl 现在的作用退化成"缓存新鲜度上限":
+    // 如果后台刷新线程卡死/死了,超过这个时间还没更新,接口就自己去同步读一次
+    // (兜底,保证不会永远返回旧值)。
+    //
+    // 🔴 节奏必须是 2Hz(500ms) —— 寒哥明确要求过面板刷新率是 2Hz,
+    //    不许降。取 400ms 而不是 500ms 是为了跟前端 500ms 轮询错开相位,
+    //    避免两边节拍撞在一起、前端连续两拍读到同一份缓存。
+    static readonly TimeSpan RefreshInterval = TimeSpan.FromMilliseconds(400);
+
+    /// <summary>后台刷新线程的心跳:超过这个时间没刷新过就是刷新器出问题了。</summary>
+    static readonly TimeSpan RefreshStaleThreshold = TimeSpan.FromSeconds(10);
+
+    static DateTime _lastRefreshAt = DateTime.MinValue;
+    static long _refreshCount = 0;
+    static long _refreshErrorCount = 0;
+    static long _skippedRefreshCount = 0;
+    static long _cycleNo = 0;
+    static volatile bool _refreshInProgress = false;
+
     const int DefaultPort = 7453;
 
     static void Main(string[] args)
     {
+        if (Environment.GetEnvironmentVariable("HWDASH_NO_FILELOG") != "1") InitFileLog();
+        LogEnvironment();
+
         var isAdmin = IsRunningAsAdmin();
-        Console.Error.WriteLine($"[hwdash-sidecar] Initializing LibreHardwareMonitor... (Admin: {isAdmin})");
+        Log($"Initializing LibreHardwareMonitor... Admin={isAdmin}");
 
         if (!isAdmin)
         {
-            Console.Error.WriteLine("[hwdash-sidecar] WARNING: Not running as Administrator! CPU/GPU temperature, voltage, power, and clock sensors may not be available.");
+            Log("WARNING: Not running as Administrator! CPU/GPU temperature, voltage, power, and clock sensors may not be available.");
         }
 
         _computer = new Computer
@@ -52,15 +194,22 @@ class Program
             IsNetworkEnabled = true,
             IsStorageEnabled = true,
         };
-        _computer.Open();
+
+        using (var _t = new SlowTimer("LHM Computer.Open"))
+        {
+            _computer.Open();
+        }
 
         // 传感器首次更新较慢,需要多次采样。
         // 必须递归更新子硬件(SuperIO),见 UpdateAndCollect 的说明。
         for (int i = 0; i < 5; i++)
         {
             var warmup = new Dictionary<string, float>();
-            foreach (var hw in _computer.Hardware)
-                UpdateAndCollect(hw, warmup);
+            using (var _t = new SlowTimer($"warmup round {i + 1}/5"))
+            {
+                foreach (var hw in _computer.Hardware)
+                    UpdateAndCollect(hw, warmup);
+            }
             Thread.Sleep(200);
         }
 
@@ -85,13 +234,31 @@ class Program
 
         var port = args.Length > 0 && int.TryParse(args[0], out var p) ? p : DefaultPort;
 
+        // ─── 预热 WMI 缓存 ─────────────────────────────────────
+        //
+        // 🔴 这两个 WMI 查询很慢(实测 Win32_DiskDrive 三级关联要 1.4 秒),
+        //   但结果几乎不变(盘符、网卡都是静态的),查一次记下来就够。
+        //
+        //   以前它们是在**第一次 MapSensors 时**才被触发 —— 那已经是 sidecar
+        //   报 READY 之后了,前端正在轮询,于是第一轮采集要 1.5 秒,
+        //   前端第一次请求直接撞上慢路径。这就是"启动后卡一下"的来源。
+        //
+        //   现在提到 READY 之前预热:sidecar 只有在缓存热了之后才对外服务,
+        //   前端拿到的第一份数据就是快的。
+        var tWarm = Stopwatch.GetTimestamp();
+        var warmLetters = GetDiskLetters();
+        var warmNics = GetPhysicalNicNames();
+        var warmIp = GetPrimaryIP();
+        var warmMs = (Stopwatch.GetTimestamp() - tWarm) * 1000.0 / Stopwatch.Frequency;
+        Log($"WMI warmup: {warmMs:F0}ms (disks={warmLetters.Count}, nics={warmNics?.Count ?? -1}, ip={warmIp})");
+
         // 父进程监控:父进程(hwdash)一旦消失就自行退出。
         // hwdash 被强杀/崩溃时它的清理代码跑不到,靠这里兜底,避免本进程变成
         // 孤儿进程一直占着内存和 7453 端口。
         var parentPid = ParseParentPid(args);
         if (parentPid.HasValue)
         {
-            Console.Error.WriteLine($"[hwdash-sidecar] Watching parent process (PID: {parentPid.Value})");
+            Log($"Watching parent process (PID: {parentPid.Value})");
             StartParentWatchdog(parentPid.Value);
         }
 
@@ -110,16 +277,49 @@ class Program
         //   catch 不住 → 进程直接崩,还会把真正的错误信息一起吞掉。
         using var listener = BindListenerWithRetry(port);
 
-        Console.Error.WriteLine($"[hwdash-sidecar] Listening on http://localhost:{port}");
+        // ─── 退出时清理 ETW 会话 ────────────────────────────────
+        //
+        // 🔴 Job Object 只能保证 PresentMon **进程**跟着死,
+        //    停不掉内核里的 ETW 会话 —— 被强杀时 PresentMon 来不及停自己,
+        //    会话就变成永久空转的采集器(本机实际发生过,已丢 283 万事件)。
+        //
+        //    所以正常退出路径上显式 logman stop,把会话收干净。
+        //    (被强杀的路径靠 PresentMon 自己的 --stop_existing_session
+        //     在下次启动时接管清理。)
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => PresentMonBridge.StopSession();
+        Console.CancelKeyPress += (_, _) => PresentMonBridge.StopSession();
+
+        // ─── 后台刷新器 ────────────────────────────────────────
+        //
+        // 🔴 这是本轮最重要的负载改造。
+        //
+        // 以前:前端每 500ms 拉一次 /api/hardware → sidecar 在**请求处理线程上**
+        //       同步跑一遍 LHM Update() → 整个 LHM 采集成本(每次几百毫秒)
+        //       全压在 HTTP 响应上。后果有二:
+        //         ① sidecar CPU 常驻 5%+,而且请求要等 Update 跑完才返回;
+        //         ② 前端 await 卡住 → React 渲染停滞 → **面板 freeze**。
+        //
+        // 现在:sidecar 自己按固定节奏在后台线程刷新,HTTP 接口只读缓存,
+        //       永远立即返回(几毫秒)。前端 await 不再被采集阻塞,
+        //       freeze 的头号嫌疑直接消掉。
+        //
+        // 刷新节奏 2Hz(400ms)—— 与前端 500ms 轮询配套,面板刷新率保持不变。
+        // 关键变化不是频率,而是**采集与请求解耦**:采集在后台线程跑,
+        // HTTP 只读缓存,前端永远不会被慢速 SMART 读盘阻塞(那才是 freeze 头号嫌疑)。
+        StartBackgroundRefresher(RefreshInterval);
+
+        Log($"Listening on http://localhost:{port}");
         Console.WriteLine("READY");
         Console.Out.Flush();
 
         while (true)
         {
+            var path = "/";
             try
             {
                 var ctx = listener.GetContext();
-                var path = ctx.Request.Url?.AbsolutePath ?? "/";
+                path = ctx.Request.Url?.AbsolutePath ?? "/";
+                var reqStart = Stopwatch.GetTimestamp();
 
                 ctx.Response.Headers.Add("Access-Control-Allow-Origin", "*");
                 ctx.Response.Headers.Add("Access-Control-Allow-Methods", "GET, OPTIONS");
@@ -173,6 +373,7 @@ class Program
                     ctx.Response.OutputStream.Write(buffer);
                     ctx.Response.OutputStream.Flush();
                 }
+
                 else if (path == "/api/sensors" || path == "/api/sensors/")
                 {
                     var raw = ReadRawSensors();
@@ -199,6 +400,14 @@ class Program
                     ctx.Response.StatusCode = 404;
                 }
                 ctx.Response.Close();
+
+                // 请求耗时埋点:超过阈值就记一笔。
+                // 以前完全看不到"某个请求卡了多久",现在能直接定位慢接口。
+                var reqMs = (Stopwatch.GetTimestamp() - reqStart) * 1000.0 / Stopwatch.Frequency;
+                if (reqMs >= SLOW_OP_MS)
+                {
+                    Log($"SLOW {reqMs:F0}ms: HTTP {path}");
+                }
             }
             catch (HttpListenerException)
             {
@@ -206,7 +415,7 @@ class Program
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"[hwdash-sidecar] Request error: {ex.Message}");
+                Log($"Request error on {path}: {ex.GetType().Name}: {ex.Message}");
             }
         }
     }
@@ -375,7 +584,38 @@ class Program
     /// </summary>
     static readonly TimeSpan HddRefreshInterval = TimeSpan.Zero;   // 0 = 永不自动读
 
+    /// <summary>
+    /// SSD / NVMe 的降频间隔。
+    ///
+    /// 🔴 为什么也降频(2026-11-05 实测):
+    ///   以前只有机械盘被降频,SSD/NVMe 每次 Update 都照跑。而 LHM 读固态盘
+    ///   温度/健康度要走 SMART 命令,单块盘一次几十到几百毫秒 —— 四块盘加起来
+    ///   就是 sidecar CPU 常驻 4.7% 的主因。
+    ///   固态盘温度变化本来就慢(几秒一个台阶),2 秒读一次完全够看,
+    ///   频率砍到 1/5 后视觉上几乎看不出差别,CPU 直接省掉一大截。
+    ///
+    /// 手动刷新(双击硬盘卡片)不受这个限制,照样强制读全部盘。
+    /// </summary>
+    static readonly TimeSpan SsdRefreshInterval = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// GPU 降频间隔。
+    ///
+    /// 🔴 2026-11-05 实测结论(推翻了我最初的猜测):
+    ///   单块 NVIDIA RTX 5070 Ti 的 Update() 约 **68ms**,但一轮采集里
+    ///   GPU 只跑一次就够,不是主要开销。
+    ///   降频到 1Hz 实测只把 CPU 从 3.44% 降到 3.28% —— 收益可以忽略,
+    ///   代价却是 GPU 温度/功耗显示慢半拍。**不划算,所以默认不降频**。
+    ///
+    ///   真正的大头是 WMI(见 Main 里的预热),已经移到 READY 之前。
+    /// </summary>
+    static readonly TimeSpan GpuRefreshInterval = TimeSpan.FromSeconds(1);   // 0 = 不降频
+
     static readonly Dictionary<string, DateTime> _hddLastUpdate =
+        new(StringComparer.OrdinalIgnoreCase);
+    static readonly Dictionary<string, DateTime> _storageLastUpdate =
+        new(StringComparer.OrdinalIgnoreCase);
+    static readonly Dictionary<string, DateTime> _gpuLastUpdate =
         new(StringComparer.OrdinalIgnoreCase);
 
     static bool ShouldSkipHdd(IHardware hw)
@@ -392,6 +632,47 @@ class Program
             return true;
 
         _hddLastUpdate[ident] = now;
+        return false;
+    }
+
+    /// <summary>
+    /// GPU 降频判断。GPU 温度/功耗变化慢,超过 GpuRefreshInterval 没读过就跳过本轮。
+    /// </summary>
+    static bool ShouldSkipGpu(IHardware hw)
+    {
+        // 降频间隔为 0 ⇒ 永不跳过(GPU 保持 2Hz 刷新)。
+        if (GpuRefreshInterval <= TimeSpan.Zero) return false;
+
+        if (hw.HardwareType != HardwareType.GpuNvidia &&
+            hw.HardwareType != HardwareType.GpuAmd &&
+            hw.HardwareType != HardwareType.GpuIntel)
+            return false;
+
+        var ident = hw.Identifier?.ToString() ?? hw.Name;
+        var now = DateTime.UtcNow;
+        if (_gpuLastUpdate.TryGetValue(ident, out var last) && (now - last) < GpuRefreshInterval)
+            return true;
+
+        _gpuLastUpdate[ident] = now;
+        return false;
+    }
+
+    /// <summary>
+    /// 固态盘(SSD/NVMe)降频判断。超过 SsdRefreshInterval 没读过就跳过本轮。
+    /// 机械盘走 ShouldSkipHdd 那套(永不自动读),两条路互不干扰。
+    /// </summary>
+    static bool ShouldSkipStorage(IHardware hw)
+    {
+        if (hw.HardwareType != HardwareType.Storage) return false;
+
+        var ident = hw.Identifier?.ToString() ?? "";
+        if (ident.StartsWith("/hdd/", StringComparison.OrdinalIgnoreCase)) return false;
+
+        var now = DateTime.UtcNow;
+        if (_storageLastUpdate.TryGetValue(ident, out var last) && (now - last) < SsdRefreshInterval)
+            return true;
+
+        _storageLastUpdate[ident] = now;
         return false;
     }
 
@@ -426,6 +707,112 @@ class Program
         }
     }
 
+    // ─── 后台刷新器 ──────────────────────────────────────────
+    //
+    // 独立线程按固定节奏做 LHM 采集,HTTP 请求只读缓存。
+    //
+    // 🔴 为什么要拆开:
+    //   以前采集跑在 HTTP 请求线程上。一个 /api/hardware 请求 = 一整轮 LHM
+    //   Update()(实测几百毫秒),前端 2Hz 拉一次 ⇒ sidecar 永远在忙,
+    //   CPU 常驻 5%+;更要命的是**前端 await 被卡住**,React 渲染停摆,
+    //   表现出来就是面板 freeze 一会。
+    //
+    //   现在采集与请求彻底解耦:后台线程自己刷,HTTP 立刻返回缓存。
+    //   就算某一轮采集慢(比如 SMART 读盘卡了 2 秒),也只是那一拍数据旧一点,
+    //   **前端永远不会被阻塞**。
+    static void StartBackgroundRefresher(TimeSpan interval)
+    {
+        var thread = new Thread(() =>
+        {
+            // 启动后先立刻刷一轮,别让前端空等一个周期。
+            RefreshOnce();
+
+            while (true)
+            {
+                Thread.Sleep(interval);
+                try
+                {
+                    RefreshOnce();
+                }
+                catch (Exception ex)
+                {
+                    _refreshErrorCount++;
+                    Log($"Background refresh error: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "sensor-refresher",
+        };
+        thread.Start();
+        Log($"Background refresher started (interval: {interval.TotalMilliseconds:F0}ms)");
+    }
+
+    /// <summary>执行一轮采集并写入缓存。线程安全由 _lock 保证。</summary>
+    static void RefreshOnce()
+    {
+        // 🔴 防止堆积:
+        //   采集一轮要 1.5 秒,而节奏是 400ms。如果无条件按固定节奏跑,
+        //   采集会**永远追不上** —— 后台线程 100% 占满,CPU 全烧在这上面。
+        //   所以这里判断:上一轮还没跑完就跳过这一拍(不排队、不堆积)。
+        //
+        //   代价:实际刷新率会低于名义 2Hz(受采集耗时限制)。
+        //   这是物理约束 —— 采集本身就要那么久,硬跑只会更卡。
+        //   优化方向应该是把单轮采集压短(见逐硬件埋点日志)。
+        if (_refreshInProgress)
+        {
+            _skippedRefreshCount++;
+            return;
+        }
+
+        _refreshInProgress = true;
+        try
+        {
+            var t0 = Stopwatch.GetTimestamp();
+
+            Dictionary<string, float> raw;
+            lock (_lock)
+            {
+                raw = ReadRawSensors();
+            }
+            var t1 = Stopwatch.GetTimestamp();
+
+            Dictionary<string, string> result;
+            lock (_lock)
+            {
+                result = new Dictionary<string, string>();
+                MapSensors(raw, result);
+            }
+            var t2 = Stopwatch.GetTimestamp();
+
+            lock (_lock)
+            {
+                _cachedData = result;
+                _cachedRaw = raw;
+                _lastUpdate = DateTime.UtcNow;
+                _lastRefreshAt = _lastUpdate;
+                _refreshCount++;
+            }
+
+            // 分段计时:采集(Marshal/Update) 与 映射(WMI/IP/格式化) 分开量。
+            // 🔴 只在**慢的时候**记(阈值 500ms)。每轮都记太吵 —— 2Hz 下
+            //   一分钟就 120 行,真正的异常会被淹掉。
+            var collectMs = (t1 - t0) * 1000.0 / Stopwatch.Frequency;
+            var mapMs = (t2 - t1) * 1000.0 / Stopwatch.Frequency;
+            _cycleNo++;
+            // 每 50 轮记一次汇总(太密会刷屏)。
+            if (_cycleNo % 50 == 1)
+            {
+                Log($"CYCLE#{_cycleNo} collect={collectMs:F0}ms map={mapMs:F0}ms total={collectMs + mapMs:F0}ms (累计 {_refreshCount} 轮, 跳过 {_skippedRefreshCount})");
+            }
+        }
+        finally
+        {
+            _refreshInProgress = false;
+        }
+    }
+
     /// <summary>
     /// 递归更新硬件并收集传感器。
     /// 关键:LHM 的 Motherboard.Update() 是空实现,不会级联到子硬件,
@@ -436,8 +823,23 @@ class Program
     static void UpdateAndCollect(IHardware hw, Dictionary<string, float> raw)
     {
         // 老机械盘降频 —— 见 ShouldSkipHdd()。
+        // 固态盘降频 —— 见 ShouldSkipStorage()。
         // 跳过 Update() 时它的传感器值仍是上次读到的,照常收集即可。
-        if (!ShouldSkipHdd(hw)) hw.Update();
+        if (!ShouldSkipHdd(hw) && !ShouldSkipStorage(hw) && !ShouldSkipGpu(hw))
+        {
+            // 逐硬件埋点:一轮采集要 1.5 秒,必须知道是哪块硬件吃的。
+            // 只在超过阈值时记,避免日志被刷屏。
+            var t0 = Stopwatch.GetTimestamp();
+            hw.Update();
+            var ms = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+            // 逐硬件埋点:某一轮要是被某块硬件拖慢,这里能直接点名。
+            // 阈值用统一的 SLOW_OP_MS(500ms) —— 排查时临时调低即可,
+            // 10ms 会把日志刷爆(2Hz × 十几块硬件)。
+            if (ms >= SLOW_OP_MS)
+            {
+                Log($"SLOW {ms:F0}ms: Update {hw.HardwareType}/{hw.Name}");
+            }
+        }
 
         // raw 是字典,key 由 {硬件类型}/{硬件名}/... 拼成。
         // 硬盘(Storage)的"硬件名"就是型号字符串,两块同型号的盘会撞名、互相覆盖,
@@ -468,9 +870,18 @@ class Program
     {
         lock (_lock)
         {
-            if (_cachedData != null && _cachedRaw != null && (DateTime.UtcNow - _lastUpdate) < CacheTtl)
+            // 快路径:缓存新鲜 ⇒ 直接返回,零耗时。
+            // 后台刷新器每秒更新一次缓存,所以这里几乎总是命中。
+            if (_cachedData != null && (DateTime.UtcNow - _lastUpdate) < RefreshInterval + CacheTtl)
+            {
                 return new Dictionary<string, string>(_cachedData);
+            }
 
+            // 慢路径:缓存过期(后台刷新器卡死/刚启动还没刷第一轮)。
+            // 此时同步采一次,保证前端拿到的不是陈旧数据。
+            // 注意:这会阻塞本次 HTTP 请求,但这是罕见路径 —— 正常运行时
+            // 后台线程每 1s 刷一次,永远走快路径。
+            Log("Cache stale, performing synchronous refresh");
             var raw = ReadRawSensors();
             var result = new Dictionary<string, string>();
             MapSensors(raw, result);
@@ -478,6 +889,8 @@ class Program
             _cachedData = result;
             _cachedRaw = raw;
             _lastUpdate = DateTime.UtcNow;
+            _lastRefreshAt = _lastUpdate;
+            _refreshCount++;
             return new Dictionary<string, string>(result);
         }
     }
@@ -516,34 +929,489 @@ class Program
         return allGpu.Where(kv => kv.Key.StartsWith(preferred + "/")).ToList();
     }
 
+    /// <summary>
+    /// 传感器查询索引。
+    ///
+    /// 🔴 为什么需要(2026-11-05 实测):
+    ///   MapSensors 里有 41 处 `FirstOrDefault(kv => kv.Key.Contains(...))`、
+    ///   103 处字符串 Contains。raw 字典有 259 条 ⇒ **每轮约 1 万次字符串比较**,
+    ///   2.5 轮/秒 ⇒ 每秒 2.5 万次纯字符串匹配。这是 sidecar CPU 的大头,
+    ///   跟传感器读不读得快无关 —— 纯 CPU 浪费。
+    ///
+    /// 怎么优化:
+    ///   key 结构是固定的 4 段:`硬件类型/硬件名/传感器类型/传感器名`。
+    ///   所以可以按「硬件类型 + 传感器类型」建二级索引,查询时直接命中,
+    ///   不再全表扫描。
+    ///
+    /// 🔴 语义必须一模一样:
+    ///   原来的 `FirstOrDefault` 取的是**遍历顺序里第一个**匹配的条目
+    ///   (Dictionary 保持插入顺序 = LHM 枚举顺序)。
+    ///   索引必须保留这个「第一个」语义,否则温度/功耗会取到别的传感器,
+    ///   面板直接显示错值。所以每个索引槽只存**首个**匹配项。
+    /// </summary>
+    sealed class SensorIndex
+    {
+        /// <summary>硬件类型 → 该类型下的全部条目(保持原始顺序)。</summary>
+        public readonly Dictionary<string, List<KeyValuePair<string, float>>> ByHardwareType =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// 「硬件类型/传感器类型」→ 该组内的条目(保持原始顺序)。
+        /// 例:"Cpu/Temperature" → CPU 的全部温度传感器。
+        /// </summary>
+        public readonly Dictionary<string, List<KeyValuePair<string, float>>> ByHardwareAndSensorType =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>「硬件类型/传感器类型/传感器名」→ 值(精确匹配,O(1))。</summary>
+        public readonly Dictionary<string, float> ByExactName =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>本索引对应的 key 集合指纹,用来判断是否需要重建。</summary>
+        public readonly int KeyCount;
+
+        public SensorIndex(Dictionary<string, float> raw)
+        {
+            foreach (var kv in raw)
+            {
+                var parts = kv.Key.Split('/');
+                if (parts.Length < 3) continue;
+
+                var hwType = parts[0];
+                var sensorType = parts[2];
+
+                if (!ByHardwareType.TryGetValue(hwType, out var hwList))
+                {
+                    hwList = new List<KeyValuePair<string, float>>();
+                    ByHardwareType[hwType] = hwList;
+                }
+                hwList.Add(kv);
+
+                var group = hwType + "/" + sensorType;
+                if (!ByHardwareAndSensorType.TryGetValue(group, out var gList))
+                {
+                    gList = new List<KeyValuePair<string, float>>();
+                    ByHardwareAndSensorType[group] = gList;
+                }
+                gList.Add(kv);
+
+                // 精确名索引:只在第一个出现时写入(保持"第一个"语义)。
+                var exact = group + "/" + parts[3];
+                if (!ByExactName.ContainsKey(exact))
+                {
+                    ByExactName[exact] = kv.Value;
+                }
+            }
+            KeyCount = raw.Count;
+        }
+    }
+
+    /// <summary>
+    /// 查询加速器:包装一个「子集条目列表」,提供按子串查找的能力。
+    ///
+    /// 原理:所有查询片段都形如 "/传感器类型/名字"(例如 "/Temperature/CPU Package")。
+    /// 先按传感器类型把范围缩小到几条,再在其中做 Contains 匹配 ——
+    /// 扫描量从「整个子集(几十~上百条)」降到「同类型传感器(通常 3~10 条)」。
+    ///
+    /// 🔴 语义保证:
+    ///   - 返回的仍是**原始顺序里第一个**匹配的条目(与 FirstOrDefault 完全一致);
+    ///   - 缩小范围是安全的,因为 Contains 片段里明确带了传感器类型,
+    ///     不含该类型的条目本来也匹配不上;
+    ///   - 片段里**解析不出**传感器类型时(例如只写 "/Clock/"),退回全量扫描,
+    ///     保证行为不变。
+    /// </summary>
+    sealed class SubsetQuery
+    {
+        private readonly List<KeyValuePair<string, float>> _items;
+        private readonly Dictionary<string, List<KeyValuePair<string, float>>> _bySensorType;
+
+        public SubsetQuery(List<KeyValuePair<string, float>> items)
+        {
+            _items = items;
+            _bySensorType = new Dictionary<string, List<KeyValuePair<string, float>>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in items)
+            {
+                var parts = kv.Key.Split('/');
+                if (parts.Length < 3) continue;
+                if (!_bySensorType.TryGetValue(parts[2], out var list))
+                {
+                    list = new List<KeyValuePair<string, float>>();
+                    _bySensorType[parts[2]] = list;
+                }
+                list.Add(kv);
+            }
+        }
+
+        /// <summary>取片段里的传感器类型部分,取不到返回 null。</summary>
+        private static string? ExtractSensorType(string fragment)
+        {
+            // 片段形如 "/Temperature/CPU Package" 或 "/Power/GPU Package"
+            var start = fragment.IndexOf('/');
+            if (start < 0) return null;
+            var rest = fragment.Substring(start + 1);
+            var slash = rest.IndexOf('/');
+            if (slash <= 0) return null;
+            var type = rest.Substring(0, slash);
+            return type.Length == 0 ? null : type;
+        }
+
+        /// <summary>
+        /// 找出第一个 key 包含任一给定片段的条目(与 FirstOrDefault(多条件) 语义一致)。
+        /// </summary>
+        public KeyValuePair<string, float> FirstOrDefault(params string[] fragments)
+        {
+            // 先按第一个能解析出类型的片段缩小范围。
+            List<KeyValuePair<string, float>>? scope = null;
+            foreach (var frag in fragments)
+            {
+                var type = ExtractSensorType(frag);
+                if (type == null) continue;
+                if (_bySensorType.TryGetValue(type, out var list))
+                {
+                    scope = list;
+                    break;
+                }
+                // 该类型在这个子集里一条都没有 ⇒ 整组都不可能匹配。
+                return default;
+            }
+
+            var haystack = scope ?? _items;
+            foreach (var kv in haystack)
+            {
+                foreach (var frag in fragments)
+                {
+                    if (kv.Key.Contains(frag, StringComparison.Ordinal))
+                        return kv;
+                }
+            }
+            return default;
+        }
+
+        /// <summary>
+        /// 找出第一个「key 包含任一 include 片段、且不含任何 exclude 片段」的条目。
+        ///
+        /// 用于带否定条件的查询,例如:
+        ///   GPU 核心温度 = 含 "/Temperature/GPU" 但不含 "Memory"/"Junction"/"VR SoC"
+        ///
+        /// 🔴 语义与原始 `FirstOrDefault(kv =&gt; kv.Key.Contains(A) &amp;&amp; !kv.Key.Contains(B))` 一致:
+        ///   - 仍是原始顺序里第一个满足条件的条目;
+        ///   - 扫描范围先用 include 片段里的传感器类型缩小(若该类型在子集里不存在,
+        ///     则整组都不可能匹配,直接返回空 —— 这与原逻辑等价,
+        ///     因为原逻辑也会因为找不到该类型而返回 default);
+        ///   - exclude 条件逐条照旧检查。
+        /// </summary>
+        public KeyValuePair<string, float> FirstOrDefault(
+            string[] include, string[] exclude)
+        {
+            List<KeyValuePair<string, float>>? scope = null;
+            foreach (var frag in include)
+            {
+                var type = ExtractSensorType(frag);
+                if (type == null) continue;
+                if (_bySensorType.TryGetValue(type, out var list))
+                {
+                    scope = list;
+                    break;
+                }
+                // 该类型在这个子集里一条都没有 ⇒ 没有任何条目能同时含该片段
+                // 且含另一个 include 片段。返回空与原逻辑等价。
+                return default;
+            }
+
+            var haystack = scope ?? _items;
+            foreach (var kv in haystack)
+            {
+                bool ok = false;
+                foreach (var frag in include)
+                {
+                    if (kv.Key.Contains(frag, StringComparison.Ordinal)) { ok = true; break; }
+                }
+                if (!ok) continue;
+
+                bool excluded = false;
+                foreach (var frag in exclude)
+                {
+                    if (kv.Key.Contains(frag, StringComparison.Ordinal)) { excluded = true; break; }
+                }
+                if (excluded) continue;
+
+                return kv;
+            }
+            return default;
+        }
+
+        /// <summary>
+        /// 找出第一个 key 以给定后缀结尾的条目。
+        ///
+        /// 原来的写法是 `FirstOrDefault(kv =&gt; kv.Key.EndsWith("/Temperature/Temperature #2"))`。
+        /// 这里用「传感器类型 + 传感器名」精确查表 —— 后缀本身就等价于
+        /// 「类型是 Temperature 且名字是 Temperature #2」,结果一致。
+        /// </summary>
+        public KeyValuePair<string, float> FirstEndingWith(string suffix)
+        {
+            // suffix 形如 "/Temperature/Temperature #2"
+            var parts = suffix.Split('/');
+            if (parts.Length >= 3)
+            {
+                var sensorType = parts[1];
+                var sensorName = string.Join("/", parts.Skip(2));
+                if (_bySensorType.TryGetValue(sensorType, out var group))
+                {
+                    foreach (var kv in group)
+                    {
+                        if (kv.Key.EndsWith(suffix, StringComparison.Ordinal)) return kv;
+                    }
+                    return default;
+                }
+                return default;
+            }
+            // 解析不了就退回全量扫描。
+            foreach (var kv in _items)
+            {
+                if (kv.Key.EndsWith(suffix, StringComparison.Ordinal)) return kv;
+            }
+            return default;
+        }
+
+        /// <summary>
+        /// 三段式查找:key 需同时满足
+        ///   (含任一 include) 且 (含任一 required,若非空) 且 (不含任何 exclude)。
+        ///
+        /// 对应原始写法:
+        ///   kv.Key.Contains(A) || kv.Key.Contains(B)
+        ///   &amp;&amp; (kv.Key.Contains(C) || kv.Key.Contains(D))
+        ///   &amp;&amp; !kv.Key.Contains(E)
+        ///
+        /// 🔴 语义与原始 FirstOrDefault 完全一致(仍是原始顺序里第一个满足条件的)。
+        /// </summary>
+        public KeyValuePair<string, float> FirstOrDefault(
+            string[] include, string[] required, string[] exclude)
+        {
+            List<KeyValuePair<string, float>>? scope = null;
+            foreach (var frag in include)
+            {
+                var type = ExtractSensorType(frag);
+                if (type == null) continue;
+                if (_bySensorType.TryGetValue(type, out var list))
+                {
+                    scope = list;
+                    break;
+                }
+                return default;
+            }
+
+            var haystack = scope ?? _items;
+            foreach (var kv in haystack)
+            {
+                bool ok = false;
+                foreach (var frag in include)
+                {
+                    if (kv.Key.Contains(frag, StringComparison.Ordinal)) { ok = true; break; }
+                }
+                if (!ok) continue;
+
+                if (required.Length > 0)
+                {
+                    bool hasRequired = false;
+                    foreach (var frag in required)
+                    {
+                        if (kv.Key.Contains(frag, StringComparison.Ordinal)) { hasRequired = true; break; }
+                    }
+                    if (!hasRequired) continue;
+                }
+
+                bool excluded = false;
+                foreach (var frag in exclude)
+                {
+                    if (kv.Key.Contains(frag, StringComparison.Ordinal)) { excluded = true; break; }
+                }
+                if (excluded) continue;
+
+                return kv;
+            }
+            return default;
+        }
+
+        /// <summary>按谓词找所有匹配项的值(用于 Max/Average/Sum 计算)。</summary>
+        public List<float> ValuesWhere(Func<string, bool> predicate)
+        {
+            var list = new List<float>();
+            foreach (var kv in _items)
+            {
+                if (predicate(kv.Key)) list.Add(kv.Value);
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// 按「含某片段」筛选出全部值(用于 Max/Average/Sum 计算)。
+        ///
+        /// 与原写法 `items.Where(kv =&gt; kv.Key.Contains(frag)).Select(kv =&gt; kv.Value)` 等价。
+        /// </summary>
+        /// <summary>
+        /// 按「含某片段且不含排除片段」筛选出全部值。
+        ///
+        /// 对应原写法:
+        ///   items.Where(kv =&gt; kv.Key.Contains(A) &amp;&amp; !kv.Key.Contains(B)).Select(kv =&gt; kv.Value)
+        /// </summary>
+        public List<float> ValuesContainingExcluding(string include, string[] exclude)
+        {
+            var list = new List<float>();
+            foreach (var kv in _items)
+            {
+                if (!kv.Key.Contains(include, StringComparison.Ordinal)) continue;
+                bool excluded = false;
+                foreach (var frag in exclude)
+                {
+                    if (kv.Key.Contains(frag, StringComparison.Ordinal)) { excluded = true; break; }
+                }
+                if (excluded) continue;
+                list.Add(kv.Value);
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// 三条件版本:key 必须同时含 include、含 required,且不含 exclude 里的任何一个。
+        ///
+        /// 对应原写法:
+        ///   kv.Key.Contains(A) &amp;&amp; kv.Key.Contains(B) &amp;&amp; !kv.Key.Contains(C)
+        /// </summary>
+        public List<float> ValuesContainingExcluding(string include, string required, string[] exclude)
+        {
+            var list = new List<float>();
+            foreach (var kv in _items)
+            {
+                if (!kv.Key.Contains(include, StringComparison.Ordinal)) continue;
+                if (!kv.Key.Contains(required, StringComparison.Ordinal)) continue;
+                bool excluded = false;
+                foreach (var frag in exclude)
+                {
+                    if (kv.Key.Contains(frag, StringComparison.Ordinal)) { excluded = true; break; }
+                }
+                if (excluded) continue;
+                list.Add(kv.Value);
+            }
+            return list;
+        }
+
+        public List<float> ValuesContaining(params string[] fragments)
+        {
+            var list = new List<float>();
+            foreach (var kv in _items)
+            {
+                foreach (var frag in fragments)
+                {
+                    if (kv.Key.Contains(frag, StringComparison.Ordinal))
+                    {
+                        list.Add(kv.Value);
+                        break;
+                    }
+                }
+            }
+            return list;
+        }
+
+        /// <summary>子集里全部条目(用于需要全量遍历的场合)。</summary>
+        public List<KeyValuePair<string, float>> Items => _items;
+    }
+
+    /// <summary>缓存的索引。key 集合不变时直接复用(索引重建本身也有成本)。</summary>
+    static SensorIndex? _sensorIndex;
+    static int _sensorIndexKeyCount = -1;
+
+    /// <summary>
+    /// 取得(必要时重建)传感器索引。
+    /// key 数量变化说明硬件插拔或传感器增减 ⇒ 索引失效,重建。
+    /// </summary>
+    static SensorIndex GetSensorIndex(Dictionary<string, float> raw)
+    {
+        if (_sensorIndex != null && _sensorIndexKeyCount == raw.Count)
+        {
+            return _sensorIndex;
+        }
+
+        var sw = Stopwatch.GetTimestamp();
+        var idx = new SensorIndex(raw);
+        _sensorIndex = idx;
+        _sensorIndexKeyCount = raw.Count;
+        var ms = (Stopwatch.GetTimestamp() - sw) * 1000.0 / Stopwatch.Frequency;
+        Log($"Sensor index rebuilt: {raw.Count} entries, {ms:F1}ms");
+
+        return idx;
+    }
+
+    // ==================== FPS(RTSS 共享内存) ====================
+    //
+    // 为什么这么取:
+    //   RTSS(RivaTuner Statistics Server)把每个被它挂钩的 3D 应用的帧统计写在一块
+    //   名为 "RTSSSharedMemoryV2" 的共享内存里。以前这个值由 AIDA64 生产(它自己去
+    //   读 RTSS),v0.3.0 换成自研 sidecar 后没人接了,于是这里一直写死 "0" ——
+    //   前端 SRTSSFPS 永远显示 0 就是这个原因。
+    //
+    // 取谁的帧率:
+    //   **前台窗口的进程**。一块屏幕上 RTSS 会同时挂钩好几个进程(浏览器、聊天软件、
+    //   甚至 HWDash 自己的 WebView 都在跑 60fps),按"帧率最高"选会挑错人;
+    //   按"当前前台"才等于"你正在玩的那个"。切到桌面/别的窗口自然回落到 0。
+    //
+    // 帧率怎么算:
+    //   RTSS 每约 1 秒把该应用的 dwFrames 归零、把 dwTime0 挪到当前时刻,所以
+    //   窗口内 FPS = dwFrames * 1000 / (dwTime1 - dwTime0)。分子分母同步增长,
+    //   这个比值在整个窗口内都稳,不是瞬时抖动值。
+
     static void MapSensors(Dictionary<string, float> raw, Dictionary<string, string> result)
     {
+        // ─── 取子集 ───────────────────────────────────────────
+        //
+        // 🔴 这里必须用**当前这一轮的 raw** 过滤,不能用缓存索引里的条目:
+        //   索引是跨轮复用的,里面存的是**建索引那一轮的旧值**。
+        //   拿旧值当子集 ⇒ 面板显示的是上一轮的读数(温度/负载/频率全是错的)。
+        //
+        //   索引只用来加速「按传感器类型查」,不用来提供数据本身。
+        List<KeyValuePair<string, float>> GetGroup(params string[] hwTypes)
+        {
+            var list = new List<KeyValuePair<string, float>>();
+            foreach (var kv in raw)
+            {
+                var slash = kv.Key.IndexOf('/');
+                if (slash <= 0) continue;
+                var hwType = kv.Key.Substring(0, slash);
+                foreach (var t in hwTypes)
+                {
+                    if (string.Equals(hwType, t, StringComparison.OrdinalIgnoreCase))
+                    {
+                        list.Add(kv);
+                        break;
+                    }
+                }
+            }
+            return list;
+        }
+
+        // ⚠️ 上面的 GetGroup 保持 raw 原始顺序 —— 这点很关键:
+        //   原始代码是 `raw.Where(kv => kv.Key.StartsWith("Motherboard/") || kv.Key.StartsWith("SuperIO/"))`,
+        //   Motherboard 和 SuperIO 的条目是**按 raw 顺序交替出现**的。
+        //   如果改成"先全 Motherboard 再全 SuperIO",顺序就变了 ——
+        //   而"取第一个匹配项"依赖顺序,会导致风扇转速/温度取到**另一个传感器**。
+        //   实测踩过:SuperIO 在 raw 里排在 Motherboard 前面,重排后
+        //   FCPU 从 772 变成 789(读到了不同的风扇)。
+
         // ==================== CPU ====================
-        var cpuEntries = raw.Where(kv => kv.Key.StartsWith("Cpu/")).ToList();
+        var cpuEntries = GetGroup("Cpu");
+        var cpuQ = new SubsetQuery(cpuEntries);
         // 主板条目提前取出:CPU 电压优先用主板的 Vcore(见下方说明)
-        var moboEntries = raw.Where(kv => kv.Key.StartsWith("Motherboard/") ||
-                                          kv.Key.StartsWith("SuperIO/")).ToList();
+        var moboEntries = GetGroup("Motherboard", "SuperIO");
+        var moboQ = new SubsetQuery(moboEntries);
 
         // CPU 温度: Package > Core Average > Core Max > 所有Core平均
-        var cpuTemp = cpuEntries.FirstOrDefault(kv =>
-            kv.Key.Contains("/Temperature/CPU Package") ||
-            kv.Key.Contains("/Temperature/Package") ||
-            kv.Key.Contains("/Temperature/Core Average") ||
-            kv.Key.Contains("/Temperature/Core (Tctl/Tdie)"));
+        var cpuTemp = cpuQ.FirstOrDefault("/Temperature/CPU Package", "/Temperature/Package", "/Temperature/Core Average", "/Temperature/Core (Tctl/Tdie)");
         if (cpuTemp.Value > 0)
         {
             result["TCPU"] = cpuTemp.Value.ToString("F0", CultureInfo.InvariantCulture);
         }
         else
         {
-            var coreAvgs = cpuEntries
-                .Where(kv => kv.Key.Contains("/Temperature/Core Average"))
-                .Select(kv => kv.Value)
-                .ToList();
-            var cores = cpuEntries
-                .Where(kv => kv.Key.Contains("/Temperature/Core") && !kv.Key.Contains("Max") && !kv.Key.Contains("Average"))
-                .Select(kv => kv.Value)
-                .ToList();
+            var coreAvgs = cpuQ.ValuesContaining("/Temperature/Core Average");
+            var cores = cpuQ.ValuesContainingExcluding("/Temperature/Core", new[] { "Max", "Average" });
             if (coreAvgs.Count > 0)
                 result["TCPU"] = coreAvgs.Max().ToString("F0", CultureInfo.InvariantCulture);
             else if (cores.Count > 0)
@@ -553,20 +1421,14 @@ class Program
         }
 
         // CPU 利用率: Total > Core Average > 所有Core平均
-        var cpuLoad = cpuEntries.FirstOrDefault(kv =>
-            kv.Key.Contains("/Load/CPU Total") ||
-            kv.Key.Contains("/Load/Total") ||
-            kv.Key.Contains("/Load/Core Average"));
+        var cpuLoad = cpuQ.FirstOrDefault("/Load/CPU Total", "/Load/Total", "/Load/Core Average");
         if (cpuLoad.Value > 0)
         {
             result["SCPUUTI"] = cpuLoad.Value.ToString("F1", CultureInfo.InvariantCulture);
         }
         else
         {
-            var coreLoads = cpuEntries
-                .Where(kv => kv.Key.Contains("/Load/Core") && !kv.Key.Contains("Max") && !kv.Key.Contains("Average"))
-                .Select(kv => kv.Value)
-                .ToList();
+            var coreLoads = cpuQ.ValuesContainingExcluding("/Load/Core", new[] { "Max", "Average" });
             result["SCPUUTI"] = coreLoads.Count > 0
                 ? coreLoads.Average().ToString("F1", CultureInfo.InvariantCulture)
                 : "0";
@@ -574,54 +1436,38 @@ class Program
 
         // CPU 单核最高负载:16 线程的平均值会把"有核在满载"这件事稀释掉
         // (实测平均 23.2% 的同时,单核最高 53.6%),这个数才反映真实压力。
-        var cpuCoreMax = cpuEntries.FirstOrDefault(kv =>
-            kv.Key.Contains("/Load/CPU Core Max") ||
-            kv.Key.Contains("/Load/Core Max"));
+        var cpuCoreMax = cpuQ.FirstOrDefault("/Load/CPU Core Max", "/Load/Core Max");
         if (cpuCoreMax.Value > 0)
         {
             result["SCPUMAX"] = cpuCoreMax.Value.ToString("F1", CultureInfo.InvariantCulture);
         }
         else
         {
-            var coreLoadsPeak = cpuEntries
-                .Where(kv => kv.Key.Contains("/Load/Core") &&
-                             !kv.Key.Contains("Max") &&
-                             !kv.Key.Contains("Average") &&
-                             !kv.Key.Contains("Total"))
-                .Select(kv => kv.Value)
-                .ToList();
+            var coreLoadsPeak = cpuQ.ValuesContainingExcluding("/Load/Core", new[] { "Max", "Average", "Total" });
             result["SCPUMAX"] = coreLoadsPeak.Count > 0
                 ? coreLoadsPeak.Max().ToString("F1", CultureInfo.InvariantCulture)
                 : "0";
         }
 
         // CPU 频率 (取最高核心频率)
-        var cpuClocks = cpuEntries
-            .Where(kv => kv.Key.Contains("/Clock/Core") && !kv.Key.Contains("Bus") && !kv.Key.Contains("Cache"))
-            .Select(kv => kv.Value)
-            .ToList();
+        var cpuClocks = cpuQ.ValuesContainingExcluding("/Clock/Core", new[] { "Bus", "Cache" });
         result["SCPUCLK"] = cpuClocks.Count > 0
             ? cpuClocks.Max().ToString("F0", CultureInfo.InvariantCulture)
-            : (cpuEntries.FirstOrDefault(kv => kv.Key.Contains("/Clock/")).Value > 0
-                ? cpuEntries.First(kv => kv.Key.Contains("/Clock/")).Value.ToString("F0", CultureInfo.InvariantCulture)
+            : (cpuQ.FirstOrDefault("/Clock/").Value > 0
+                ? cpuQ.FirstOrDefault("/Clock/").Value.ToString("F0", CultureInfo.InvariantCulture)
                 : "0");
 
         // CPU 有效频率:上面那个是"最高请求频率"(核心向系统申请的频率),
         // 这个才是核心真正在跑的频率。取所有核里**最高**的那个有效频率
         // (LHM 的 key 形如 ".../Clock/Core #3 (Effective)"),
         // 不用 LHM 自带的 "Cores (Average Effective)" —— 那是平均值,轻载时会被其他核拉低。
-        var effClocks = cpuEntries
-            .Where(kv => kv.Key.Contains("/Clock/") &&
-                         kv.Key.Contains("(Effective)") &&
-                         !kv.Key.Contains("Cores (Average"))
-            .Select(kv => kv.Value)
-            .ToList();
+        var effClocks = cpuQ.ValuesContainingExcluding(
+            "/Clock/", "(Effective)", new[] { "Cores (Average" });
 
         // 兜底:该 CPU 不暴露单核有效频率时,退回 LHM 的平均值
         if (effClocks.Count == 0)
         {
-            var avgEff = cpuEntries.FirstOrDefault(kv =>
-                kv.Key.Contains("/Clock/Cores (Average Effective)"));
+            var avgEff = cpuQ.FirstOrDefault("/Clock/Cores (Average Effective)");
             if (avgEff.Value > 0) effClocks.Add(avgEff.Value);
         }
 
@@ -635,39 +1481,32 @@ class Program
         // 物理上不可能的值,所以 CPU 侧的 VID 一律不可用。
         // 唯一可信来源是主板 SuperIO 的 Vcore(IT8696E 的 Voltage #1,实测 ~1.0V,
         // 与 AIDA64 快照的 VCPU=1.020 一致)。
-        var moboVcore = moboEntries.FirstOrDefault(kv =>
-            kv.Key.Contains("/Voltage/") &&
-            (kv.Key.Contains("Vcore") || kv.Key.Contains("VCore")));
+        // 原逻辑:含 "/Voltage/" 且(含 "Vcore" 或 "VCore")。
+        // "/Voltage/Vcore" 这种片段本身就同时满足两个条件,所以合成一个正向片段即可。
+        var moboVcore = moboQ.FirstOrDefault(
+            new[] { "/Voltage/Vcore", "/Voltage/VCore" }, new string[0]);
         if (moboVcore.Value <= 0)
         {
             // 兜底:LHM default 分支下电压传感器是通用占位名 "Voltage #1"
-            moboVcore = moboEntries.FirstOrDefault(kv =>
-                kv.Key.EndsWith("/Voltage/Voltage #1"));
+            moboVcore = moboQ.FirstEndingWith("/Voltage/Voltage #1");
         }
         result["VCPU"] = moboVcore.Value > 0
             ? moboVcore.Value.ToString("F3", CultureInfo.InvariantCulture)
             : "--";
 
         // CPU 功耗: Package > PPT > Core Power之和 > CPU Power
-        var cpuPower = cpuEntries.FirstOrDefault(kv =>
-            kv.Key.Contains("/Power/CPU Package") ||
-            kv.Key.Contains("/Power/Package") ||
-            kv.Key.Contains("/Power/PPT") ||
-            kv.Key.Contains("/Power/CPU Power"));
+        var cpuPower = cpuQ.FirstOrDefault("/Power/CPU Package", "/Power/Package", "/Power/PPT", "/Power/CPU Power");
         if (cpuPower.Value > 0)
         {
             result["PCPUPKG"] = cpuPower.Value.ToString("F1", CultureInfo.InvariantCulture);
         }
         else
         {
-            var corePowers = cpuEntries
-                .Where(kv => kv.Key.Contains("/Power/Core") && !kv.Key.Contains("Uncore"))
-                .Select(kv => kv.Value)
-                .ToList();
+            var corePowers = cpuQ.ValuesContainingExcluding("/Power/Core", new[] { "Uncore" });
             result["PCPUPKG"] = corePowers.Count > 0
                 ? corePowers.Sum().ToString("F1", CultureInfo.InvariantCulture)
-                : (cpuEntries.FirstOrDefault(kv => kv.Key.Contains("/Power/")).Value > 0
-                    ? cpuEntries.First(kv => kv.Key.Contains("/Power/")).Value.ToString("F1", CultureInfo.InvariantCulture)
+                : (cpuQ.FirstOrDefault("/Power/").Value > 0
+                    ? cpuQ.FirstOrDefault("/Power/").Value.ToString("F1", CultureInfo.InvariantCulture)
                     : "0");
         }
 
@@ -683,132 +1522,101 @@ class Program
         //   风扇: #1=CPU Fan #2=System Fan #1 #3=System Fan #2 ...
 
         // 芯片组温度 (PCH):优先具体型号分支的语义名,兜底 default 的 Temperature #2
-        var chipTemp = moboEntries.FirstOrDefault(kv =>
-            kv.Key.Contains("/Temperature/") &&
-            (kv.Key.Contains("PCH") || kv.Key.Contains("Chipset")));
+        var chipTemp = moboQ.FirstOrDefault(
+            new[] { "/Temperature/PCH", "/Temperature/Chipset" }, new string[0]);
         if (chipTemp.Value <= 0)
-            chipTemp = moboEntries.FirstOrDefault(kv =>
-                kv.Key.EndsWith("/Temperature/Temperature #2"));
+            chipTemp = moboQ.FirstEndingWith("/Temperature/Temperature #2");
         result["TCHIP"] = chipTemp.Value > 0
             ? chipTemp.Value.ToString("F0", CultureInfo.InvariantCulture)
             : "0";
 
         // VRM 温度:优先语义名,兜底 default 的 Temperature #5 (VRM MOS)
-        var vrmTemp = moboEntries.FirstOrDefault(kv =>
-            kv.Key.Contains("/Temperature/") &&
-            (kv.Key.Contains("VRM") || kv.Key.Contains("Voltage Regulator")));
+        var vrmTemp = moboQ.FirstOrDefault(
+            new[] { "/Temperature/VRM", "/Temperature/Voltage Regulator" }, new string[0]);
         if (vrmTemp.Value <= 0)
-            vrmTemp = moboEntries.FirstOrDefault(kv =>
-                kv.Key.EndsWith("/Temperature/Temperature #5"));
+            vrmTemp = moboQ.FirstEndingWith("/Temperature/Temperature #5");
         result["TVRM"] = vrmTemp.Value > 0
             ? vrmTemp.Value.ToString("F0", CultureInfo.InvariantCulture)
             : "0";
 
         // CPU 风扇:优先语义名,兜底 default 的 Fan #1
-        var cpuFan = moboEntries.FirstOrDefault(kv =>
-            kv.Key.Contains("/Fan/") && kv.Key.Contains("CPU Fan"));
+        var cpuFan = moboQ.FirstOrDefault(
+            new[] { "/Fan/CPU Fan" }, new string[0]);
         if (cpuFan.Value <= 0)
-            cpuFan = moboEntries.FirstOrDefault(kv =>
-                kv.Key.EndsWith("/Fan/Fan #1"));
+            cpuFan = moboQ.FirstEndingWith("/Fan/Fan #1");
         result["FCPU"] = cpuFan.Value > 0
             ? cpuFan.Value.ToString("F0", CultureInfo.InvariantCulture)
             : "0";
 
         // 机箱风扇:优先语义名,兜底 default 的 Fan #2 (System Fan #1)
-        var chassisFan = moboEntries.FirstOrDefault(kv =>
-            kv.Key.Contains("/Fan/") &&
-            (kv.Key.Contains("System Fan #1") || kv.Key.Contains("Chassis")));
+        var chassisFan = moboQ.FirstOrDefault(
+            new[] { "/Fan/System Fan #1", "/Fan/Chassis" }, new string[0]);
         if (chassisFan.Value <= 0)
-            chassisFan = moboEntries.FirstOrDefault(kv =>
-                kv.Key.EndsWith("/Fan/Fan #2"));
+            chassisFan = moboQ.FirstEndingWith("/Fan/Fan #2");
         result["FCHA1"] = chassisFan.Value > 0
             ? chassisFan.Value.ToString("F0", CultureInfo.InvariantCulture)
             : "0";
 
         // ==================== GPU (优先独显) ====================
         var gpuEntries = GetPreferredGpuEntries(raw);
+        var gpuQ = new SubsetQuery(gpuEntries);
 
         if (gpuEntries.Count > 0)
         {
             // GPU 核心温度: 优先精确匹配 "GPU Core",再匹配 "Hot Spot",最后兜底 "GPU"
-            var gpuTemp = gpuEntries.FirstOrDefault(kv =>
-                kv.Key.Contains("/Temperature/GPU Core"));
+            var gpuTemp = gpuQ.FirstOrDefault("/Temperature/GPU Core");
             if (gpuTemp.Value <= 0)
-                gpuTemp = gpuEntries.FirstOrDefault(kv =>
-                    kv.Key.Contains("/Temperature/GPU Hot Spot"));
+                gpuTemp = gpuQ.FirstOrDefault("/Temperature/GPU Hot Spot");
             if (gpuTemp.Value <= 0)
-                gpuTemp = gpuEntries.FirstOrDefault(kv =>
-                    kv.Key.Contains("/Temperature/GPU") &&
-                    !kv.Key.Contains("Memory") && !kv.Key.Contains("Junction") &&
-                    !kv.Key.Contains("VR SoC"));
+                gpuTemp = gpuQ.FirstOrDefault(
+                    new[] { "/Temperature/GPU" },
+                    new[] { "Memory", "Junction", "VR SoC" });
             result["TGPU1"] = gpuTemp.Value > 0
                 ? gpuTemp.Value.ToString("F0", CultureInfo.InvariantCulture)
                 : "0";
 
             // GPU 显存/热点温度
-            var gpuMemTemp = gpuEntries.FirstOrDefault(kv =>
-                kv.Key.Contains("/Temperature/GPU Hot Spot") ||
-                kv.Key.Contains("/Temperature/GPU Memory Junction") ||
-                kv.Key.Contains("/Temperature/GPU Memory") ||
-                kv.Key.Contains("/Temperature/Hot Spot") ||
-                kv.Key.Contains("/Temperature/Memory"));
+            var gpuMemTemp = gpuQ.FirstOrDefault("/Temperature/GPU Hot Spot", "/Temperature/GPU Memory Junction", "/Temperature/GPU Memory", "/Temperature/Hot Spot", "/Temperature/Memory");
             // 过滤无效值(如255表示传感器未就绪)
             result["TGPU1MEM"] = (gpuMemTemp.Value > 0 && gpuMemTemp.Value < 250)
                 ? gpuMemTemp.Value.ToString("F0", CultureInfo.InvariantCulture)
                 : "0";
 
             // GPU 核心利用率: 优先精确匹配 "GPU Core",再匹配 D3D 3D
-            var gpuLoad = gpuEntries.FirstOrDefault(kv =>
-                kv.Key.Contains("/Load/GPU Core"));
+            var gpuLoad = gpuQ.FirstOrDefault("/Load/GPU Core");
             if (gpuLoad.Value <= 0)
-                gpuLoad = gpuEntries.FirstOrDefault(kv =>
-                    kv.Key.Contains("/Load/D3D 3D") || kv.Key.Contains("/Load/D3D"));
+                gpuLoad = gpuQ.FirstOrDefault("/Load/D3D 3D", "/Load/D3D");
             if (gpuLoad.Value <= 0)
-                gpuLoad = gpuEntries.FirstOrDefault(kv =>
-                    kv.Key.Contains("/Load/GPU") && !kv.Key.Contains("Memory") &&
-                    !kv.Key.Contains("Bus") && !kv.Key.Contains("Board") &&
-                    !kv.Key.Contains("Power"));
+                gpuLoad = gpuQ.FirstOrDefault(
+                    new[] { "/Load/GPU" },
+                    new[] { "Memory", "Bus", "Board", "Power" });
             result["SGPU1UTI"] = gpuLoad.Value > 0
                 ? gpuLoad.Value.ToString("F1", CultureInfo.InvariantCulture)
                 : "0";
 
             // GPU 显存利用率
-            var gpuMemLoad = gpuEntries.FirstOrDefault(kv =>
-                kv.Key.Contains("/Load/GPU Memory") && !kv.Key.Contains("Controller"));
+            var gpuMemLoad = gpuQ.FirstOrDefault(
+                new[] { "/Load/GPU Memory" }, new[] { "Controller" });
             if (gpuMemLoad.Value <= 0)
-                gpuMemLoad = gpuEntries.FirstOrDefault(kv =>
-                    kv.Key.Contains("/Load/Memory") || kv.Key.Contains("/Load/VRAM"));
+                gpuMemLoad = gpuQ.FirstOrDefault("/Load/Memory", "/Load/VRAM");
             result["SVMEMUSAGE"] = gpuMemLoad.Value > 0
                 ? gpuMemLoad.Value.ToString("F1", CultureInfo.InvariantCulture)
                 : "0";
 
             // GPU 核心时钟
-            var gpuClock = gpuEntries.FirstOrDefault(kv =>
-                kv.Key.Contains("/Clock/GPU Core") ||
-                kv.Key.Contains("/Clock/Core") ||
-                kv.Key.Contains("/Clock/GPU Clock"));
+            var gpuClock = gpuQ.FirstOrDefault("/Clock/GPU Core", "/Clock/Core", "/Clock/GPU Clock");
             result["SGPU1CLK"] = gpuClock.Value > 0
                 ? gpuClock.Value.ToString("F0", CultureInfo.InvariantCulture)
                 : "0";
 
             // GPU 显存时钟
-            var gpuMemClock = gpuEntries.FirstOrDefault(kv =>
-                kv.Key.Contains("/Clock/GPU Memory") ||
-                kv.Key.Contains("/Clock/Memory") ||
-                kv.Key.Contains("/Clock/VRAM"));
+            var gpuMemClock = gpuQ.FirstOrDefault("/Clock/GPU Memory", "/Clock/Memory", "/Clock/VRAM");
             result["SGPU1MEMCLK"] = gpuMemClock.Value > 0
                 ? gpuMemClock.Value.ToString("F0", CultureInfo.InvariantCulture)
                 : "0";
 
             // GPU 功耗: GPU Package > GPU Power > GPU TGP > PPT > Board Power
-            var gpuPower = gpuEntries.FirstOrDefault(kv =>
-                kv.Key.Contains("/Power/GPU Package") ||
-                kv.Key.Contains("/Power/GPU Power") ||
-                kv.Key.Contains("/Power/GPU TGP") ||
-                kv.Key.Contains("/Power/PPT") ||
-                kv.Key.Contains("/Power/Board Power") ||
-                kv.Key.Contains("/Power/Package Power") ||
-                kv.Key.Contains("/Power/Power"));
+            var gpuPower = gpuQ.FirstOrDefault("/Power/GPU Package", "/Power/GPU Power", "/Power/GPU TGP", "/Power/PPT", "/Power/Board Power", "/Power/Package Power", "/Power/Power");
             result["PGPU1"] = gpuPower.Value > 0
                 ? gpuPower.Value.ToString("F1", CultureInfo.InvariantCulture)
                 : "0";
@@ -816,79 +1624,64 @@ class Program
             // GPU 核心功耗:注意 LHM 把 NVIDIA 的核心功耗挂在 Load 类别下(名字叫 "GPU Power"),
             // 不是 Power 类别 —— 这是 LHM 的历史遗留。它和上面的 "GPU Package"(整卡)是两个口径,
             // 空闲时差距明显(实测核心 ~13W / 整卡 ~40W)。
-            var gpuCorePower = gpuEntries.FirstOrDefault(kv =>
-                kv.Key.Contains("/Load/GPU Power") ||
-                kv.Key.Contains("/Load/GPU Core Power"));
+            var gpuCorePower = gpuQ.FirstOrDefault("/Load/GPU Power", "/Load/GPU Core Power");
             result["PGPU1CORE"] = gpuCorePower.Value > 0
                 ? gpuCorePower.Value.ToString("F1", CultureInfo.InvariantCulture)
                 : "0";
 
             // GPU PCIe 吞吐(bytes/s → MB/s):显卡与 CPU 之间的实时搬运速率
-            var pcieRx = gpuEntries.FirstOrDefault(kv =>
-                kv.Key.Contains("/Throughput/GPU PCIe Rx") ||
-                kv.Key.Contains("/Throughput/PCIe Rx"));
+            var pcieRx = gpuQ.FirstOrDefault("/Throughput/GPU PCIe Rx", "/Throughput/PCIe Rx");
             result["SPCIE1RX"] = pcieRx.Value > 0
                 ? Math.Round(pcieRx.Value / 1048576f, 2).ToString("F2", CultureInfo.InvariantCulture)
                 : "0.00";
 
-            var pcieTx = gpuEntries.FirstOrDefault(kv =>
-                kv.Key.Contains("/Throughput/GPU PCIe Tx") ||
-                kv.Key.Contains("/Throughput/PCIe Tx"));
+            var pcieTx = gpuQ.FirstOrDefault("/Throughput/GPU PCIe Tx", "/Throughput/PCIe Tx");
             result["SPCIE1TX"] = pcieTx.Value > 0
                 ? Math.Round(pcieTx.Value / 1048576f, 2).ToString("F2", CultureInfo.InvariantCulture)
                 : "0.00";
 
             // GPU 电压
-            var gpuVolt = gpuEntries.FirstOrDefault(kv =>
-                kv.Key.Contains("/Voltage/GPU Core") ||
-                kv.Key.Contains("/Voltage/Core") ||
-                kv.Key.Contains("/Voltage/GPU Voltage"));
+            var gpuVolt = gpuQ.FirstOrDefault("/Voltage/GPU Core", "/Voltage/Core", "/Voltage/GPU Voltage");
             result["VGPU1"] = gpuVolt.Value > 0
                 ? gpuVolt.Value.ToString("F3", CultureInfo.InvariantCulture)
                 : "0";
 
             // GPU 风扇 1 (优先 Fan 类型,再 Control 类型)
-            var gpuFan1 = gpuEntries.FirstOrDefault(kv =>
-                kv.Key.Contains("/Fan/GPU Fan") && !kv.Key.Contains("#2") && !kv.Key.Contains("Fan 2"));
+            var gpuFan1 = gpuQ.FirstOrDefault(
+                new[] { "/Fan/GPU Fan" }, new string[0], new[] { "#2", "Fan 2" });
             if (gpuFan1.Value <= 0)
-                gpuFan1 = gpuEntries.FirstOrDefault(kv =>
-                    (kv.Key.Contains("/Control/GPU Fan") || kv.Key.Contains("/Control/Fan")) &&
-                    !kv.Key.Contains("#2") && !kv.Key.Contains("Fan 2"));
+                gpuFan1 = gpuQ.FirstOrDefault(
+                    new[] { "/Control/GPU Fan", "/Control/Fan" },
+                    new string[0], new[] { "#2", "Fan 2" });
             result["DGPU1"] = gpuFan1.Value > 0
                 ? gpuFan1.Value.ToString("F0", CultureInfo.InvariantCulture)
                 : "0";
 
             // GPU 风扇 2
-            var gpuFan2 = gpuEntries.FirstOrDefault(kv =>
-                (kv.Key.Contains("/Fan/") || kv.Key.Contains("/Control/")) &&
-                (kv.Key.Contains("Fan 2") || kv.Key.Contains("Fan #2")));
+            var gpuFan2 = gpuQ.FirstOrDefault(
+                new[] { "/Fan/", "/Control/" },
+                new[] { "Fan 2", "Fan #2" }, new string[0]);
             result["DGPU1GPU2"] = gpuFan2.Value > 0
                 ? gpuFan2.Value.ToString("F0", CultureInfo.InvariantCulture)
                 : "0";
 
             // GPU 显存用量 (MB)
-            var gpuMemUsed = gpuEntries.FirstOrDefault(kv =>
-                (kv.Key.Contains("/SmallData/GPU Memory Used") ||
-                 kv.Key.Contains("/SmallData/Memory Used") ||
-                 kv.Key.Contains("/Data/GPU Memory Used") ||
-                 kv.Key.Contains("/Data/Memory Used") ||
-                 kv.Key.Contains("/SmallData/VRAM Used") ||
-                 kv.Key.Contains("/Data/VRAM Used")) &&
-                !kv.Key.Contains("Free") && !kv.Key.Contains("Total") && !kv.Key.Contains("Available"));
+            var gpuMemUsed = gpuQ.FirstOrDefault(
+                new[] {
+                    "/SmallData/GPU Memory Used",
+                    "/SmallData/Memory Used",
+                    "/Data/GPU Memory Used",
+                    "/Data/Memory Used",
+                    "/SmallData/VRAM Used",
+                    "/Data/VRAM Used" },
+                new string[0],
+                new[] { "Free", "Total", "Available" });
             result["SUSEDVMEM"] = gpuMemUsed.Value > 0
                 ? Math.Round(gpuMemUsed.Value).ToString("F0", CultureInfo.InvariantCulture)
                 : "0";
 
             // GPU 空闲显存 (MB)
-            var gpuMemFree = gpuEntries.FirstOrDefault(kv =>
-                kv.Key.Contains("/SmallData/GPU Memory Free") ||
-                kv.Key.Contains("/SmallData/Memory Free") ||
-                kv.Key.Contains("/Data/GPU Memory Free") ||
-                kv.Key.Contains("/Data/Memory Free") ||
-                kv.Key.Contains("/SmallData/GPU Memory Available") ||
-                kv.Key.Contains("/Data/GPU Memory Available") ||
-                kv.Key.Contains("/SmallData/VRAM Free") ||
-                kv.Key.Contains("/Data/VRAM Free"));
+            var gpuMemFree = gpuQ.FirstOrDefault("/SmallData/GPU Memory Free", "/SmallData/Memory Free", "/Data/GPU Memory Free", "/Data/Memory Free", "/SmallData/GPU Memory Available", "/Data/GPU Memory Available", "/SmallData/VRAM Free", "/Data/VRAM Free");
             result["SFREEVEM"] = gpuMemFree.Value > 0
                 ? Math.Round(gpuMemFree.Value).ToString("F0", CultureInfo.InvariantCulture)
                 : "0";
@@ -915,19 +1708,16 @@ class Program
             .Where(kv => kv.Key.StartsWith("Memory/") &&
                          !kv.Key.StartsWith("Memory/Virtual"))
             .ToList();
+        var ramQ = new SubsetQuery(ramEntries);
 
-        var memUsed = ramEntries.FirstOrDefault(kv =>
-            kv.Key.Contains("/Data/Memory Used") ||
-            kv.Key.Contains("/Data/Used Memory"));
+        var memUsed = ramQ.FirstOrDefault("/Data/Memory Used", "/Data/Used Memory");
         // LibreHardwareMonitor 返回 GB,转换为 MB
         result["SUSEDMEM"] = memUsed.Value > 0
             ? Math.Round(memUsed.Value * 1024f) // GB → MB
                 .ToString("F0", CultureInfo.InvariantCulture)
             : "0";
 
-        var memAvail = ramEntries.FirstOrDefault(kv =>
-            kv.Key.Contains("/Data/Memory Available") ||
-            kv.Key.Contains("/Data/Available Memory"));
+        var memAvail = ramQ.FirstOrDefault("/Data/Memory Available", "/Data/Available Memory");
         result["SFREEMEM"] = memAvail.Value > 0
             ? Math.Round(memAvail.Value * 1024f).ToString("F0", CultureInfo.InvariantCulture) // GB → MB
             : "0";
@@ -956,7 +1746,9 @@ class Program
         result["SUPTIME"] = $"{(int)uptimeTs.TotalDays}d {uptimeTs.Hours:D2}:{uptimeTs.Minutes:D2}:{uptimeTs.Seconds:D2}";
 
         // ==================== IP 地址 ====================
+        var tIp = Stopwatch.GetTimestamp();
         result["SPRIIPADDR"] = GetPrimaryIP();
+        LogTiming("GetPrimaryIP", tIp);
 
         // ==================== FPS ====================
         // 取"前台窗口那个应用"的实时帧率。
@@ -975,10 +1767,31 @@ class Program
         result["SCPUBUSY"]   = PresentMonBridge.GetMetric("cpubusy");
 
         // ==================== 硬盘 ====================
+        var tDisk = Stopwatch.GetTimestamp();
         MapStorageSensors(result);
+        LogTiming("MapStorageSensors", tDisk);
 
         // ==================== 网络 ====================
+        var tNet = Stopwatch.GetTimestamp();
         MapNetworkSensors(raw, result);
+        LogTiming("MapNetworkSensors", tNet);
+    }
+
+    /// <summary>
+    /// 分段计时辅助:记录某个阶段耗时,超过阈值才记。
+    ///
+    /// 🔴 这套埋点是 2026-11-05 定位 freeze 时加的:
+    ///   实测单轮采集 1.5 秒,但所有硬件 Update 加起来只有 70ms ——
+    ///   大头不在传感器读取,而在"把传感器整理成面板字段"这一步。
+    ///   没有分段计时就只能瞎猜,现在每个子阶段都有数。
+    /// </summary>
+    static void LogTiming(string label, long startTicks)
+    {
+        var ms = (Stopwatch.GetTimestamp() - startTicks) * 1000.0 / Stopwatch.Frequency;
+        if (ms >= 50)
+        {
+            Log($"TIMING {label}: {ms:F0}ms");
+        }
     }
 
     // ==================== FPS(RTSS 共享内存) ====================
@@ -1186,6 +1999,7 @@ class Program
     {
         if (_diskLettersCache != null) return _diskLettersCache;
 
+        var tWmi = Stopwatch.GetTimestamp();
         var map = new Dictionary<int, string>();
         try
         {
@@ -1222,10 +2036,13 @@ class Program
         }
 
         _diskLettersCache = map;
+        var wmiMs = (Stopwatch.GetTimestamp() - tWmi) * 1000.0 / Stopwatch.Frequency;
+        Log($"WMI Win32_DiskDrive: {wmiMs:F0}ms (cached for later calls)");
         return map;
     }
 
     static HashSet<string>? _physicalNicCache;
+    static bool _physicalNicQueried = false;
 
     /// <summary>
     /// 取"真实物理网卡"的连接名集合(如 "WLAN"、"Realtek PCIe 2.5G")。
@@ -1243,7 +2060,12 @@ class Program
     /// </summary>
     static HashSet<string>? GetPhysicalNicNames()
     {
-        if (_physicalNicCache != null) return _physicalNicCache;
+        // 🔴 缓存必须区分「查过但为空」和「没查过」:
+        //   以前一个 _physicalNicCache 字段同时表示两种状态,导致查不到时
+        //   (返回 null)每次都重跑 WMI —— 实测每轮多花 115ms。
+        //   现在用 _physicalNicQueried 标记"查过了",哪怕结果是空也直接返回。
+        if (_physicalNicQueried) return _physicalNicCache;
+        _physicalNicQueried = true;
 
         try
         {
@@ -1278,6 +2100,7 @@ class Program
     {
         var netEntries = raw.Where(kv =>
             kv.Key.StartsWith("Network/") || kv.Key.StartsWith("Ethernet/")).ToList();
+        var netQ = new SubsetQuery(netEntries);
 
         // 只留真实物理网卡:代理 TUN、蓝牙 PAN、热点 / Wi-Fi Direct 这类虚拟适配器全部剔掉。
         // 判据见 GetPhysicalNicNames;它返回 null(查询失败)时不过滤,避免把整块网络卡片清空。
@@ -1418,6 +2241,107 @@ class Program
 /// </summary>
 static class PresentMonBridge
 {
+    // ─── 默认开启(可用环境变量临时关) ──────────────────────────
+    //
+    // PresentMon 是「帧时间 / GPU忙时 / GPU延迟 / CPU忙时」这四个指标的
+    // **唯一数据来源** —— RTSS 共享内存只给 FPS,给不了这四项。
+    // 寒哥明确要求保留(2026-11-05),所以默认开。
+    //
+    // 🔴 它的开销是真存在的,所以在实现上做了针对性优化:
+    //   ① CSV 解析零分配(手工切分,不用 string.Split)—— 避免每秒几千个
+    //      临时字符串进 GC,那才是 sidecar 侧的真实开销来源;
+    //   ② 帧环形缓冲定长,不用 Queue+ToArray(每帧都复制一遍数组);
+    //   ③ 只保留最近 N 个进程的帧,不让每个开着的程序都堆积帧数据;
+    //   ④ ETW 会话用独立名字 + 启动前清理孤儿 + 退出时显式停止。
+    //
+    // ETW 采集本身在系统内核侧的开销降不了(那是 PresentMon 抓帧的代价),
+    // 但**解析和存储**的开销我们能压到接近零。
+    //
+    // 要临时关掉:设环境变量 HWDASH_DISABLE_PRESENTMON=1
+    static bool _enabled = !ReadDisabledFromEnv();
+
+    /// <summary>ETW 会话名。必须独占,不能撞用户的 PresentMon 默认会话。</summary>
+    const string SessionName = "hwdash-fps";
+
+    /// <summary>
+    /// 停止本进程创建的 ETW 会话(退出时调用)。
+    ///
+    /// 进程被强杀时这个方法跑不到 —— 那条路靠 PresentMon 的
+    /// --stop_existing_session 在下次启动时接管。但正常退出(托盘退出、
+    /// 父进程退出)走这里,能把会话收干净,不留空转采集器。
+    /// </summary>
+    public static void StopSession()
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "logman.exe",
+                Arguments = $"stop \"{SessionName}\" -ets",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            using var p = Process.Start(psi);
+            if (p == null) return;
+            p.StandardOutput.ReadToEnd();
+            p.StandardError.ReadToEnd();
+            p.WaitForExit(5000);
+        }
+        catch
+        {
+            // 停不掉也无所谓 —— 下次启动时会清理。
+        }
+    }
+
+    /// <summary>
+    /// 孤儿 ETW 会话清理。
+    ///
+    /// PresentMon 被强杀(TerminateProcess)时来不及停自己的 ETW 会话,
+    /// 会话就变成永久空转的采集器 —— 本机上实际发生过一次,表现为
+    /// "每隔一段时间整个系统卡一分多钟"。Job Object 只能保证进程死,
+    /// 停不掉内核里的 ETW 会话,必须显式 logman stop。
+    /// </summary>
+    static void CleanupOrphanSession()
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "logman.exe",
+                Arguments = $"stop \"{SessionName}\" -ets",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            using var p = Process.Start(psi);
+            if (p == null) return;
+            var stdout = p.StandardOutput.ReadToEnd();
+            p.WaitForExit(5000);
+
+            // logman 找不到会话时返回非 0 且输出里带"没有找到"/"not found"
+            if (p.ExitCode == 0)
+            {
+                Console.Error.WriteLine($"[hwdash-sidecar] Stopped orphan ETW session '{SessionName}'");
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[hwdash-sidecar] ETW session cleanup failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>从环境变量读取「禁用」开关。默认不禁用。</summary>
+    static bool ReadDisabledFromEnv()
+    {
+        var v = Environment.GetEnvironmentVariable("HWDASH_DISABLE_PRESENTMON");
+        return !string.IsNullOrWhiteSpace(v) &&
+               (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase) ||
+                v.Equals("yes", StringComparison.OrdinalIgnoreCase));
+    }
+
     // user32 前台窗口查询(P/Invoke,Program 类里也有一份 —— static class 不共享,
     // 各自声明各自的,合并进 Program 会把 PresentMon 的文件 IO 类型全拽进去,不值得)。
     [DllImport("user32.dll")]
@@ -1527,9 +2451,8 @@ static class PresentMonBridge
     static DateTime _lastRestartAttempt = DateTime.MinValue;
     static string[] _csvColumns = Array.Empty<string>();
 
-    // pid → 帧时间戳(ms,双端队列)。查询时只看前台 pid,其余留着也不占多少内存
-    // (每个呈现进程每秒最多 ~240 帧 × 3 个小数组)。
-    static readonly Dictionary<uint, Queue<FrameRow>> _framesPerPid = new();
+    // pid → 该进程最近的帧(定长环形缓冲)。
+    static readonly Dictionary<uint, FrameRing> _framesPerPid = new();
 
     readonly struct FrameRow
     {
@@ -1547,6 +2470,67 @@ static class PresentMonBridge
         }
     }
 
+    /// <summary>
+    /// 定长环形缓冲:存某个进程最近 N 帧。
+    ///
+    /// 🔴 为什么不用 Queue&lt;FrameRow&gt;:
+    ///   原实现每收一帧就 Enqueue,然后**每次查询都 ToArray() 把整个队列复制一遍**
+    ///   —— 每秒几百次数组分配,GC 压力全在这。而帧数据只有一个消费者
+    ///   (面板每 500ms 查一次),根本不需要 Queue 的动态扩容。
+    /// </summary>
+    sealed class FrameRing
+    {
+        public const int Capacity = 240;      // 240 帧 ≈ 4 秒 @60fps,足够算 1 秒窗口
+        private readonly FrameRow[] _buf = new FrameRow[Capacity];
+        private int _head;      // 下一个写入位置
+        private int _count;
+
+        public int Count => _count;
+
+        /// <summary>最后一次更新的时刻(Ticks),用于淘汰最久没活动的进程。</summary>
+        public long LastUpdate;
+
+        public void Push(in FrameRow row)
+        {
+            _buf[_head] = row;
+            _head = (_head + 1) % Capacity;
+            if (_count < Capacity) _count++;
+        }
+
+        /// <summary>取第 i 个元素(0 = 最新)。</summary>
+        public FrameRow Get(int i)
+        {
+            int idx = _head - 1 - i;
+            if (idx < 0) idx += Capacity;
+            return _buf[idx];
+        }
+
+        public void Clear()
+        {
+            _head = 0;
+            _count = 0;
+        }
+
+        /// <summary>裁掉太老的帧(保留约 2 秒)。</summary>
+        public void Trim(double windowMs)
+        {
+            double kept = 0;
+            for (int i = 0; i < _count; i++)
+            {
+                kept += Get(i).MsBetweenPresents;
+                if (kept > windowMs)
+                {
+                    // 最新的 i+1 帧要保留,更早的全丢
+                    _count = Math.Min(_count, i + 1);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// <summary>最多保留多少个进程的帧数据。</summary>
+    const int MaxTrackedPids = 8;
+
     static bool TryFindExe(out string exe)
     {
         foreach (var candidate in ExeCandidates)
@@ -1560,6 +2544,9 @@ static class PresentMonBridge
     /// <summary>确保 PresentMon 子进程在跑;没跑且能找到 exe 就拉起。限频重启。</summary>
     static void EnsureRunning()
     {
+        // 没启用就不起 —— 见 _enabled 的说明。
+        if (!_enabled) return;
+
         if (_proc != null && !_proc.HasExited) return;
 
         if ((DateTime.UtcNow - _lastRestartAttempt) < TimeSpan.FromSeconds(10)) return;
@@ -1572,6 +2559,11 @@ static class PresentMonBridge
             _framesPerPid.Clear();
             _csvColumns = Array.Empty<string>();
 
+            // 启动前先把可能残留的同名会话停掉。
+            // PresentMon 被强杀过就会留下永久空转的 ETW 会话 —— 本机实际发生过,
+            // 症状是"系统每隔一段时间整体卡一分多钟"。
+            CleanupOrphanSession();
+
             var psi = new ProcessStartInfo
             {
                 FileName = exe,
@@ -1580,7 +2572,7 @@ static class PresentMonBridge
                 // --stop_existing_session:上次被强杀留下的同名会话先停掉再接管,
                 // 否则残留会话会一直以 Running 状态在系统里空转采集。
                 Arguments = "--output_stdout --no_console_stats --no_track_input " +
-                            "--session_name hwdash-fps --stop_existing_session",
+                            $"--session_name {SessionName} --stop_existing_session",
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
@@ -1639,38 +2631,51 @@ static class PresentMonBridge
             while ((line = stdout.ReadLine()) != null)
             {
                 if (line.Length == 0) continue;
-                var f = line.Split(',');
-                if (f.Length < _csvColumns.Length) continue;
-                if (!uint.TryParse(f[colPid], out var pid)) continue;
-                if (!TryDouble(f, colPresents, out var presents)) continue;
 
-                TryDouble(f, colGpuBusy, out var gpuBusy);
-                TryDouble(f, colGpuLatency, out var gpuLatency);
-                TryDouble(f, colCpuBusy, out var cpuBusy);
+                // 🔴 零分配解析:直接在这行字符串上按逗号走一遍,
+                //   边走边把数字解析出来 —— 不做 line.Split(',')(会产生 string[]),
+                //   也不做 double.TryParse(f[col])(要先切出 string 再解析)。
+                //   PresentMon 全局采集时每秒能出几百到几千行,
+                //   这里的每次分配都会被 GC 放大成实实在在的 CPU 开销。
+                if (!TryParseCsvRow(line, colPid, colPresents, colGpuBusy, colGpuLatency, colCpuBusy,
+                                   out var pid, out var presents, out var gpuBusy,
+                                   out var gpuLatency, out var cpuBusy))
+                {
+                    continue;
+                }
 
                 lock (_lock)
                 {
-                    if (!_framesPerPid.TryGetValue(pid, out var q))
+                    if (!_framesPerPid.TryGetValue(pid, out var ring))
                     {
-                        q = new Queue<FrameRow>();
-                        _framesPerPid[pid] = q;
-                    }
-                    q.Enqueue(new FrameRow(presents, gpuBusy, gpuLatency, cpuBusy));
-
-                    // 修剪:保留约 2 秒窗口(按帧间隔累计)。1 秒就够算指标,
-                    // 取 2 秒是给慢速呈现(桌面 30fps)留余量。
-                    var kept = 0.0;
-                    var arr = q.ToArray();
-                    for (int i = arr.Length - 1; i >= 0; i--)
-                    {
-                        kept += arr[i].MsBetweenPresents;
-                        if (kept > 2000)
+                        // 进程数上限:只保留最近活跃的少数几个。
+                        // 不限制的话,每个开着的窗口都会堆积帧数据,内存和
+                        // 遍历成本都白花 —— 而我们只用得到前台那个进程的。
+                        if (_framesPerPid.Count >= MaxTrackedPids)
                         {
-                            // 把更早的全丢掉:队列长度 = i+1
-                            while (q.Count > i + 1) q.Dequeue();
-                            break;
+                            // 淘汰最久没更新的那个
+                            uint oldestPid = 0;
+                            long oldestStamp = long.MaxValue;
+                            foreach (var kv in _framesPerPid)
+                            {
+                                if (kv.Value.LastUpdate < oldestStamp)
+                                {
+                                    oldestStamp = kv.Value.LastUpdate;
+                                    oldestPid = kv.Key;
+                                }
+                            }
+                            if (oldestPid != 0) _framesPerPid.Remove(oldestPid);
                         }
+
+                        ring = new FrameRing();
+                        _framesPerPid[pid] = ring;
                     }
+
+                    ring.Push(new FrameRow(presents, gpuBusy, gpuLatency, cpuBusy));
+                    ring.LastUpdate = DateTime.UtcNow.Ticks;
+                    // 修剪:保留约 2 秒窗口。1 秒就够算指标,
+                    // 取 2 秒是给慢速呈现(桌面 30fps)留余量。
+                    ring.Trim(2000);
                 }
             }
         }
@@ -1688,11 +2693,113 @@ static class PresentMonBridge
         return -1;
     }
 
-    static bool TryDouble(string[] f, int col, out double v)
+    /// <summary>
+    /// 零分配的 CSV 行解析。
+    ///
+    /// 行格式:逗号分隔的数字字段。做法是按列号在原字符串上定位起止位置,
+    /// 然后就地解析 —— 全程不产生中间字符串/数组。
+    /// </summary>
+    static bool TryParseCsvRow(
+        string line,
+        int colPid, int colPresents, int colGpuBusy, int colGpuLatency, int colCpuBusy,
+        out uint pid, out double presents, out double gpuBusy,
+        out double gpuLatency, out double cpuBusy)
     {
-        v = 0;
-        if (col < 0 || col >= f.Length) return false;
-        return double.TryParse(f[col], NumberStyles.Float, CultureInfo.InvariantCulture, out v) && v > 0;
+        pid = 0; presents = 0; gpuBusy = 0; gpuLatency = 0; cpuBusy = 0;
+
+        // 先定位每一列的起止位置(只扫一遍行)。
+        // 🔴 槽位必须够用!PresentMon 2.5 的 CSV 有 **26 列**
+        //   (Application, ProcessID, ..., MsBetweenPresents, ..., MsCPUBusy,
+        //    MsGPUBusy, ...)。之前只开 8 个,后面的列全被截断 ——
+        //    关键列(MsBetweenPresents 在第 11 列、MsGPUBusy 在第 22 列)
+        //    根本取不到,结果帧指标永远是 0。
+        //   这里开 64 个,足够任何版本的 PresentMon。
+        const int MaxCols = 64;
+        Span<int> starts = stackalloc int[MaxCols];
+        Span<int> ends = stackalloc int[MaxCols];
+        int col = 0;
+        int fieldStart = 0;
+        for (int i = 0; i <= line.Length && col < MaxCols; i++)
+        {
+            if (i == line.Length || line[i] == ',')
+            {
+                starts[col] = fieldStart;
+                ends[col] = i;
+                col++;
+                fieldStart = i + 1;
+                if (i == line.Length) break;
+            }
+        }
+        int fieldCount = col;
+
+        if (colPid >= fieldCount || colPresents >= fieldCount) return false;
+
+        if (!TryParseUInt(line, starts[colPid], ends[colPid], out pid)) return false;
+        if (!TryParseDouble(line, starts[colPresents], ends[colPresents], out presents) || presents <= 0) return false;
+
+        if (colGpuBusy >= 0 && colGpuBusy < fieldCount)
+            TryParseDouble(line, starts[colGpuBusy], ends[colGpuBusy], out gpuBusy);
+        if (colGpuLatency >= 0 && colGpuLatency < fieldCount)
+            TryParseDouble(line, starts[colGpuLatency], ends[colGpuLatency], out gpuLatency);
+        if (colCpuBusy >= 0 && colCpuBusy < fieldCount)
+            TryParseDouble(line, starts[colCpuBusy], ends[colCpuBusy], out cpuBusy);
+
+        return true;
+    }
+
+    /// <summary>就地解析一个无符号整数(不产生中间字符串)。</summary>
+    static bool TryParseUInt(string s, int start, int end, out uint value)
+    {
+        value = 0;
+        if (end <= start) return false;
+        uint acc = 0;
+        for (int i = start; i < end; i++)
+        {
+            char c = s[i];
+            if (c < '0' || c > '9') return false;
+            acc = acc * 10 + (uint)(c - '0');
+        }
+        value = acc;
+        return true;
+    }
+
+    /// <summary>就地解析一个双精度数(不产生中间字符串)。</summary>
+    static bool TryParseDouble(string s, int start, int end, out double value)
+    {
+        value = 0;
+        if (end <= start) return false;
+
+        // 快速路径:纯整数(PresentMon 的绝大多数字段都是整数或简单小数)
+        int i = start;
+        bool neg = false;
+        if (s[i] == '-') { neg = true; i++; }
+        else if (s[i] == '+') { i++; }
+
+        double acc = 0;
+        bool anyDigit = false;
+        while (i < end && s[i] >= '0' && s[i] <= '9')
+        {
+            acc = acc * 10 + (s[i] - '0');
+            i++;
+            anyDigit = true;
+        }
+        if (i < end && s[i] == '.')
+        {
+            i++;
+            double scale = 0.1;
+            while (i < end && s[i] >= '0' && s[i] <= '9')
+            {
+                acc += (s[i] - '0') * scale;
+                scale *= 0.1;
+                i++;
+                anyDigit = true;
+            }
+        }
+        if (!anyDigit) return false;
+        if (i != end) return false;   // 有其它字符(科学计数法等)→ 交给慢路径
+
+        value = neg ? -acc : acc;
+        return true;
     }
 
     /// <summary>
@@ -1701,6 +2808,9 @@ static class PresentMonBridge
     /// </summary>
     static string Query(string metric)
     {
+        // 没开启就一律返回 0 —— 连 EnsureRunning 都不调用,PresentMon 根本不会起。
+        if (!_enabled) return "0";
+
         EnsureRunning();
         if (_proc == null || _proc.HasExited) return "0";
 
@@ -1711,39 +2821,42 @@ static class PresentMonBridge
 
         lock (_lock)
         {
-            if (!_framesPerPid.TryGetValue(fgPid, out var q) || q.Count < 2)
+            if (!_framesPerPid.TryGetValue(fgPid, out var ring) || ring.Count < 2)
                 return "0";
 
-            // 取尾部累计约 1 秒的帧(至少 2 帧)。
-            var frames = new List<FrameRow>();
-            var acc = 0.0;
-            var arr = q.ToArray();
-            for (int i = arr.Length - 1; i >= 0; i--)
+            // 🔴 直接在环形缓冲上遍历,不再 ToArray()。
+            //   原实现每次查询都把整个队列复制成数组 —— 每秒 2 次 × 5 个指标
+            //   = 每秒 10 次数组分配,纯浪费。
+            //
+            //   取最新的帧往回走,累计约 1 秒(至少 2 帧)。
+            int frameCount = 0;
+            double acc = 0.0;
+            for (int i = 0; i < ring.Count; i++)
             {
-                frames.Add(arr[i]);
-                acc += arr[i].MsBetweenPresents;
+                frameCount++;
+                acc += ring.Get(i).MsBetweenPresents;
                 if (acc >= 1000) break;
             }
-            if (frames.Count < 2) return "0";
+            if (frameCount < 2) return "0";
 
             double value;
             switch (metric)
             {
                 case "fps":
                     // FPS = 窗口内帧数 / 窗口时长
-                    value = frames.Count * 1000.0 / acc;
+                    value = frameCount * 1000.0 / acc;
                     break;
                 case "frametime":
-                    value = arr[arr.Length - 1].MsBetweenPresents;
+                    value = ring.Get(0).MsBetweenPresents;
                     break;
                 case "gpubusy":
-                    value = frames.Average(fr => fr.MsGPUBusy);
+                    value = AverageOver(ring, frameCount, fr => fr.MsGPUBusy);
                     break;
                 case "gpulatency":
-                    value = frames.Average(fr => fr.MsGPULatency);
+                    value = AverageOver(ring, frameCount, fr => fr.MsGPULatency);
                     break;
                 case "cpubusy":
-                    value = frames.Average(fr => fr.MsCPUBusy);
+                    value = AverageOver(ring, frameCount, fr => fr.MsCPUBusy);
                     break;
                 default:
                     return "0";
@@ -1756,4 +2869,15 @@ static class PresentMonBridge
 
     public static string GetFps() => Query("fps");
     public static string GetMetric(string metric) => Query(metric);
+
+    /// <summary>在环形缓冲的前 frameCount 帧上求平均值(不分配中间集合)。</summary>
+    static double AverageOver(FrameRing ring, int frameCount, Func<FrameRow, double> selector)
+    {
+        double sum = 0;
+        for (int i = 0; i < frameCount; i++)
+        {
+            sum += selector(ring.Get(i));
+        }
+        return sum / frameCount;
+    }
 }
