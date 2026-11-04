@@ -1251,22 +1251,45 @@ class Program
     sealed class SubsetQuery
     {
         private readonly List<KeyValuePair<string, float>> _items;
-        private readonly Dictionary<string, List<KeyValuePair<string, float>>> _bySensorType;
+        private readonly Dictionary<string, List<IndexedItem>> _bySensorType;
+
+        /// <summary>
+        /// 各传感器类型组里的条目,**带原始索引**。
+        ///
+        /// 🔴 为什么要有原始索引:
+        ///   查询语义是「取**原始顺序里第一个**匹配的条目」。缩小范围后如果只在
+        ///   组内找第一个,当查询片段**横跨多种类型**时就会取错 ——
+        ///   例如 SUSEDVMEM 的片段同时含 "/SmallData/..." 和 "/Data/...",
+        ///   两组的条目在原始列表里是交错的,组内第一个 ≠ 全局第一个。
+        ///
+        ///   带上原始索引,合并多组后按索引排序,「第一个」的含义就与原始实现一致。
+        /// </summary>
+        readonly struct IndexedItem
+        {
+            public readonly int Index;
+            public readonly KeyValuePair<string, float> Item;
+            public IndexedItem(int index, KeyValuePair<string, float> item)
+            {
+                Index = index;
+                Item = item;
+            }
+        }
 
         public SubsetQuery(List<KeyValuePair<string, float>> items)
         {
             _items = items;
-            _bySensorType = new Dictionary<string, List<KeyValuePair<string, float>>>(StringComparer.OrdinalIgnoreCase);
-            foreach (var kv in items)
+            _bySensorType = new Dictionary<string, List<IndexedItem>>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < items.Count; i++)
             {
+                var kv = items[i];
                 var parts = kv.Key.Split('/');
                 if (parts.Length < 3) continue;
                 if (!_bySensorType.TryGetValue(parts[2], out var list))
                 {
-                    list = new List<KeyValuePair<string, float>>();
+                    list = new List<IndexedItem>();
                     _bySensorType[parts[2]] = list;
                 }
-                list.Add(kv);
+                list.Add(new IndexedItem(i, kv));
             }
         }
 
@@ -1288,31 +1311,75 @@ class Program
         /// </summary>
         public KeyValuePair<string, float> FirstOrDefault(params string[] fragments)
         {
-            // 先按第一个能解析出类型的片段缩小范围。
-            List<KeyValuePair<string, float>>? scope = null;
+            foreach (var kv in Scan(fragments, null, null))
+            {
+                if (ContainsAny(kv.Key, fragments)) return kv;
+            }
+            return default;
+        }
+
+        /// <summary>
+        /// 收集候选条目:按片段涉及的所有传感器类型分组,再按**原始索引**合并排序。
+        ///
+        /// 🔴 语义保证(与原始全量扫描完全一致):
+        ///   - 合并后按原始索引排序 ⇒ 遍历顺序与原始列表相同;
+        ///   - 涉及多种类型时,各组的条目会按原始位置交错排列(而不是"先 A 组再 B 组");
+        ///   - 某个类型在子集里不存在时**不会放弃** —— 其它类型的片段照样能匹配
+        ///     (原实现是全量扫描,一定能找到;这里必须等价)。
+        ///
+        /// 片段里解析不出类型时(比如 "/Clock/"),退回全量扫描。
+        /// </summary>
+        private List<KeyValuePair<string, float>> Scan(
+            string[] fragments, string[]? required, string[]? exclude)
+        {
+            // 收集涉及的类型
+            var types = new List<string>();
+            bool anyTypeResolved = false;
             foreach (var frag in fragments)
             {
                 var type = ExtractSensorType(frag);
                 if (type == null) continue;
-                if (_bySensorType.TryGetValue(type, out var list))
-                {
-                    scope = list;
-                    break;
-                }
-                // 该类型在这个子集里一条都没有 ⇒ 整组都不可能匹配。
-                return default;
+                anyTypeResolved = true;
+                if (!types.Contains(type)) types.Add(type);
             }
 
-            var haystack = scope ?? _items;
-            foreach (var kv in haystack)
+            if (!anyTypeResolved)
             {
-                foreach (var frag in fragments)
-                {
-                    if (kv.Key.Contains(frag, StringComparison.Ordinal))
-                        return kv;
-                }
+                // 片段里没有类型信息 ⇒ 全量扫描(保证行为不变)
+                return _items;
             }
-            return default;
+
+            // 把所有涉及类型的组按原始索引合并
+            var merged = new List<IndexedItem>();
+            bool found = false;
+            foreach (var type in types)
+            {
+                if (!_bySensorType.TryGetValue(type, out var list)) continue;
+                found = true;
+                merged.AddRange(list);
+            }
+
+            if (!found)
+            {
+                // 一个涉及的类型都不存在 ⇒ 整组都不可能匹配 ⇒ 空
+                return new List<KeyValuePair<string, float>>();
+            }
+
+            merged.Sort((a, b) => a.Index.CompareTo(b.Index));
+
+            var result = new List<KeyValuePair<string, float>>(merged.Count);
+            foreach (var m in merged) result.Add(m.Item);
+            return result;
+        }
+
+        /// <summary>key 是否包含任一给定片段。</summary>
+        static bool ContainsAny(string key, string[] fragments)
+        {
+            foreach (var frag in fragments)
+            {
+                if (key.Contains(frag, StringComparison.Ordinal)) return true;
+            }
+            return false;
         }
 
         /// <summary>
@@ -1331,30 +1398,10 @@ class Program
         public KeyValuePair<string, float> FirstOrDefault(
             string[] include, string[] exclude)
         {
-            List<KeyValuePair<string, float>>? scope = null;
-            foreach (var frag in include)
+            // 候选集:涉及的所有类型按原始索引合并(见 Scan 的说明)
+            foreach (var kv in Scan(include, null, exclude))
             {
-                var type = ExtractSensorType(frag);
-                if (type == null) continue;
-                if (_bySensorType.TryGetValue(type, out var list))
-                {
-                    scope = list;
-                    break;
-                }
-                // 该类型在这个子集里一条都没有 ⇒ 没有任何条目能同时含该片段
-                // 且含另一个 include 片段。返回空与原逻辑等价。
-                return default;
-            }
-
-            var haystack = scope ?? _items;
-            foreach (var kv in haystack)
-            {
-                bool ok = false;
-                foreach (var frag in include)
-                {
-                    if (kv.Key.Contains(frag, StringComparison.Ordinal)) { ok = true; break; }
-                }
-                if (!ok) continue;
+                if (!ContainsAny(kv.Key, include)) continue;
 
                 bool excluded = false;
                 foreach (var frag in exclude)
@@ -1385,9 +1432,10 @@ class Program
                 var sensorName = string.Join("/", parts.Skip(2));
                 if (_bySensorType.TryGetValue(sensorType, out var group))
                 {
-                    foreach (var kv in group)
+                    foreach (var indexed in group)
                     {
-                        if (kv.Key.EndsWith(suffix, StringComparison.Ordinal)) return kv;
+                        if (indexed.Item.Key.EndsWith(suffix, StringComparison.Ordinal))
+                            return indexed.Item;
                     }
                     return default;
                 }
@@ -1415,28 +1463,10 @@ class Program
         public KeyValuePair<string, float> FirstOrDefault(
             string[] include, string[] required, string[] exclude)
         {
-            List<KeyValuePair<string, float>>? scope = null;
-            foreach (var frag in include)
+            // 候选集:涉及的所有类型按原始索引合并(见 Scan 的说明)
+            foreach (var kv in Scan(include, required, exclude))
             {
-                var type = ExtractSensorType(frag);
-                if (type == null) continue;
-                if (_bySensorType.TryGetValue(type, out var list))
-                {
-                    scope = list;
-                    break;
-                }
-                return default;
-            }
-
-            var haystack = scope ?? _items;
-            foreach (var kv in haystack)
-            {
-                bool ok = false;
-                foreach (var frag in include)
-                {
-                    if (kv.Key.Contains(frag, StringComparison.Ordinal)) { ok = true; break; }
-                }
-                if (!ok) continue;
+                if (!ContainsAny(kv.Key, include)) continue;
 
                 if (required.Length > 0)
                 {

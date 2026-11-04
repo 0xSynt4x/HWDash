@@ -21,6 +21,28 @@ const WEATHER_TTL: Duration = Duration::from_secs(60);
 /// Sidecar 子进程句柄(仅 Windows)
 static SIDECAR_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
 
+/// sidecar 是否正在启动中。
+///
+/// 🔴 为什么需要这个标记(2026-11-05 修复):
+///   `ensure_sidecar()` 要等 sidecar 报 READY 才返回,最长 10 秒。
+///   这段时间里 `SIDECAR_CHILD` 是 `None`(句柄还没写进去),
+///   守护线程看到 None 会以为「sidecar 没了」→ **并发启动第二个** →
+///   端口冲突 → 连锁失败(实测日志里出现过
+///   "sidecar exited (unknown), restarting…" 后面跟着三次启动失败)。
+static SIDECAR_STARTING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 启动 sidecar 的互斥锁。
+///
+/// 🔴 为什么需要:
+///   setup 里的启动线程和守护线程都可能调 `ensure_sidecar()`。
+///   `SIDECAR_STARTING` 只是给守护线程看的"状态",两个线程仍可能**同时**通过检查
+///   → 各自 spawn 一个 sidecar → 一个抢到端口、另一个失败退出 →
+///   端口释放又被抢走,反复循环。
+///
+///   这把锁保证同一时刻只有一个启动流程。
+static SIDECAR_START_LOCK: Mutex<()> = Mutex::new(());
+
 /// 共享的 HTTP 客户端。
 ///
 /// 🔴 为什么必须复用(而不是每次请求新建):
@@ -174,6 +196,22 @@ const SIDECAR_RETRY_DELAY: Duration = Duration::from_millis(1500);
 /// 注册还会残留几十~几百毫秒,新实例撞上就会绑定失败直接退出。
 /// 所以失败后等一下再试,通常第二次就能成功。
 fn ensure_sidecar() -> Result<(), String> {
+    // 互斥:同一时刻只允许一个启动流程(见 SIDECAR_START_LOCK 的说明)。
+    let _guard = match SIDECAR_START_LOCK.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+
+    // 标记「启动中」,让守护线程在这期间别插手(见 SIDECAR_STARTING 的说明)。
+    SIDECAR_STARTING.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let result = ensure_sidecar_inner();
+
+    SIDECAR_STARTING.store(false, std::sync::atomic::Ordering::SeqCst);
+    result
+}
+
+fn ensure_sidecar_inner() -> Result<(), String> {
     let exe = find_sidecar_exe().ok_or_else(|| {
         "Sidecar executable not found. Build hwmon-sidecar first with: cd hwmon-sidecar && dotnet publish -c Release -o ../src-tauri/binaries/"
             .to_string()
@@ -412,6 +450,13 @@ fn spawn_sidecar_watchdog() {
 
         loop {
             std::thread::sleep(Duration::from_secs(2));
+
+            // 🔴 sidecar 正在启动中 ⇒ 什么都别做。
+            //   启动要等 READY(最长 10 秒),期间 SIDECAR_CHILD 是 None,
+            //   不判断就会误判成「sidecar 死了」→ 并发启动 → 端口冲突。
+            if SIDECAR_STARTING.load(std::sync::atomic::Ordering::SeqCst) {
+                continue;
+            }
 
             // 检查子进程是否还活着
             let status = {
