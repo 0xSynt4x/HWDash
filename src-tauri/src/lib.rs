@@ -32,6 +32,13 @@ static SIDECAR_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
 /// 用 OnceLock 做懒初始化:第一次用时创建,之后永久复用。
 static HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
 
+/// HDD 手动刷新专用客户端(20 秒超时)。必须与硬件数据客户端分开 ——
+/// OnceLock 只初始化一次,共用的话 timeout 会被先到者定死。
+static HDD_REFRESH_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+/// 天气查询专用客户端(10 秒超时)。
+static WEATHER_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
 /// 硬件数据请求的超时。
 ///
 /// 🔴 为什么不能太长:
@@ -43,11 +50,11 @@ static HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::
 ///   只有"已连上但响应慢"才需要较长的超时。
 const HARDWARE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// 拿到共享的 HTTP 客户端。
-fn http_client(timeout: Duration) -> &'static reqwest::Client {
+/// 拿到共享的 HTTP 客户端(硬件数据用,3 秒超时)。
+fn hardware_client() -> &'static reqwest::Client {
     HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .timeout(timeout)
+            .timeout(HARDWARE_TIMEOUT)
             .pool_max_idle_per_host(2)
             // 连接超时单独设短一点:sidecar 没起来时连接会被立刻拒绝
             // (connection refused),不会真的等满 connect_timeout。
@@ -55,6 +62,46 @@ fn http_client(timeout: Duration) -> &'static reqwest::Client {
             .build()
             // 建不出客户端是极端情况(证书库损坏等),退回一个默认客户端,
             // 让真正的错误在 send() 时以更明确的形式报出来。
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// HDD 手动刷新专用的 HTTP 客户端(20 秒超时)。
+///
+/// 🔴 必须**独立**一个 Client(2026-11-05 修复,子 agent 报告):
+///
+///   原来所有用途共用一个 `OnceLock<Client>`,而 `OnceLock::get_or_init`
+///   **只初始化一次** —— 第一次调用者传的 timeout 生效,之后全都沿用。
+///   `get_hardware_data`(3 秒)先跑,于是 `refresh_hdds` 写的 20 秒
+///   超时**完全无效**,实际也是 3 秒。
+///
+///   后果:机械盘 spin down 后首次 SMART 读可能远超 3 秒,
+///   此时双击硬盘卡片会超时失败;而前端是 `.catch(() => {})`
+///   —— **静默失败**,用户看到"双击没反应",温度还是旧值。
+///
+///   机械盘 SMART 读实测单块 320ms,冷盘会更多,所以这个超时必须真的生效。
+fn hdd_refresh_client() -> &'static reqwest::Client {
+    HDD_REFRESH_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(2)
+            .connect_timeout(Duration::from_millis(500))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// 天气查询用的 HTTP 客户端(10 秒超时)。
+fn weather_client() -> &'static reqwest::Client {
+    WEATHER_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent(concat!(
+                "HWDash/",
+                env!("CARGO_PKG_VERSION"),
+                " (https://github.com/0xSynt4x/HWDash)"
+            ))
+            .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
 }
@@ -339,6 +386,103 @@ fn kill_sidecar() {
 /// ETW 会话名(必须与 sidecar 里的常量一致)。
 const SIDECAR_ETW_SESSION: &str = "hwdash-fps";
 
+/// sidecar 子进程的状态(用于守护线程判断要不要重启)。
+enum ChildState {
+    /// 已退出,带退出码
+    Exited(i32),
+    /// 状态未知(句柄异常 / 没有句柄)
+    Unknown,
+}
+
+/// 启动 sidecar 守护线程:sidecar 死了就自动拉起来。
+///
+/// 🔴 为什么需要:
+///   sidecar 是个独立进程,可能因为各种原因死掉(端口被占、
+///   未捕获异常、被人为结束……)。而 `ensure_sidecar()` 只在 setup() 里调一次,
+///   **一旦 sidecar 死了,面板就永久空白,而且没有任何补救**。
+///
+///   这层守护让面板能自愈:sidecar 一死,几秒内自动重启,
+///   用户最多看到几秒空窗,而不是永久失效。
+///
+/// 守护线程每 2 秒检查一次(用 try_wait 探测,非阻塞)。
+/// 重启有退避:连续失败时逐次拉长间隔,避免疯狂重启刷屏。
+fn spawn_sidecar_watchdog() {
+    std::thread::spawn(|| {
+        let mut consecutive_failures = 0u32;
+
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+
+            // 检查子进程是否还活着
+            let status = {
+                let mut guard = match SIDECAR_CHILD.lock() {
+                    Ok(g) => g,
+                    Err(_) => continue,
+                };
+                match guard.as_mut() {
+                    Some(child) => match child.try_wait() {
+                        // 还在跑
+                        Ok(None) => None,
+                        // 已经退出了,拿到退出状态
+                        Ok(Some(exit)) => Some(ChildState::Exited(exit.code().unwrap_or(-1))),
+                        // try_wait 失败(句柄有问题)—— 当成需要重启
+                        Err(_) => Some(ChildState::Unknown),
+                    },
+                    // 没有子进程句柄(还没起来 或 已被清理)→ 需要拉起
+                    None => Some(ChildState::Unknown),
+                }
+            };
+
+            match status {
+                // 还活着,重置失败计数
+                None => {
+                    consecutive_failures = 0;
+                }
+                // 已经退出了 → 重启
+                Some(exit) => {
+                    // 退出的那个要先把句柄清掉,否则 ensure_sidecar 起不来
+                    if let Ok(mut guard) = SIDECAR_CHILD.lock() {
+                        let _ = guard.take();
+                    }
+                    // 退避:连续失败越多,间隔越长(2s → 4s → 8s → 封顶 30s)
+                    let backoff = match consecutive_failures {
+                        0 => 0,
+                        1 => 2,
+                        2 => 4,
+                        3 => 8,
+                        _ => 30,
+                    };
+                    if backoff > 0 {
+                        std::thread::sleep(Duration::from_secs(backoff));
+                    }
+
+                    eprintln!(
+                        "[HWDash] sidecar exited ({}), restarting…",
+                        match &exit {
+                            ChildState::Exited(code) => format!("code {code}"),
+                            ChildState::Unknown => "unknown".to_string(),
+                        }
+                    );
+
+                    match ensure_sidecar() {
+                        Ok(()) => {
+                            eprintln!("[HWDash] sidecar restarted successfully");
+                            consecutive_failures = 0;
+                        }
+                        Err(e) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            eprintln!(
+                                "[HWDash] sidecar restart failed (attempt {}): {e}",
+                                consecutive_failures + 1
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// 停止 sidecar 创建的 ETW 会话。
 ///
 /// sidecar 用 PresentMon 抓帧,PresentMon 会开一个 ETW 会话。
@@ -381,7 +525,7 @@ fn log_request_duration(label: &str, started: std::time::Instant) {
 #[tauri::command]
 async fn get_hardware_data() -> Result<HashMap<String, String>, String> {
     let started = std::time::Instant::now();
-    let client = http_client(HARDWARE_TIMEOUT);
+    let client = hardware_client();
 
     match client.get(SIDECAR_URL).send().await {
         Ok(resp) => {
@@ -408,7 +552,7 @@ async fn get_hardware_data() -> Result<HashMap<String, String>, String> {
 
 #[tauri::command]
 async fn check_sidecar_status() -> Result<String, String> {
-    let client = http_client(Duration::from_secs(2));
+    let client = hardware_client();
 
     match client
         .get("http://localhost:7453/health")
@@ -513,7 +657,7 @@ fn chrono_like_timestamp() -> String {
 #[tauri::command]
 async fn refresh_hdds() -> Result<HashMap<String, String>, String> {
     let started = std::time::Instant::now();
-    let client = http_client(Duration::from_secs(20));
+    let client = hdd_refresh_client();
 
     let resp = client
         .get("http://localhost:7453/api/hdd-refresh")
@@ -561,11 +705,7 @@ async fn get_weather(province: String, city: String) -> Result<String, String> {
         }
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent(concat!("HWDash/", env!("CARGO_PKG_VERSION"), " (https://github.com/0xSynt4x/HWDash)"))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = weather_client();
 
     // 腾讯天气:国内可直连、免 key、返回 JSON。必须同时给 province + city 才有数据。
     let body = client
@@ -693,6 +833,15 @@ pub fn run() {
                 Ok(()) => eprintln!("[HWDash] Sidecar started successfully"),
                 Err(e) => eprintln!("[HWDash] Warning: Could not start sidecar: {e}"),
             });
+
+            // 守护 sidecar:它死了就自动拉起来。
+            //
+            // 🔴 以前没有任何重启机制 —— sidecar 一死,面板就**永久空白**
+            //   (ensure_sidecar 只在 setup() 里调一次)。
+            //   2026-11-05 实测:客户端断连就能让 sidecar 整个退出(已修),
+            //   但任何别的原因导致它挂掉时,面板同样会永久失效。
+            //   这层守护让面板能自愈。
+            spawn_sidecar_watchdog();
 
             let show_item = MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;

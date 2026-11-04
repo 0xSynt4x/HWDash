@@ -455,9 +455,32 @@ class Program
                     Log($"SLOW {reqMs:F0}ms: HTTP {path}");
                 }
             }
-            catch (HttpListenerException)
+            catch (HttpListenerException ex)
             {
-                break;
+                // 🔴 这里**绝不能 break**(2026-11-05 修复,子 agent 报告 + 实测复现)。
+                //
+                //   以前这里是 `break` —— 一个请求写响应时失败就让整个
+                //   `while(true)` 主循环退出 ⇒ **sidecar 进程直接结束**。
+                //
+                //   触发条件很容易达成:客户端在响应写完之前断开就会抛
+                //   HttpListenerException(1229 = ERROR_BROKEN_PIPE)。
+                //   实测:发一个请求然后立刻 RST,sidecar 立刻退出(退出码 0)。
+                //   Rust 侧 reqwest 的 3 秒超时也会走这条路 ——
+                //   请求还排队时客户端放弃,服务端后来 dequeue 到这个死连接,
+                //   写响应时抛 1229。
+                //
+                //   后果极严重:sidecar 没了,而 Rust 侧 `ensure_sidecar()` 只在
+                //   setup() 调一次,**没有任何重启逻辑** ⇒ 面板从此永久空白。
+                //
+                //   现在:只放弃这一个请求,继续服务下一个。
+                //   监听器本身真被关闭(ListenerClosed)才退出 —— 那是真的该退。
+                if (ex.ErrorCode == 995)   // ERROR_OPERATION_ABORTED:监听器被关
+                {
+                    Log("HTTP listener aborted, shutting down");
+                    break;
+                }
+                Log($"Client disconnected during request ({ex.ErrorCode}), continuing");
+                continue;
             }
             catch (Exception ex)
             {
@@ -1551,23 +1574,123 @@ class Program
         return idx;
     }
 
-    // ==================== FPS(RTSS 共享内存) ====================
-    //
-    // 为什么这么取:
-    //   RTSS(RivaTuner Statistics Server)把每个被它挂钩的 3D 应用的帧统计写在一块
-    //   名为 "RTSSSharedMemoryV2" 的共享内存里。以前这个值由 AIDA64 生产(它自己去
-    //   读 RTSS),v0.3.0 换成自研 sidecar 后没人接了,于是这里一直写死 "0" ——
-    //   前端 SRTSSFPS 永远显示 0 就是这个原因。
-    //
-    // 取谁的帧率:
-    //   **前台窗口的进程**。一块屏幕上 RTSS 会同时挂钩好几个进程(浏览器、聊天软件、
-    //   甚至 HWDash 自己的 WebView 都在跑 60fps),按"帧率最高"选会挑错人;
-    //   按"当前前台"才等于"你正在玩的那个"。切到桌面/别的窗口自然回落到 0。
-    //
-    // 帧率怎么算:
-    //   RTSS 每约 1 秒把该应用的 dwFrames 归零、把 dwTime0 挪到当前时刻,所以
-    //   窗口内 FPS = dwFrames * 1000 / (dwTime1 - dwTime0)。分子分母同步增长,
-    //   这个比值在整个窗口内都稳,不是瞬时抖动值。
+    /// <summary>
+    /// 取某个进程的所有子孙进程 PID。
+    ///
+    /// 用 System.Diagnostics 枚举(比 WMI 快得多:实测 5ms vs 100ms+),
+    /// 结果缓存 2 秒 —— 前端 2Hz 查询,缓存能挡掉大部分重复枚举。
+    /// </summary>
+    internal static List<uint> GetDescendantPids(uint rootPid)
+    {
+        var now = DateTime.UtcNow;
+        if (_descendantCachePid == rootPid && (now - _descendantCacheAt) < TimeSpan.FromSeconds(2))
+        {
+            return _descendantCache;
+        }
+
+        var result = new List<uint>();
+        try
+        {
+            // 用 Win32 ToolHelp 快照枚举进程树(比 WMI 快得多:
+            // 实测 5ms vs 100ms+)。System.Diagnostics.Process 没有 ParentId 属性,
+            // 要拿父子关系只能走 ToolHelp 或 WMI —— 这里用 ToolHelp。
+            var children = GetChildPidsNative(rootPid);
+            result.AddRange(children);
+
+            // 递归收集更深层
+            var queue = new Queue<uint>(children);
+            while (queue.Count > 0)
+            {
+                var current = queue.Dequeue();
+                foreach (var c in GetChildPidsNative(current))
+                {
+                    if (!result.Contains(c))
+                    {
+                        result.Add(c);
+                        queue.Enqueue(c);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // 枚举失败就返回空(退化成只匹配主进程)
+        }
+
+        _descendantCachePid = rootPid;
+        _descendantCacheAt = now;
+        _descendantCache = result;
+        return result;
+    }
+
+    static List<uint> _descendantCache = new();
+    static uint _descendantCachePid = 0;
+    static DateTime _descendantCacheAt = DateTime.MinValue;
+
+    /// <summary>
+    /// 取某进程的直接子进程 PID(走 Win32 ToolHelp 快照,比 WMI 快得多)。
+    /// </summary>
+    static List<uint> GetChildPidsNative(uint parentPid)
+    {
+        var result = new List<uint>();
+        var snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot == INVALID_HANDLE_VALUE) return result;
+
+        try
+        {
+            var entry = new PROCESSENTRY32();
+            entry.dwSize = (uint)Marshal.SizeOf<PROCESSENTRY32>();
+            if (Process32First(snapshot, ref entry))
+            {
+                do
+                {
+                    if (entry.th32ParentProcessID == parentPid)
+                        result.Add(entry.th32ProcessID);
+                    entry.dwSize = (uint)Marshal.SizeOf<PROCESSENTRY32>();
+                } while (Process32Next(snapshot, ref entry));
+            }
+        }
+        catch
+        {
+            // 忽略
+        }
+        finally
+        {
+            CloseHandle(snapshot);
+        }
+        return result;
+    }
+
+    const uint TH32CS_SNAPPROCESS = 0x00000002;
+    static readonly IntPtr INVALID_HANDLE_VALUE = new(-1);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct PROCESSENTRY32
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public IntPtr th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool Process32First(IntPtr hSnapshot, ref PROCESSENTRY32 lppe);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool Process32Next(IntPtr hSnapshot, ref PROCESSENTRY32 lppe);
+
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr hObject);
 
     static void MapSensors(Dictionary<string, float> raw, Dictionary<string, string> result)
     {
@@ -1963,11 +2086,14 @@ class Program
 
         // ==================== FPS ====================
         // 取"前台窗口那个应用"的实时帧率。
-        // 两级来源:RTSS 共享内存(在跑时优先,帧统计是它自己挂钩时算好的) →
-        // PresentMon(本机进程,ETW 外部观察,无注入)。
-        result["SRTSSFPS"] = ReadRtssFps();
-        if (result["SRTSSFPS"] == "0")
-            result["SRTSSFPS"] = PresentMonBridge.GetFps();
+        //
+        // 数据来源:PresentMon(ETW 外部观察呈现事件,不注入任何进程)。
+        // 🔴 RTSS 共享内存那条路径已于 2026-11-05 移除 —— 本机不再使用 RTSS,
+        //   那段代码是永远不会命中的死分支,只会让人误以为 FPS 有两个来源。
+        //
+        // 键名保持 SRTSSFPS 不变:前端(App.tsx)用的是这个键,改名要动前端,
+        //   而历史命名已经用惯了,没必要为了"名字对得上"去改显示层。
+        result["SRTSSFPS"] = PresentMonBridge.GetFps();
 
         // ==================== 前台应用帧指标(PresentMon) ====================
         // 帧时间 / GPU忙时 / GPU延迟 / CPU忙时 —— 同样只统计前台进程。
@@ -2005,108 +2131,16 @@ class Program
         }
     }
 
-    // ==================== FPS(RTSS 共享内存) ====================
-    //
-    // 为什么这么取:
-    //   RTSS(RivaTuner Statistics Server)把每个被它挂钩的 3D 应用的帧统计写在一块
-    //   名为 "RTSSSharedMemoryV2" 的共享内存里。以前这个值由 AIDA64 生产(它自己去
-    //   读 RTSS),v0.3.0 换成自研 sidecar 后没人接了,于是这里一直写死 "0" ——
-    //   前端 SRTSSFPS 永远显示 0 就是这个原因。
-    //
-    // 取谁的帧率:
-    //   **前台窗口的进程**。一块屏幕上 RTSS 会同时挂钩好几个进程(浏览器、聊天软件、
-    //   甚至 HWDash 自己的 WebView 都在跑 60fps),按"帧率最高"选会挑错人;
-    //   按"当前前台"才等于"你正在玩的那个"。切到桌面/别的窗口自然回落到 0。
-    //
-    // 帧率怎么算:
-    //   RTSS 每约 1 秒把该应用的 dwFrames 归零、把 dwTime0 挪到当前时刻,所以
-    //   窗口内 FPS = dwFrames * 1000 / (dwTime1 - dwTime0)。分子分母同步增长,
-    //   这个比值在整个窗口内都稳,不是瞬时抖动值。
-
     [DllImport("user32.dll")]
     static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
     static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    static extern IntPtr OpenFileMapping(uint dwDesiredAccess, bool bInheritHandle, string lpName);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern IntPtr MapViewOfFile(IntPtr hFileMappingObject, uint dwDesiredAccess,
-                                       uint dwFileOffsetHigh, uint dwFileOffsetLow,
-                                       UIntPtr dwNumberOfBytesToMap);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool UnmapViewOfFile(IntPtr lpBaseAddress);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool CloseHandle(IntPtr hObject);
 
-    /// <summary>
-    /// 读 RTSS 共享内存里"前台应用"的实时 FPS,拿不到就返回 "0"。
-    /// RTSS 未运行 / 前台应用没被挂钩 / 读到异常值,都安静回落到 "0"。
-    /// </summary>
-    static string ReadRtssFps()
-    {
-        const uint FILE_MAP_READ = 0x0004;
-
-        var hwnd = GetForegroundWindow();
-        if (hwnd == IntPtr.Zero) return "0";
-        GetWindowThreadProcessId(hwnd, out var fgPid);
-        if (fgPid == 0) return "0";
-
-        var hMap = OpenFileMapping(FILE_MAP_READ, false, "RTSSSharedMemoryV2");
-        if (hMap == IntPtr.Zero) return "0";   // RTSS 没在跑
-
-        IntPtr view = IntPtr.Zero;
-        try
-        {
-            // 映射整个 section 但**不复制**数据,只按偏移读需要的几个 DWORD,
-            // 所以哪怕 section 有几 MB 也不影响采集耗时。
-            view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, UIntPtr.Zero);
-            if (view == IntPtr.Zero) return "0";
-
-            // 头部(RTSS_SHARED_MEMORY,各版本布局稳定):
-            //   0 dwSignature / 4 dwVersion / 8 dwAppEntrySize /
-            //   12 dwAppArrOffset / 16 dwAppArrSize / 20 dwOSDEntrySize ...
-            int appEntrySize = Marshal.ReadInt32(view, 8);
-            int appArrOffset = Marshal.ReadInt32(view, 12);
-            int appArrSize = Marshal.ReadInt32(view, 16);
-            if (appEntrySize <= 0 || appArrSize <= 0) return "0";
-
-            for (int i = 0; i < appArrSize; i++)
-            {
-                int off = appArrOffset + i * appEntrySize;
-
-                // 应用条目(RTSS_SHARED_MEMORY_APP_ENTRY):
-                //   0 dwProcessID / 4 szName[260] / 264 dwFlags /
-                //   268 dwTime0 / 272 dwTime1 / 276 dwFrames / 280 dwFrameTime
-                int pid = Marshal.ReadInt32(view, off);
-                if (pid != (int)fgPid) continue;
-
-                uint t0 = (uint)Marshal.ReadInt32(view, off + 268);
-                uint t1 = (uint)Marshal.ReadInt32(view, off + 272);
-                uint frames = (uint)Marshal.ReadInt32(view, off + 276);
-                if (t1 <= t0 || frames == 0) return "0";
-
-                double fps = frames * 1000.0 / (t1 - t0);
-                if (fps <= 0 || fps > 10000) return "0";   // 防异常值
-                return fps.ToString("F0", CultureInfo.InvariantCulture);
-            }
-
-            return "0";   // 前台应用没被 RTSS 挂钩
-        }
-        catch
-        {
-            return "0";
-        }
-        finally
-        {
-            if (view != IntPtr.Zero) UnmapViewOfFile(view);
-            CloseHandle(hMap);
-        }
-    }
 
     /// <summary>
     /// 硬盘温度 + 盘符。
@@ -2437,7 +2471,7 @@ class Program
 ///     逐个重启 PresentMon 子进程切换目标会丢帧且费劲;全局抓再在内存里
 ///     按前台 PID 过滤,切焦点零成本。
 ///   - 帧指标只对"有呈现活动的进程"有意义。浏览器/webview 也呈现(60fps),
-///     但切到它们看帧时间同样成立 —— 跟 RTSS 共享内存法"取前台"语义一致。
+///     但切到它们看帧时间同样成立 —— 跟"取前台窗口"的语义一致。
 ///
 /// 数据管线:
 ///   PresentMon64 --output_stdout --no_console_stats --no_track_gpu 不行 ——
@@ -2455,7 +2489,7 @@ static class PresentMonBridge
     // ─── 默认开启(可用环境变量临时关) ──────────────────────────
     //
     // PresentMon 是「帧时间 / GPU忙时 / GPU延迟 / CPU忙时」这四个指标的
-    // **唯一数据来源** —— RTSS 共享内存只给 FPS,给不了这四项。
+    // **唯一数据来源** —— RTSS 共享内存那条路径已在 2026-11-05 移除。
     // 寒哥明确要求保留(2026-11-05),所以默认开。
     //
     // 🔴 它的开销是真存在的,所以在实现上做了针对性优化:
@@ -3014,6 +3048,44 @@ static class PresentMonBridge
     }
 
     /// <summary>
+    /// 找到「负责呈现前台窗口内容」的进程,返回它的帧环形缓冲。
+    ///
+    /// 🔴 为什么不能直接用 GetForegroundWindow 的 PID(2026-11-05 修复):
+    ///
+    ///   Chromium/Electron 系应用(Edge、VSCode、所有 webview2 程序)的窗口
+    ///   属于**主进程**,但真正在呈现画面的是它的**子渲染进程**。
+    ///   实测:前台窗口 PID=21816(DeepSeek Harness 主进程),
+    ///   而 PresentMon 报的是 27812 —— 21816 的**子进程**,它有 121 帧。
+    ///   按主 PID 匹配 ⇒ 永远匹配不上 ⇒ 帧指标恒为 0。
+    ///
+    ///   游戏则相反:呈现进程就是主进程本身,所以游戏一直能正常显示。
+    ///
+    /// 策略:
+    ///   ① 先查 fgPid 本身(游戏等传统程序直接命中);
+    ///   ② 不中则查 fgPid 的**子孙进程**(Chromium/Electron 命中);
+    ///   ③ 只在必要时才枚举进程树(枚举一次约 5ms,不能每次查询都做)。
+    /// </summary>
+    static FrameRing? FindPresentingRing(uint fgPid)
+    {
+        // ① 主进程本身
+        if (_framesPerPid.TryGetValue(fgPid, out var direct) && direct.Count >= 2)
+            return direct;
+
+        // ② 子孙进程
+        var descendants = Program.GetDescendantPids(fgPid);
+        FrameRing? best = null;
+        int bestFrames = 0;
+        foreach (var pid2 in descendants)
+        {
+            if (!_framesPerPid.TryGetValue(pid2, out var ring)) continue;
+            if (ring.Count <= bestFrames) continue;
+            best = ring;
+            bestFrames = ring.Count;
+        }
+        return best;
+    }
+
+    /// <summary>
     /// 查询指标。metric ∈ { fps, frametime, gpubusy, gpulatency, cpubusy }。
     /// 取当前前台窗口进程,在它的帧队列上按窗口尾部约 1 秒的帧算指标。
     /// </summary>
@@ -3032,7 +3104,9 @@ static class PresentMonBridge
 
         lock (_lock)
         {
-            if (!_framesPerPid.TryGetValue(fgPid, out var ring) || ring.Count < 2)
+            // 🔴 匹配呈现进程(主进程或它的子孙),见 FindPresentingRing 的说明。
+            var ring = FindPresentingRing(fgPid);
+            if (ring == null || ring.Count < 2)
                 return "0";
 
             // 🔴 直接在环形缓冲上遍历,不再 ToArray()。
