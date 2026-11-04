@@ -207,11 +207,20 @@ fn spawn_sidecar_once(exe: &std::path::Path, attempt: u32) -> Result<std::proces
         if let Some(path) = log_path {
             std::thread::spawn(move || {
                 use std::io::{BufRead, Write};
-                let file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path);
-                let mut out = match file {
+
+                // 🔴 日志上限:sidecar 自己的 hwdash-sidecar.log 有 2MB 上限,
+                //   这个兜底副本原来没有 —— 长期运行会无限增长撑爆磁盘。
+                //   现在同样限制:超过 2MB 就清空重写(不做轮转,免得留一堆文件)。
+                const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
+                let open_append = || {
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                };
+
+                let mut out = match open_append() {
                     Ok(f) => f,
                     Err(_) => {
                         // 落不了盘就把 stderr 丢进本进程的控制台,总比全丢好。
@@ -222,8 +231,28 @@ fn spawn_sidecar_once(exe: &std::path::Path, attempt: u32) -> Result<std::proces
                         return;
                     }
                 };
+
                 let reader = std::io::BufReader::new(stderr);
                 for line in reader.lines().map_while(Result::ok) {
+                    // 超限就截断重开。检查放在**写入前** —— 不重新读 stderr
+                    // (那会丢数据),当前这一行直接写进新文件。
+                    if std::fs::metadata(&path)
+                        .map(|m| m.len() > MAX_LOG_BYTES)
+                        .unwrap_or(false)
+                    {
+                        drop(out);
+                        let _ = std::fs::write(&path, b"");
+                        out = match open_append() {
+                            Ok(f) => f,
+                            Err(_) => {
+                                // 清空后打不开就退回控制台,别静默丢数据。
+                                // (reader 已被 lines() 消费,剩下的行读不到了 ——
+                                //  这种情况下"丢日志"比"崩进程"好。)
+                                eprintln!("[sidecar] {line}");
+                                return;
+                            }
+                        };
+                    }
                     let _ = writeln!(out, "{line}");
                     let _ = out.flush();
                 }
@@ -285,12 +314,53 @@ fn spawn_sidecar_once(exe: &std::path::Path, attempt: u32) -> Result<std::proces
 
 /// 杀死 sidecar 子进程
 fn kill_sidecar() {
+    // 🔴 先停 ETW 会话,再杀进程。
+    //
+    //   顺序很重要:sidecar 里注册了 `AppDomain.ProcessExit` 钩子来停 ETW 会话,
+    //   但 Rust 侧用的是 `child.kill()` —— 那是 TerminateProcess **强杀**,
+    //   .NET 运行时根本来不及跑 ProcessExit,**ETW 会话就变成孤儿**:
+    //   内核里一个永久空转的采集器(本机实际发生过,日志显示已丢 283 万事件),
+    //   症状是"系统每隔一段时间整体卡一分多钟"。
+    //
+    //   所以这里在强杀之前显式 logman stop,把会话收干净。
+    //   (sidecar 正常退出路径自己也会停一次,这里停两次是幂等的。)
+    stop_etw_session();
+
     if let Ok(mut guard) = SIDECAR_CHILD.lock() {
         if let Some(mut child) = guard.take() {
             let pid = child.id();
             eprintln!("[HWDash] Stopping sidecar (PID: {pid})");
             let _ = child.kill();
             let _ = child.wait();
+        }
+    }
+}
+
+/// ETW 会话名(必须与 sidecar 里的常量一致)。
+const SIDECAR_ETW_SESSION: &str = "hwdash-fps";
+
+/// 停止 sidecar 创建的 ETW 会话。
+///
+/// sidecar 用 PresentMon 抓帧,PresentMon 会开一个 ETW 会话。
+/// 进程被强杀时这个会话停不掉,会变成永久空转的内核采集器。
+/// 这里显式停一次,保证不留孤儿。
+fn stop_etw_session() {
+    use std::process::{Command, Stdio};
+
+    let result = Command::new("logman.exe")
+        .args(["stop", SIDECAR_ETW_SESSION, "-ets"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    match result {
+        Ok(status) if status.success() => {
+            eprintln!("[HWDash] Stopped ETW session '{SIDECAR_ETW_SESSION}'");
+        }
+        // 会话不存在是正常情况(PresentMon 没起来过),不用报错。
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("[HWDash] ETW session cleanup failed: {e}");
         }
     }
 }

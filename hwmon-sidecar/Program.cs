@@ -43,6 +43,10 @@ class Program
     static readonly object _logLock = new();
     static StreamWriter? _logWriter;
     static string? _logPath;
+    static int _logLineCount;
+
+    /// <summary>日志文件大小上限(2MB)。超过就清空重写。</summary>
+    const long MAX_LOG_BYTES = 2 * 1024 * 1024;
 
     /// <summary>慢操作阈值(毫秒):超过这个耗时的操作会被记进日志,用来定位卡顿。</summary>
     const long SLOW_OP_MS = 500;
@@ -59,7 +63,8 @@ class Program
             var path = Path.Combine(dir, "hwdash-sidecar.log");
 
             // 单文件上限 2MB:超了就清空重写(不做轮转 —— 免得留下一堆文件)。
-            if (File.Exists(path) && new FileInfo(path).Length > 2 * 1024 * 1024)
+            // 运行期也会定期检查(见 Log 里的逻辑),不只是在启动时清一次。
+            if (File.Exists(path) && new FileInfo(path).Length > MAX_LOG_BYTES)
             {
                 File.WriteAllText(path, "");
             }
@@ -90,7 +95,39 @@ class Program
 
         lock (_logLock)
         {
-            try { _logWriter?.WriteLine(line); } catch { /* 日志失败不能影响主流程 */ }
+            try
+            {
+                _logWriter?.WriteLine(line);
+
+                // 🔴 运行期也检查大小。
+                //   启动时清过一次不够 —— 程序可能连续跑好几周。
+                //   每 200 行查一次文件大小(几乎零成本),超限就截断重开。
+                _logLineCount++;
+                if (_logLineCount % 200 == 0 && _logPath != null)
+                {
+                    try
+                    {
+                        if (new FileInfo(_logPath).Length > MAX_LOG_BYTES)
+                        {
+                            _logWriter?.Flush();
+                            _logWriter?.Dispose();
+                            File.WriteAllText(_logPath, "");
+                            _logWriter = new StreamWriter(
+                                new FileStream(_logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite),
+                                new UTF8Encoding(false))
+                            { AutoFlush = true };
+                        }
+                    }
+                    catch
+                    {
+                        // 截断失败就算了,继续写(总比日志写不进去崩掉强)
+                    }
+                }
+            }
+            catch
+            {
+                // 日志失败不能影响主流程
+            }
         }
         try { Console.Error.WriteLine(line); } catch { }
     }
@@ -182,7 +219,7 @@ class Program
 
     static void Main(string[] args)
     {
-        if (Environment.GetEnvironmentVariable("HWDASH_NO_FILELOG") != "1") InitFileLog();
+        InitFileLog();
         LogEnvironment();
 
         var isAdmin = IsRunningAsAdmin();
