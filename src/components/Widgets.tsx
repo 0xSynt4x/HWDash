@@ -48,8 +48,9 @@ interface NetworkWidgetProps {
   onContextMenu: (e: React.MouseEvent) => void;
 }
 
+type SystemTelemetryWidgetProps = NetworkWidgetProps;
 export const CpuWidget: React.FC<CpuWidgetProps> = ({ cpuName, setCpuName, getNum, getStr }) => (
-  <Panel className="min-w-[240px] h-full flex flex-col">
+  <Panel card="cpu" className="min-w-[240px] h-full flex flex-col">
     <PanelHeader icon={Cpu} title={cpuName} onTitleChange={setCpuName} />
     <div className="p-0.5 flex flex-col flex-1">
       <div className="flex justify-between items-start mb-1 px-1">
@@ -166,7 +167,7 @@ export const GpuWidget: React.FC<GpuWidgetProps> = ({ gpuName, setGpuName, getNu
   })();
 
   return (
-    <Panel className="min-w-[240px] h-full flex flex-col">
+    <Panel card="gpu" className="min-w-[240px] h-full flex flex-col">
       <PanelHeader icon={HardDrive} title={gpuName} onTitleChange={setGpuName} />
       <div className="p-0.5 flex flex-col flex-1">
         <div className="flex justify-between items-start mb-1 px-1">
@@ -289,7 +290,7 @@ export const RamWidget: React.FC<RamWidgetProps> = ({ getNum }) => {
   const dimmTemps = [1, 2, 3, 4].map((i) => getNum(`TDIMM${i}`)).filter((t) => t > 0);
 
   return (
-    <Panel className="min-w-[240px] relative overflow-hidden flex-shrink-0 !p-1">
+    <Panel card="system" className="min-w-[240px] relative overflow-hidden flex-shrink-0 !p-1">
       <div
         className="absolute top-0 left-0 h-full transition-all duration-700 ease-out z-0"
         style={{
@@ -336,7 +337,7 @@ export const NetworkWidget: React.FC<NetworkWidgetProps> = ({
   const isUploading = ulRate > 100;
 
   return (
-    <Panel className="min-w-[240px]">
+    <Panel card="system" className="min-w-[240px]">
       <div onContextMenu={onContextMenu} className="cursor-context-menu" title="Right click to change Network Adapter">
         <PanelHeader
           icon={Globe}
@@ -425,7 +426,7 @@ export const StorageWidget: React.FC<StorageWidgetProps> = ({ getStr, getNum }) 
   };
 
   return (
-    <Panel className="min-w-[240px] !py-1">
+    <Panel card="system" className="min-w-[240px] !py-1">
       <PanelHeader
         icon={HardDrive}
         title="STORAGE"
@@ -459,6 +460,158 @@ export const StorageWidget: React.FC<StorageWidgetProps> = ({ getStr, getNum }) 
             </div>
           );
         })}
+      </div>
+    </Panel>
+  );
+};
+
+export const SystemTelemetryWidget: React.FC<SystemTelemetryWidgetProps> = ({
+  networkName,
+  setNetworkName,
+  nicIndex,
+  getStr,
+  getNum,
+  onContextMenu,
+}) => {
+  const memUsed = getNum('SUSEDMEM');
+  const memFree = getNum('SFREEMEM');
+  const rawMemTotal = memUsed + memFree;
+  const hasMemoryData = rawMemTotal > 0;
+  const memTotal = rawMemTotal || 1;
+  const usagePercent = Math.min(100, Math.max(0, (memUsed / memTotal) * 100));
+  const dimmTemps = [1, 2, 3, 4].map((i) => getNum(`TDIMM${i}`)).filter((temp) => temp > 0);
+  const nicAvailable = nicIndex >= 0;
+  const totalDownloaded = nicAvailable ? getStr(`SNIC${nicIndex}TOTDL`, '0') : '—';
+
+  const fmtRate = (value: string) => {
+    const rate = parseFloat(value);
+    if (!Number.isFinite(rate)) return '0.0';
+    return rate >= 100 ? String(Math.round(rate)) : rate.toFixed(1);
+  };
+
+  const refreshHdd = () => {
+    invoke('refresh_hdds').catch(() => {});
+  };
+
+  const disks = [1, 2, 3, 4, 5, 6, 7, 8].filter((i) => getStr(`SDISK${i}NAME`, '') !== '');
+
+  return (
+    <Panel card="system" className="min-w-[240px] !py-1">
+      <PanelHeader
+        icon={MemoryStick}
+        title="MEM"
+      />
+
+      <div className="px-1 py-0.5">
+        <div className="flex h-[18px] items-center justify-between gap-1 font-mono text-[11px]">
+          <span className="min-w-0 truncate text-left font-digital text-[12px]">
+            {hasMemoryData ? (
+              <>
+                {(memUsed / 1024).toFixed(1)}
+                <span className="font-mono text-[9px] opacity-50"> / {(memTotal / 1024).toFixed(1)} GB</span>
+              </>
+            ) : (
+              '—'
+            )}
+          </span>
+          <span className="shrink-0 font-digital text-[12px] text-[var(--accent)]">
+            {hasMemoryData ? `${usagePercent.toFixed(1)}%` : '—'}
+          </span>
+        </div>
+        <div className="flex h-[13px] items-center gap-2">
+          <div
+            className="h-[3px] min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--border-color)]/50"
+            role="meter"
+            aria-label="Memory usage"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(usagePercent)}
+          >
+            <div
+              className="h-full rounded-full bg-[var(--accent)]/70 transition-[width] duration-500"
+              style={{ width: `${usagePercent}%` }}
+            />
+          </div>
+          {dimmTemps.length > 0 && (
+            <span
+              className={`shrink-0 font-digital text-[10px] ${getValueColor(
+                Math.max(...dimmTemps),
+                'dimm'
+              )}`}
+              title="DIMM temperature · °C"
+            >
+              {dimmTemps.map((temp) => temp.toFixed(1)).join('/')}
+              <span className="text-[9px] opacity-70">°C</span>
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div onContextMenu={onContextMenu} className="cursor-context-menu">
+        <PanelHeader
+          icon={Globe}
+          title={networkName}
+          onTitleChange={setNetworkName}
+          rightText={
+            <div className="flex items-baseline gap-1">
+              <span className={nicAvailable ? 'font-digital text-[12px]' : 'font-mono text-[12px]'}>
+                {totalDownloaded}
+              </span>
+              <span className="text-[10px] opacity-50">MB</span>
+            </div>
+          }
+        />
+        <div className="grid grid-cols-2 gap-2 px-1 py-0.5">
+          <div className="flex min-w-0 items-center justify-between gap-1 rounded border border-[var(--border-color)]/50 px-1 py-0.5">
+            <Download size={11} className="shrink-0 text-[var(--accent)] opacity-70" />
+            <span className={nicAvailable ? 'truncate font-digital text-[12px]' : 'font-mono text-[12px]'}>
+              {nicAvailable ? getStr(`SNIC${nicIndex}DLRATE`, '0') : '—'}
+            </span>
+            <span className="shrink-0 text-[9px] text-[var(--text-muted)]">KB/s</span>
+          </div>
+          <div className="flex min-w-0 items-center justify-between gap-1 rounded border border-[var(--border-color)]/50 px-1 py-0.5">
+            <Upload size={11} className="shrink-0 text-[var(--accent-secondary)] opacity-70" />
+            <span className={nicAvailable ? 'truncate font-digital text-[12px]' : 'font-mono text-[12px]'}>
+              {nicAvailable ? getStr(`SNIC${nicIndex}ULRATE`, '0') : '—'}
+            </span>
+            <span className="shrink-0 text-[9px] text-[var(--text-muted)]">KB/s</span>
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-0.5">
+        <PanelHeader
+          icon={HardDrive}
+          title="STORAGE"
+          rightText={<span className="opacity-50">MB/S R/W</span>}
+        />
+        <div className="grid grid-cols-2 gap-x-2 px-1">
+          {disks.map((i) => {
+            const tempStr = getStr(`TDISK${i}`, '--');
+            const tempNum = getNum(`TDISK${i}`);
+            const letter = getStr(`SDISK${i}LETTER`, '');
+            return (
+              <div
+                key={i}
+                title={getStr(`SDISK${i}NAME`, '')}
+                onDoubleClick={refreshHdd}
+                className="flex h-[18px] min-w-0 cursor-help select-none items-center gap-1 overflow-hidden font-mono leading-none"
+              >
+                <span className="w-4 shrink-0 text-[11px] font-semibold text-[var(--accent)] opacity-70">
+                  {letter}
+                </span>
+                <span className={`shrink-0 font-digital text-[12px] ${getValueColor(tempNum, 'temp')}`}>
+                  {tempStr}<span className="text-[9px] opacity-50">°C</span>
+                </span>
+                <span className="ml-auto shrink-0 font-digital text-[10px] text-[var(--text-secondary)]">
+                  {fmtRate(getStr(`SDISK${i}R`, '0.0'))}
+                  <span className="opacity-40">/</span>
+                  {fmtRate(getStr(`SDISK${i}W`, '0.0'))}
+                </span>
+              </div>
+            );
+          })}
+        </div>
       </div>
     </Panel>
   );

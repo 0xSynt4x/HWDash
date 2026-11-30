@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -33,6 +34,92 @@ pub struct AppSettings {
     pub weather_province: String,
     #[serde(default = "default_weather_city")]
     pub weather_city: String,
+    #[serde(default)]
+    pub card_palette: CardPaletteSettings,
+}
+
+/// 单独容错配色字段,避免一处无效值使整份设置回落到默认值。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(from = "serde_json::Value")]
+pub struct CardPaletteSettings {
+    pub enabled: bool,
+    pub strength: f64,
+    pub colors: CardPaletteColors,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(from = "serde_json::Value")]
+pub struct CardPaletteColors {
+    pub cpu: String,
+    pub gpu: String,
+    pub system: String,
+    pub frames: String,
+    pub history: String,
+}
+
+impl Default for CardPaletteSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            strength: 4.0,
+            colors: CardPaletteColors::default(),
+        }
+    }
+}
+
+impl Default for CardPaletteColors {
+    fn default() -> Self {
+        Self {
+            cpu: "#3058FF".to_string(),
+            gpu: "#4EB58D".to_string(),
+            system: "#C9A05C".to_string(),
+            frames: "#9D81C3".to_string(),
+            history: "#FFDE48".to_string(),
+        }
+    }
+}
+
+impl From<Value> for CardPaletteSettings {
+    fn from(value: Value) -> Self {
+        let mut palette = Self::default();
+        if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
+            palette.enabled = enabled;
+        }
+        if let Some(strength) = value
+            .get("strength")
+            .and_then(Value::as_f64)
+            .filter(|strength| strength.is_finite())
+        {
+            palette.strength = strength.clamp(0.0, 12.0);
+        }
+        if let Some(colors) = value.get("colors") {
+            palette.colors = CardPaletteColors::from(colors.clone());
+        }
+        palette
+    }
+}
+
+impl From<Value> for CardPaletteColors {
+    fn from(value: Value) -> Self {
+        let mut colors = Self::default();
+        for (kind, color) in [
+            ("cpu", &mut colors.cpu),
+            ("gpu", &mut colors.gpu),
+            ("system", &mut colors.system),
+            ("frames", &mut colors.frames),
+            ("history", &mut colors.history),
+        ] {
+            if let Some(input) = value.get(kind).and_then(Value::as_str) {
+                if input.len() == 7
+                    && input.starts_with('#')
+                    && input.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+                {
+                    *color = input.to_ascii_uppercase();
+                }
+            }
+        }
+        colors
+    }
 }
 
 fn default_theme() -> String {
@@ -89,6 +176,7 @@ impl Default for AppSettings {
             location_name: default_location_name(),
             weather_province: default_weather_province(),
             weather_city: default_weather_city(),
+            card_palette: CardPaletteSettings::default(),
         }
     }
 }
@@ -175,4 +263,220 @@ pub fn write_settings(settings: AppSettings) -> Result<(), String> {
 #[tauri::command]
 pub fn settings_file_path() -> String {
     settings_path().to_string_lossy().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppSettings, CardPaletteColors, CardPaletteSettings};
+    use serde_json::json;
+
+    #[test]
+    fn legacy_settings_keep_existing_values_and_default_the_palette() {
+        let legacy = json!({
+            "theme": "light",
+            "layout": "horizontal",
+            "zoom": 1.25,
+            "cpu_name": "Custom CPU",
+            "gpu_name": "Custom GPU",
+            "network_name": "Ethernet",
+            "nic_index": 7,
+            "latitude": 22.54,
+            "longitude": 114.06,
+            "location_name": "深圳",
+            "weather_province": "广东",
+            "weather_city": "深圳"
+        });
+        let settings: AppSettings =
+            serde_json::from_value(legacy.clone()).expect("legacy settings should remain readable");
+        let mut expected = legacy;
+        expected["card_palette"] = json!({
+            "enabled": true,
+            "strength": 4.0,
+            "colors": {
+                "cpu": "#3058FF",
+                "gpu": "#4EB58D",
+                "system": "#C9A05C",
+                "frames": "#9D81C3",
+                "history": "#FFDE48"
+            }
+        });
+
+        assert_eq!(serde_json::to_value(settings).unwrap(), expected);
+    }
+
+    #[test]
+    fn non_default_palette_survives_settings_json_round_trip() {
+        let mut expected = serde_json::to_value(AppSettings::default()).unwrap();
+        expected["theme"] = json!("light");
+        expected["zoom"] = json!(1.5);
+        expected["card_palette"] = json!({
+            "enabled": false,
+            "strength": 8.75,
+            "colors": {
+                "cpu": "#123456",
+                "gpu": "#ABCDEF",
+                "system": "#654321",
+                "frames": "#FEDCBA",
+                "history": "#010203"
+            }
+        });
+        let input = serde_json::to_string(&expected).unwrap();
+        let settings: AppSettings = serde_json::from_str(&input).unwrap();
+        let saved = serde_json::to_string_pretty(&settings).unwrap();
+        let reloaded: AppSettings = serde_json::from_str(&saved).unwrap();
+
+        assert_eq!(serde_json::to_value(reloaded).unwrap(), expected);
+    }
+
+    #[test]
+    fn partial_palette_defaults_only_missing_members() {
+        let settings: AppSettings = serde_json::from_value(json!({
+            "card_palette": {
+                "enabled": false,
+                "colors": { "gpu": "#a1b2c3" }
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            settings.card_palette,
+            CardPaletteSettings {
+                enabled: false,
+                colors: CardPaletteColors {
+                    gpu: "#A1B2C3".to_string(),
+                    ..CardPaletteColors::default()
+                },
+                ..CardPaletteSettings::default()
+            }
+        );
+    }
+
+    #[test]
+    fn malformed_palette_containers_do_not_reset_other_settings() {
+        for malformed in [
+            json!(null),
+            json!(false),
+            json!(42),
+            json!("bad"),
+            json!([]),
+        ] {
+            let settings: AppSettings = serde_json::from_value(json!({
+                "theme": "light",
+                "zoom": 1.75,
+                "cpu_name": "Keep this CPU",
+                "weather_city": "深圳",
+                "card_palette": malformed.clone()
+            }))
+            .expect("a malformed palette should not reject valid settings");
+
+            assert_eq!(settings.theme, "light");
+            assert_eq!(settings.zoom, 1.75);
+            assert_eq!(settings.cpu_name, "Keep this CPU");
+            assert_eq!(settings.weather_city, "深圳");
+            assert_eq!(settings.card_palette, CardPaletteSettings::default());
+
+            let palette: CardPaletteSettings = serde_json::from_value(json!({
+                "enabled": false,
+                "strength": 6.5,
+                "colors": malformed
+            }))
+            .expect("malformed colors should not reject valid palette settings");
+            assert_eq!(
+                palette,
+                CardPaletteSettings {
+                    enabled: false,
+                    strength: 6.5,
+                    ..CardPaletteSettings::default()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_palette_members_fall_back_individually() {
+        let settings: AppSettings = serde_json::from_value(json!({
+            "theme": "light",
+            "card_palette": {
+                "enabled": "false",
+                "strength": { "value": 8 },
+                "colors": {
+                    "cpu": "#123456",
+                    "gpu": 123456,
+                    "system": null,
+                    "frames": "#abcdef",
+                    "history": "#GGGGGG"
+                }
+            }
+        }))
+        .expect("invalid palette members should be repaired independently");
+
+        assert_eq!(settings.theme, "light");
+        assert_eq!(
+            settings.card_palette,
+            CardPaletteSettings {
+                colors: CardPaletteColors {
+                    cpu: "#123456".to_string(),
+                    frames: "#ABCDEF".to_string(),
+                    ..CardPaletteColors::default()
+                },
+                ..CardPaletteSettings::default()
+            }
+        );
+    }
+
+    #[test]
+    fn palette_strength_is_clamped_without_rounding() {
+        for (input, expected) in [
+            (-3.0, 0.0),
+            (0.0, 0.0),
+            (4.25, 4.25),
+            (12.0, 12.0),
+            (30.0, 12.0),
+        ] {
+            let palette: CardPaletteSettings =
+                serde_json::from_value(json!({ "strength": input })).unwrap();
+            assert_eq!(palette.strength, expected);
+        }
+        for input in [json!(null), json!("8"), json!(true), json!([]), json!({})] {
+            let palette: CardPaletteSettings =
+                serde_json::from_value(json!({ "strength": input })).unwrap();
+            assert_eq!(palette.strength, CardPaletteSettings::default().strength);
+        }
+    }
+
+    #[test]
+    fn invalid_hex_colors_do_not_replace_valid_siblings() {
+        for invalid in [
+            json!("#123"),
+            json!("#1234567"),
+            json!("123456"),
+            json!("#12GG56"),
+            json!(" #123456"),
+            json!("#123456 "),
+            json!("#１２"),
+            json!(null),
+            json!(false),
+            json!([]),
+            json!({}),
+        ] {
+            let palette: CardPaletteSettings = serde_json::from_value(json!({
+                "enabled": false,
+                "strength": 7.5,
+                "colors": { "cpu": invalid, "gpu": "#ab12ef" }
+            }))
+            .unwrap();
+
+            assert_eq!(
+                palette,
+                CardPaletteSettings {
+                    enabled: false,
+                    strength: 7.5,
+                    colors: CardPaletteColors {
+                        gpu: "#AB12EF".to_string(),
+                        ..CardPaletteColors::default()
+                    }
+                }
+            );
+        }
+    }
 }

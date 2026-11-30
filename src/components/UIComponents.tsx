@@ -1,13 +1,16 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import type { LucideIcon } from 'lucide-react';
+import type { CardKind } from '../utils/cardPalette';
 
 interface PanelProps {
   children: React.ReactNode;
   className?: string;
+  card?: CardKind;
 }
 
-export const Panel: React.FC<PanelProps> = ({ children, className = '' }) => (
+export const Panel: React.FC<PanelProps> = ({ children, className = '', card }) => (
   <div
+    data-card-kind={card}
     className={`flex flex-col mb-1 bg-[var(--glass-bg)] border border-[var(--glass-border)] rounded-md p-1.5 shadow-[var(--shadow-sm)] hover:shadow-[var(--shadow-md)] hover:border-[var(--border-hover)] transition-all duration-300 ${className}`}
   >
     {children}
@@ -169,51 +172,61 @@ export const DynamicLineGraph: React.FC<DynamicLineGraphProps> = ({
     setHistory((prev) => [...prev.slice(1), { cpu: cpuPower, gpu: gpuPower, fps }]);
   }, [cpuPower, gpuPower, fps]);
 
-  const maxValues = { cpu: 150, gpu: 350, fps: 144 };
-
-  // 🔴 path 用 useMemo 缓存。
-  //
-  //   原来 createPath 每次渲染都要跑一遍:60 个点 × 3 条线 = 180 个模板字符串,
-  //   再 join 成大字符串。而这个组件每 500ms 至少渲染两次
-  //   (一次来自父组件的 hwData 变化,一次来自自己的 setHistory)。
-  //   也就是说每秒要白白重建 6 次 × 180 个字符串 —— 纯浪费。
-  //
-  //   useMemo 只在 history 真的变了才重算 —— 渲染次数和视觉完全不变。
+  // Keep the same 60 samples and per-series scales; only the chart geometry changes.
   const paths = useMemo(() => {
-    const build = (key: 'cpu' | 'gpu' | 'fps') =>
-      history
-        .map((data, i) => {
-          const x = (i / (history.length - 1)) * 100;
-          const y = 100 - (Math.min(data[key], maxValues[key]) / maxValues[key]) * 100;
-          return `${x},${y}`;
-        })
-        .join(' ');
-
-    return { cpu: build('cpu'), gpu: build('gpu'), fps: build('fps') };
+    const maxValues = { cpu: 150, gpu: 350, fps: 144 };
+    return (['cpu', 'gpu', 'fps'] as const).map((key) => {
+      const coordinates = history.map((data, i) => ({
+        x: 2 + (i / (history.length - 1)) * 232,
+        y: 139 - (Math.min(data[key], maxValues[key]) / maxValues[key]) * 135,
+      }));
+      return {
+        key,
+        points: coordinates.map(({ x, y }) => `${x},${y}`).join(' '),
+      };
+    });
   }, [history]);
 
   return (
     <div className="relative w-full h-full">
-      <svg className="absolute inset-0 w-full h-full" preserveAspectRatio="none">
-        {[0, 25, 50, 75, 100].map((y) => (
+      <svg
+        className="absolute inset-0 w-full h-full"
+        preserveAspectRatio="none"
+        viewBox="0 0 236 143"
+        role="img"
+        aria-label="CPU power, GPU power and FPS history"
+      >
+        <title>CPU / GPU / FPS history</title>
+        <desc>CPU: 0–150 W. GPU: 0–350 W. FPS: 0–144. Each series uses its own scale.</desc>
+        {[14.3, 50.05, 85.8, 121.55].map((y) => (
           <line
             key={y}
-            x1="0"
-            y1={`${y}%`}
-            x2="100%"
-            y2={`${y}%`}
+            x1="2"
+            y1={y}
+            x2="234"
+            y2={y}
             stroke="var(--border-color)"
             strokeWidth="0.5"
-            opacity="0.3"
-            strokeDasharray="2,2"
+            opacity="0.5"
+            strokeDasharray="1 4"
+            vectorEffect="non-scaling-stroke"
           />
         ))}
-      </svg>
-
-      <svg className="absolute inset-0 w-full h-full" preserveAspectRatio="none" viewBox="0 0 100 100">
-        <polyline points={paths.cpu} fill="none" stroke="var(--chart-cpu)" strokeWidth="1.5" opacity="0.9" />
-        <polyline points={paths.gpu} fill="none" stroke="var(--chart-gpu)" strokeWidth="1.5" opacity="0.9" />
-        <polyline points={paths.fps} fill="none" stroke="var(--chart-fps)" strokeWidth="1.5" opacity="0.9" />
+        <line x1="2" y1="139" x2="234" y2="139" stroke="var(--border-color)" strokeWidth="0.6" vectorEffect="non-scaling-stroke" />
+        {paths.map(({ key, points }) => (
+          <g key={key} style={{ color: `var(--chart-${key})` }}>
+            <polyline
+              points={points}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.1"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              opacity="0.95"
+              vectorEffect="non-scaling-stroke"
+            />
+          </g>
+        ))}
       </svg>
     </div>
   );

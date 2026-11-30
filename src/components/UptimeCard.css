@@ -1,0 +1,134 @@
+.uptime-card {
+  display: flex;
+  flex-direction: column;
+  padding: 9px 10px 8px;
+  overflow: hidden;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background-color: rgba(255, 255, 255, 0.02);
+}
+
+.uptime-card-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  height: 24px;
+  padding: 0 1px 6px;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.uptime-card-title {
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.095em;
+}
+
+.uptime-card-time {
+  color: var(--accent);
+  font-size: 14px;
+  letter-spacing: 0.105em;
+  white-space: nowrap;
+}
+
+.uptime-card-readouts {
+  display: grid;
+  flex: none;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding: 10px 1px 8px;
+}
+
+.uptime-card-reading {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border-color);
+}
+
+.uptime-card-reading:first-child {
+  padding-left: 0;
+  border-left: 0;
+}
+
+.uptime-card-cpu { color: var(--chart-cpu); }
+.uptime-card-gpu { color: var(--chart-gpu); }
+.uptime-card-fps { color: var(--chart-fps); }
+
+.uptime-card-label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  line-height: 14px;
+  letter-spacing: 0.1em;
+  opacity: 0.9;
+}
+
+.uptime-card-label i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background-color: currentColor;
+}
+
+.uptime-card-figure {
+  display: flex;
+  align-items: baseline;
+  gap: 3px;
+  white-space: nowrap;
+}
+
+.uptime-card-figure .font-digital {
+  font-size: 20px;
+  line-height: 20px;
+  letter-spacing: 0.03em;
+}
+
+.uptime-card-figure small {
+  font-size: 10px;
+  opacity: 0.75;
+}
+
+.uptime-card-graph {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.uptime-card-landscape {
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  grid-template-rows: 18px minmax(0, 1fr);
+  column-gap: 16px;
+  min-height: 76px;
+  padding: 6px 10px;
+}
+
+.uptime-card-landscape .uptime-card-header {
+  grid-column: 1;
+  height: 18px;
+  padding-bottom: 4px;
+}
+
+.uptime-card-landscape .uptime-card-title,
+.uptime-card-landscape .uptime-card-time {
+  font-size: 12px;
+}
+
+.uptime-card-landscape .uptime-card-readouts {
+  grid-column: 1;
+  padding: 4px 1px 0;
+}
+
+.uptime-card-landscape .uptime-card-reading { gap: 2px; }
+.uptime-card-landscape .uptime-card-label { line-height: 12px; }
+
+.uptime-card-landscape .uptime-card-graph {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  min-height: 48px;
+}

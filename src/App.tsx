@@ -6,10 +6,14 @@ import { SettingsMenu } from './components/SettingsMenu';
 import { useHardware } from './hooks/useHardware';
 import { useWeather } from './hooks/useWeather';
 import { useSettings } from './hooks/useSettings';
-import { DynamicLineGraph } from './components/UIComponents';
-import { CpuWidget, GpuWidget, RamWidget, NetworkWidget, StorageWidget } from './components/Widgets';
+import { UptimeCard } from './components/UptimeCard';
+import { CpuWidget, GpuWidget, RamWidget, NetworkWidget, StorageWidget, SystemTelemetryWidget } from './components/Widgets';
 import { FrameMetricsWidget } from './components/FrameMetricsWidget';
 import { AnimatedWeather } from './components/AnimatedWeather';
+import { CardPaletteEditor } from './components/CardPaletteEditor';
+import { cardPaletteVariables, normalizeCardPalette } from './utils/cardPalette';
+import type { CardPaletteSettings } from './utils/cardPalette';
+import './components/CardPaletteEditor.css';
 
 const isTauri = (): boolean => '__TAURI_INTERNALS__' in window;
 
@@ -19,7 +23,7 @@ const BASE_SIZES = {
 } as const;
 
 export default function App() {
-  const { settings, loaded, update } = useSettings();
+  const { settings, loaded, update, saveCardPalette, savingPalette } = useSettings();
   const { time, status, getStr, getNum, hwData } = useHardware();
   const { weather } = useWeather(settings.weather_province, settings.weather_city);
 
@@ -27,6 +31,39 @@ export default function App() {
   const [menuPos, setMenuPos] = useState({ x: 0, y: 0 });
   const [showSettings, setShowSettings] = useState(false);
   const [settingsPos, setSettingsPos] = useState({ x: 0, y: 0 });
+  const [paletteDraft, setPaletteDraft] = useState<CardPaletteSettings | null>(null);
+  const [paletteCollapsed, setPaletteCollapsed] = useState(false);
+  const [paletteError, setPaletteError] = useState<string | null>(null);
+  const previewPalette = paletteDraft ?? settings.card_palette;
+
+  const openCardPalette = useCallback(() => {
+    if (!loaded) return;
+    setShowSettings(false);
+    setShowNicMenu(false);
+    setPaletteDraft((draft) => draft ?? normalizeCardPalette(settings.card_palette));
+    setPaletteCollapsed(false);
+    setPaletteError(null);
+  }, [loaded, settings.card_palette]);
+
+  const cancelCardPalette = useCallback(() => {
+    if (savingPalette) return;
+    setPaletteDraft(null);
+    setPaletteCollapsed(false);
+    setPaletteError(null);
+  }, [savingPalette]);
+
+  const commitCardPalette = async () => {
+    if (!paletteDraft || savingPalette) return;
+    setPaletteError(null);
+    try {
+      await saveCardPalette(paletteDraft);
+      setPaletteDraft(null);
+      setPaletteCollapsed(false);
+    } catch (error) {
+      console.error('Failed to save card palette:', error);
+      setPaletteError('保存失败，配色草稿仍保留。请重试，或取消恢复原配色。');
+    }
+  };
 
   // 动态获取可用的网卡编号
   const availableNics = useMemo(() => {
@@ -68,15 +105,20 @@ export default function App() {
   const handleNetworkRightClick = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    if (paletteDraft) return;
     setMenuPos({ x: e.clientX, y: e.clientY });
     setShowNicMenu(true);
-  }, []);
+  }, [paletteDraft]);
 
   const handleGlobalContextMenu = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
+    if (paletteDraft) {
+      setPaletteCollapsed(false);
+      return;
+    }
     setSettingsPos({ x: e.clientX, y: e.clientY });
     setShowSettings(true);
-  }, []);
+  }, [paletteDraft]);
 
   useEffect(() => {
     const closeMenu = () => {
@@ -98,7 +140,7 @@ export default function App() {
   // 滚轮缩放
   const handleWheel = useCallback(
     (e: React.WheelEvent) => {
-      if (showSettings) return;
+      if (showSettings || paletteDraft) return;
       const step = 0.05;
       const newZoom = Math.min(
         3.0,
@@ -106,7 +148,7 @@ export default function App() {
       );
       update('zoom', Number(newZoom.toFixed(2)));
     },
-    [settings.zoom, showSettings, update]
+    [settings.zoom, showSettings, paletteDraft, update]
   );
 
   const isVertical = settings.layout === 'vertical';
@@ -145,6 +187,7 @@ export default function App() {
       <div style={{ width: `${scaledW}px`, height: `${scaledH}px` }}>
         <div
           onContextMenu={handleGlobalContextMenu}
+          data-card-palette={previewPalette.enabled ? 'enabled' : 'disabled'}
           className="relative bg-[var(--bg-main)] text-[var(--text-primary)] font-mono flex shadow-2xl overflow-hidden"
           style={{
             width: `${baseW}px`,
@@ -152,6 +195,7 @@ export default function App() {
             transform: `scale(${zoom})`,
             transformOrigin: 'top left',
             padding: '16px',
+            ...cardPaletteVariables(previewPalette),
             backgroundImage:
               'radial-gradient(circle at 20% 30%, var(--bg-gradient-1) 0%, transparent 40%), radial-gradient(circle at 80% 70%, var(--bg-gradient-2) 0%, transparent 40%)',
           }}
@@ -221,8 +265,7 @@ export default function App() {
                   getNum={getNum}
                   getStr={getStr}
                 />
-                <RamWidget getNum={getNum} getStr={getStr} />
-                <NetworkWidget
+                <SystemTelemetryWidget
                   networkName={settings.network_name}
                   setNetworkName={(v) => update('network_name', v)}
                   nicIndex={settings.nic_index}
@@ -230,34 +273,20 @@ export default function App() {
                   getNum={getNum}
                   onContextMenu={handleNetworkRightClick}
                 />
-                <StorageWidget getStr={getStr} getNum={getNum} />
               </div>
 
               <FrameMetricsWidget getStr={getStr} />
 
-              <div className="flex-1 mt-auto border border-[var(--border-color)] rounded-md bg-[rgba(255,255,255,0.02)] flex flex-col p-2 min-h-[180px]">
-                <div className="flex justify-between items-center text-sm font-bold px-1 mb-1 border-b border-[var(--border-color)]/50 pb-1">
-                  <span className="text-[var(--text-secondary)]">UPTIME</span>
-                  <span className="font-digital text-[var(--accent)] tracking-wider">{getStr('SUPTIME', '00:00:00')}</span>
-                </div>
-                <div className="flex justify-between text-[13px] my-1 px-1 opacity-80">
-                  <span className="text-[var(--chart-cpu)]">CPU:&nbsp;<span className="font-digital">{getStr('PCPUPKG')}</span>&nbsp;W</span>
-                  <span className="text-[var(--chart-gpu)]">GPU:&nbsp;<span className="font-digital">{getStr('PGPU1')}</span>&nbsp;W</span>
-                  <span className="text-[var(--chart-fps)]">FPS:&nbsp;<span className="font-digital">{getStr('SRTSSFPS')}</span></span>
-                </div>
-                <div className="flex-1 relative w-full h-full mt-1">
-                  <DynamicLineGraph
-                    cpuPower={getNum('PCPUPKG')}
-                    gpuPower={getNum('PGPU1')}
-                    fps={getNum('SRTSSFPS')}
-                  />
-                </div>
-              </div>
+              <UptimeCard
+                className="flex-1 mt-auto min-h-[180px]"
+                getStr={getStr}
+                getNum={getNum}
+              />
             </div>
           ) : (
             // ============ 横向布局 ============
             <div className="flex flex-col gap-3 w-full h-full pt-2 pb-1">
-              <div className="grid grid-cols-[250px_1fr] gap-4 min-h-0 flex-none">
+              <div className="grid grid-cols-[250px_1fr] gap-4 min-h-0 shrink overflow-y-auto" onWheel={(event) => event.stopPropagation()}>
                 <div className="flex flex-col justify-between h-full pb-0">
                   <div className="flex flex-row items-center justify-between pb-2 border-b border-[var(--border-color)]/40 px-1 mt-1">
                     <div className="flex items-center gap-3">
@@ -314,25 +343,28 @@ export default function App() {
 
               <FrameMetricsWidget getStr={getStr} />
 
-              <div className="flex-1 border border-[var(--border-color)] rounded-md bg-[rgba(255,255,255,0.02)] flex flex-col p-2 w-full">
-                <div className="flex justify-between items-center text-sm font-bold px-1 mb-1 border-b border-[var(--border-color)]/50 pb-1">
-                  <span className="text-[var(--text-secondary)]">UPTIME</span>
-                  <span className="font-digital text-[var(--accent)] tracking-wider">{getStr('SUPTIME', '00:00:00')}</span>
-                </div>
-                <div className="flex justify-around text-[13px] my-1 px-1 opacity-80">
-                  <span className="text-[var(--chart-cpu)]">CPU:&nbsp;<span className="font-digital">{getStr('PCPUPKG')}</span>&nbsp;W</span>
-                  <span className="text-[var(--chart-gpu)]">GPU:&nbsp;<span className="font-digital">{getStr('PGPU1')}</span>&nbsp;W</span>
-                  <span className="text-[var(--chart-fps)]">FPS:&nbsp;<span className="font-digital">{getStr('SRTSSFPS')}</span></span>
-                </div>
-                <div className="flex-1 relative w-full h-full mt-1">
-                  <DynamicLineGraph
-                    cpuPower={getNum('PCPUPKG')}
-                    gpuPower={getNum('PGPU1')}
-                    fps={getNum('SRTSSFPS')}
-                  />
-                </div>
-              </div>
+              <UptimeCard
+                className="uptime-card-landscape flex-1 w-full"
+                getStr={getStr}
+                getNum={getNum}
+              />
             </div>
+          )}
+
+          {paletteDraft && (
+            <CardPaletteEditor
+              value={paletteDraft}
+              collapsed={paletteCollapsed}
+              saving={savingPalette}
+              error={paletteError}
+              onChange={(value) => {
+                setPaletteDraft(value);
+                setPaletteError(null);
+              }}
+              onCollapse={setPaletteCollapsed}
+              onCancel={cancelCardPalette}
+              onSave={commitCardPalette}
+            />
           )}
         </div>
       </div>
@@ -343,6 +375,7 @@ export default function App() {
           x={settingsPos.x}
           y={settingsPos.y}
           onClose={() => setShowSettings(false)}
+          onOpenCardPalette={openCardPalette}
           settings={settings}
           update={update}
         />

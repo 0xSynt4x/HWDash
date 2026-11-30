@@ -70,9 +70,9 @@
   --info: #5c7cfa;
 
   /* Chart Colors */
-  --chart-cpu: #ff00ff;
-  --chart-gpu: #00d4ff;
-  --chart-fps: #ffff00;
+  --chart-cpu: #91ade8;
+  --chart-gpu: #83c0a6;
+  --chart-fps: #dec784;
 
   /* Shadows */
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);

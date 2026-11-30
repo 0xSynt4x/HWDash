@@ -8,6 +8,7 @@ interface SettingsMenuProps {
   x: number;
   y: number;
   onClose: () => void;
+  onOpenCardPalette: () => void;
   settings: AppSettings;
   update: <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => void;
 }
@@ -103,10 +104,25 @@ const Dropdown: React.FC<DropdownProps> = ({ value, options, onChange }) => {
 
 /* -------------------------------------------------------------- */
 
-export const SettingsMenu: React.FC<SettingsMenuProps> = ({ x, y, onClose, settings, update }) => {
-  // 初步定位安全边界(以紧凑高度估算)
-  const safeX = Math.min(x, window.innerWidth - 220);
-  const safeY = Math.min(y, window.innerHeight - 360);
+export const SettingsMenu: React.FC<SettingsMenuProps> = ({ x, y, onClose, onOpenCardPalette, settings, update }) => {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [position, setPosition] = useState({ x: Math.max(8, Math.min(x, window.innerWidth - 208)), y: 8 });
+  useEffect(() => {
+    const menu = menuRef.current;
+    if (!menu) return;
+    const place = () => setPosition({
+      x: Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8)),
+      y: Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8)),
+    });
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(menu);
+    window.addEventListener('resize', place);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', place);
+    };
+  }, [x, y]);
 
   const [latInput, setLatInput] = useState(settings.latitude.toString());
   const [lonInput, setLonInput] = useState(settings.longitude.toString());
@@ -153,8 +169,10 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ x, y, onClose, setti
 
   return (
     <div
-      className="fixed z-[100] bg-[var(--bg-panel)] border border-[var(--border-color)] rounded-md shadow-2xl py-2 px-3 font-mono text-[13px] flex flex-col gap-2 w-[200px]"
-      style={{ top: safeY, left: safeX }}
+      ref={menuRef}
+      className="fixed z-[100] bg-[var(--bg-panel)] border border-[var(--border-color)] rounded-md shadow-2xl py-2 px-3 font-mono text-[13px] flex flex-col gap-2 w-[200px] max-w-[calc(100vw-16px)] max-h-[calc(100vh-16px)] overflow-y-auto"
+      style={{ top: position.y, left: position.x }}
+      onWheel={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.stopPropagation()}
     >
@@ -207,6 +225,11 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ x, y, onClose, setti
           })}
         </div>
       </div>
+
+      <button type="button" className="card-palette-entry" onClick={onOpenCardPalette}>
+        <span>卡片配色</span>
+        <span className="card-palette-swatches" aria-hidden="true">{Object.entries(settings.card_palette.colors).map(([kind, color]) => <i key={kind} style={{ backgroundColor: color }} />)}</span>
+      </button>
 
       {/* Location 下拉 */}
       <div className="flex flex-col gap-1">

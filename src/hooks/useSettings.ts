@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { createDefaultCardPalette, normalizeCardPalette } from '../utils/cardPalette';
+import type { CardPaletteSettings } from '../utils/cardPalette';
 
 export type Theme = 'dark' | 'light' | 'tesla' | 'ferrari';
 export type Layout = 'vertical' | 'horizontal';
@@ -17,6 +19,7 @@ export interface AppSettings {
   location_name: string;
   weather_province: string;
   weather_city: string;
+  card_palette: CardPaletteSettings;
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -32,6 +35,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   location_name: 'Urumqi',
   weather_province: '新疆',
   weather_city: '乌鲁木齐',
+  card_palette: createDefaultCardPalette(),
 };
 
 const isTauri = (): boolean => '__TAURI_INTERNALS__' in window;
@@ -46,8 +50,21 @@ const isTauri = (): boolean => '__TAURI_INTERNALS__' in window;
 export function useSettings() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [loaded, setLoaded] = useState(false);
+  const [savingPalette, setSavingPalette] = useState(false);
+  const settingsRef = useRef(settings);
   const writeTimer = useRef<number | null>(null);
   const dirtyRef = useRef(false);
+  const savingPaletteRef = useRef(false);
+  const writeQueue = useRef<Promise<unknown>>(Promise.resolve());
+
+  // 自动保存与显式保存共用队列，避免旧快照在新配色之后落盘。
+  const persist = useCallback((snapshot: AppSettings) => {
+    const pending = writeQueue.current.catch(() => {}).then(() =>
+      invoke('write_settings', { settings: snapshot })
+    );
+    writeQueue.current = pending;
+    return pending;
+  }, []);
 
   // 启动时加载
   useEffect(() => {
@@ -60,7 +77,13 @@ export function useSettings() {
       try {
         const remote = await invoke<AppSettings>('read_settings');
         if (!cancelled) {
-          setSettings({ ...DEFAULT_SETTINGS, ...remote });
+          const restored = {
+            ...DEFAULT_SETTINGS,
+            ...remote,
+            card_palette: normalizeCardPalette(remote.card_palette),
+          };
+          settingsRef.current = restored;
+          setSettings(restored);
         }
       } catch (e) {
         console.error('Failed to read settings:', e);
@@ -73,38 +96,68 @@ export function useSettings() {
     };
   }, []);
 
-  // 去抖写回:仅当 dirtyRef 为真时执行
+  // 去抖写回:仅当 dirtyRef 为真时执行；配色草稿不进入这里。
   useEffect(() => {
-    if (!loaded || !isTauri() || !dirtyRef.current) return;
-    if (writeTimer.current !== null) {
-      window.clearTimeout(writeTimer.current);
-    }
+    if (!loaded || !isTauri() || !dirtyRef.current || savingPalette) return;
+    if (writeTimer.current !== null) window.clearTimeout(writeTimer.current);
     writeTimer.current = window.setTimeout(() => {
-      invoke('write_settings', { settings }).catch((e) =>
-        console.error('Failed to write settings:', e)
-      );
+      writeTimer.current = null;
+      if (savingPaletteRef.current) return;
+      dirtyRef.current = false;
+      persist(settingsRef.current).catch((e) => {
+        dirtyRef.current = true;
+        console.error('Failed to write settings:', e);
+      });
     }, 300);
     return () => {
-      if (writeTimer.current !== null) {
-        window.clearTimeout(writeTimer.current);
-      }
+      if (writeTimer.current !== null) window.clearTimeout(writeTimer.current);
     };
-  }, [settings, loaded]);
+  }, [settings, loaded, savingPalette, persist]);
 
   const update = useCallback(<K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
-    setSettings((prev) => {
-      if (prev[key] === value) return prev;
-      dirtyRef.current = true;
-      return { ...prev, [key]: value };
-    });
+    const previous = settingsRef.current;
+    if (previous[key] === value) return;
+    dirtyRef.current = true;
+    const next = { ...previous, [key]: value };
+    settingsRef.current = next;
+    setSettings(next);
   }, []);
 
   const updateMany = useCallback((patch: Partial<AppSettings>) => {
-    setSettings((prev) => {
-      dirtyRef.current = true;
-      return { ...prev, ...patch };
-    });
+    dirtyRef.current = true;
+    const next = { ...settingsRef.current, ...patch };
+    settingsRef.current = next;
+    setSettings(next);
   }, []);
 
-  return { settings, loaded, update, updateMany };
+  // 只有落盘成功才提交配色；失败时保留草稿，取消仍能恢复原配色。
+  const saveCardPalette = useCallback(async (palette: CardPaletteSettings) => {
+    if (!loaded || savingPaletteRef.current) throw new Error('设置尚未就绪，请稍后重试');
+    savingPaletteRef.current = true;
+    setSavingPalette(true);
+    if (writeTimer.current !== null) {
+      window.clearTimeout(writeTimer.current);
+      writeTimer.current = null;
+    }
+    let hadPendingChanges = false;
+    try {
+      await writeQueue.current.catch(() => {});
+      const normalized = normalizeCardPalette(palette);
+      const snapshot = { ...settingsRef.current, card_palette: normalized };
+      hadPendingChanges = dirtyRef.current;
+      dirtyRef.current = false;
+      if (isTauri()) await persist(snapshot);
+      const committed = { ...settingsRef.current, card_palette: normalized };
+      settingsRef.current = committed;
+      setSettings(committed);
+    } catch (error) {
+      dirtyRef.current = hadPendingChanges || dirtyRef.current;
+      throw error;
+    } finally {
+      savingPaletteRef.current = false;
+      setSavingPalette(false);
+    }
+  }, [loaded, persist]);
+
+  return { settings, loaded, update, updateMany, saveCardPalette, savingPalette };
 }

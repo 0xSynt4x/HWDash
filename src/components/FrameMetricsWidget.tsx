@@ -28,7 +28,7 @@ export const FrameMetricsWidget: React.FC<FrameMetricsWidgetProps> = ({ getStr }
   const fmt = (v: string) => (v === '0' ? '--' : v);
 
   return (
-    <Panel className="!mb-0">
+    <Panel card="frames" className="!mb-0">
       <div className="grid grid-cols-4 font-mono leading-tight">
         <div className="flex flex-col items-center">
           <span className="text-[10px] uppercase tracking-wider text-[var(--text-secondary)] opacity-80">
