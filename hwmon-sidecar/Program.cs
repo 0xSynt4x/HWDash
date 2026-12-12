@@ -45,6 +45,15 @@ class Program
     static string? _logPath;
     static int _logLineCount;
 
+    /// <summary>
+    /// 2026-11-10: 按用户要求移除日志 —— 默认彻底关闭文件日志与 stderr 输出。
+    /// 原因:sidecar 每 ~23 秒记一行 CYCLE 汇总,既写 hwdash-sidecar.log,
+    /// 又写 stderr(被 Rust 侧转存到 hwdash-sidecar.err.log),造成持续磁盘 I/O。
+    /// 需要恢复诊断时设环境变量 HWDASH_SIDECAR_LOG=1 即可,无需改代码。
+    /// </summary>
+    static readonly bool LogEnabled =
+        Environment.GetEnvironmentVariable("HWDASH_SIDECAR_LOG") is { } v && v != "0";
+
     /// <summary>日志文件大小上限(2MB)。超过就清空重写。</summary>
     const long MAX_LOG_BYTES = 2 * 1024 * 1024;
 
@@ -57,6 +66,7 @@ class Program
     /// </summary>
     static void InitFileLog()
     {
+        if (!LogEnabled) return;   // 日志已移除(见 LogEnabled 注释)
         try
         {
             var dir = AppContext.BaseDirectory;
@@ -91,6 +101,7 @@ class Program
     /// <summary>写一行诊断日志(stderr + 文件)。绝不抛异常。</summary>
     static void Log(string message)
     {
+        if (!LogEnabled) return;   // 日志已移除(见 LogEnabled 注释)
         var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}";
 
         lock (_logLock)
@@ -996,6 +1007,11 @@ class Program
 
         foreach (var sensor in hw.Sensors)
         {
+            // LHM 默认保留 24 小时历史,这里只用当前值;面板曲线由前端自行维护。
+            // 每轮检查也覆盖 Update() 中新激活的传感器,包括暂时没有读数的项。
+            if (sensor.ValuesTimeWindow != TimeSpan.Zero)
+                sensor.ValuesTimeWindow = TimeSpan.Zero;
+
             if (sensor.Value.HasValue)
             {
                 raw[GetSensorKey(keyCache, sensor)] = sensor.Value.Value;
@@ -2864,8 +2880,8 @@ static class PresentMonBridge
             }
 
             _stdout = _proc.StandardOutput;
-            // stderr 不读会塞满管道缓冲 → 子进程卡死;丢给后台线程排空。
-            _ = Task.Run(() => { try { _proc.StandardError.ReadToEnd(); } catch { } });
+            // 捕获本次进程的错误流,异步读完即丢,不攒成一个等到退出才返回的字符串。
+            _ = DrainStandardErrorAsync(_proc.StandardError);
 
             var reader = new Thread(ReadLoop) { IsBackground = true, Name = "presentmon-csv" };
             reader.Start();
@@ -2877,6 +2893,21 @@ static class PresentMonBridge
             _proc = null;
             _stdout = null;
         }
+    }
+
+    /// <summary>用定长缓冲排空 stderr,避免日志随子进程运行时长积累。</summary>
+    static async Task DrainStandardErrorAsync(StreamReader stderr)
+    {
+        try
+        {
+            using (stderr)
+            {
+                // 不解析文本也不按行读取:即使错误输出没有换行,内存占用仍有界。
+                await stderr.BaseStream.CopyToAsync(Stream.Null, 4096).ConfigureAwait(false);
+            }
+        }
+        catch (IOException) { }             // 子进程退出或管道断开
+        catch (ObjectDisposedException) { } // 退出清理已关闭流
     }
 
     /// <summary>
