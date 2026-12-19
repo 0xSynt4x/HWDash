@@ -823,6 +823,8 @@ pub fn run() {
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                     .title("HWDash")
                     .inner_size(280.0, 960.0)
+                    .min_inner_size(240.0, 760.0)
+                    .resizable(true)
                     .decorations(false)
                     .transparent(true)
                     .skip_taskbar(true)

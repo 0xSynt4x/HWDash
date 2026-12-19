@@ -50,9 +50,9 @@ interface NetworkWidgetProps {
 
 type SystemTelemetryWidgetProps = NetworkWidgetProps;
 export const CpuWidget: React.FC<CpuWidgetProps> = ({ cpuName, setCpuName, getNum, getStr }) => (
-  <Panel card="cpu" className="min-w-[240px] h-full flex flex-col">
+  <Panel card="cpu" className="min-w-0 w-full h-full flex flex-col">
     <PanelHeader icon={Cpu} title={cpuName} onTitleChange={setCpuName} />
-    <div className="p-0.5 flex flex-col flex-1">
+    <div className="min-w-0 w-full p-0.5 flex flex-col flex-1">
       <div className="flex justify-between items-start mb-1 px-1">
         <div className="flex items-center gap-2">
           <div className="w-4 h-8 border border-[var(--border-color)] rounded-sm flex flex-col justify-end p-[1px] bg-[rgba(255,255,255,0.05)]">
@@ -89,6 +89,7 @@ export const CpuWidget: React.FC<CpuWidgetProps> = ({ cpuName, setCpuName, getNu
       <StatRow
         icon={Zap}
         label="VOLTAGE:"
+        compactLabel="VOLT"
         value={
           <div>
             <span className="font-digital">{getStr('VCPU')}</span> <span className="text-[13px] opacity-50">V</span>
@@ -99,6 +100,7 @@ export const CpuWidget: React.FC<CpuWidgetProps> = ({ cpuName, setCpuName, getNu
       <StatRow
         icon={Plug}
         label="POWER:"
+        compactLabel="PWR"
         value={
           <div>
             <span className="font-digital">{getStr('PCPUPKG')}</span> <span className="text-[13px] opacity-50">W</span>
@@ -108,6 +110,7 @@ export const CpuWidget: React.FC<CpuWidgetProps> = ({ cpuName, setCpuName, getNu
       <StatRow
         icon={Gauge}
         label="CLOCK:"
+        compactLabel="CLK"
         value={
           <div className="flex gap-1 items-baseline">
             <span className="font-digital" title="有效频率（所有核里最高的那个）">
@@ -124,6 +127,7 @@ export const CpuWidget: React.FC<CpuWidgetProps> = ({ cpuName, setCpuName, getNu
       <StatRow
         icon={Activity}
         label="LOAD:"
+        compactLabel="LOAD"
         value={
           <div className="flex gap-1 items-baseline">
             <span className="font-digital" title="所有核心的平均占用">
@@ -141,6 +145,7 @@ export const CpuWidget: React.FC<CpuWidgetProps> = ({ cpuName, setCpuName, getNu
       <StatRow
         icon={Fan}
         label="FAN:"
+        compactLabel="FAN"
         value={
           <div className="flex gap-1 items-baseline">
             <span className="font-digital">{getStr('FCPU')}</span>
@@ -167,9 +172,9 @@ export const GpuWidget: React.FC<GpuWidgetProps> = ({ gpuName, setGpuName, getNu
   })();
 
   return (
-    <Panel card="gpu" className="min-w-[240px] h-full flex flex-col">
+    <Panel card="gpu" className="min-w-0 w-full h-full flex flex-col">
       <PanelHeader icon={HardDrive} title={gpuName} onTitleChange={setGpuName} />
-      <div className="p-0.5 flex flex-col flex-1">
+      <div className="min-w-0 w-full p-0.5 flex flex-col flex-1">
         <div className="flex justify-between items-start mb-1 px-1">
           <div className="flex items-center gap-1">
             <div className="w-4 h-8 border border-[var(--border-color)] rounded-sm flex flex-col justify-end p-[1px] bg-[rgba(255,255,255,0.05)]">
@@ -201,15 +206,13 @@ export const GpuWidget: React.FC<GpuWidgetProps> = ({ gpuName, setGpuName, getNu
             </div>
           </div>
           <div className="flex flex-col text-right text-[13px] font-mono leading-tight mt-1 text-[var(--text-secondary)] tracking-tight">
-            <div>
-              <span className="opacity-50">FAN1:</span>{' '}
+            <div className="flex items-center justify-end gap-1 whitespace-nowrap" title="GPU fan 1">
+              <Fan size={12} className="opacity-50" />
               <span className={`font-digital ${getValueColor(getNum('DGPU1'), 'fan')}`}>{getStr('DGPU1', '0')}</span>
-              <span className="opacity-50"> RPM</span>
             </div>
-            <div>
-              <span className="opacity-50">FAN2:</span>{' '}
+            <div className="flex items-center justify-end gap-1 whitespace-nowrap" title="GPU fan 2">
+              <Fan size={12} className="opacity-50" />
               <span className={`font-digital ${getValueColor(getNum('DGPU1GPU2'), 'fan')}`}>{getStr('DGPU1GPU2', '0')}</span>
-              <span className="opacity-50"> RPM</span>
             </div>
           </div>
         </div>
@@ -217,6 +220,7 @@ export const GpuWidget: React.FC<GpuWidgetProps> = ({ gpuName, setGpuName, getNu
         <StatRow
           icon={Zap}
           label="VOLTAGE:"
+          compactLabel="VOLT"
           value={
             <div>
               <span className="font-digital">{getStr('VGPU1')}</span> <span className="text-[13px] opacity-50">V</span>
@@ -227,6 +231,7 @@ export const GpuWidget: React.FC<GpuWidgetProps> = ({ gpuName, setGpuName, getNu
         <StatRow
           icon={Plug}
           label="POWER:"
+          compactLabel="PWR"
           value={
             <div className="flex gap-1 items-baseline">
               <span className="font-digital" title="整卡功耗">
@@ -239,6 +244,7 @@ export const GpuWidget: React.FC<GpuWidgetProps> = ({ gpuName, setGpuName, getNu
         <StatRow
           icon={Gauge}
           label="CLOCK:"
+          compactLabel="CLK"
           value={
             <div className="flex gap-1 items-baseline">
               <span className="font-digital">{getStr('SGPU1CLK')}</span>
@@ -251,6 +257,7 @@ export const GpuWidget: React.FC<GpuWidgetProps> = ({ gpuName, setGpuName, getNu
         <StatRow
           icon={ArrowLeftRight}
           label="PCIE:"
+          compactLabel="PCIE"
           value={
             <div className="flex gap-1 items-baseline">
               <span className="font-digital" title="PCIe 接收吞吐">
@@ -267,6 +274,7 @@ export const GpuWidget: React.FC<GpuWidgetProps> = ({ gpuName, setGpuName, getNu
         <StatRow
           icon={Activity}
           label="VRAM:"
+          compactLabel="VRAM"
           value={
             <div>
               <span className="font-digital">{getStr('SUSEDVMEM')}</span> <span className="text-[13px] opacity-50">MB</span>
@@ -426,7 +434,7 @@ export const StorageWidget: React.FC<StorageWidgetProps> = ({ getStr, getNum }) 
   };
 
   return (
-    <Panel card="system" className="min-w-[240px] !py-1">
+    <Panel card="system" className="min-w-0 w-full !py-1">
       <PanelHeader
         icon={HardDrive}
         title="STORAGE"
@@ -496,7 +504,7 @@ export const SystemTelemetryWidget: React.FC<SystemTelemetryWidgetProps> = ({
   const disks = [1, 2, 3, 4, 5, 6, 7, 8].filter((i) => getStr(`SDISK${i}NAME`, '') !== '');
 
   return (
-    <Panel card="system" className="min-w-[240px] !py-1">
+    <Panel card="system" className="min-w-0 w-full !py-1">
       <PanelHeader
         icon={MemoryStick}
         title="MEM"
@@ -585,7 +593,7 @@ export const SystemTelemetryWidget: React.FC<SystemTelemetryWidgetProps> = ({
           title="STORAGE"
           rightText={<span className="opacity-50">MB/S R/W</span>}
         />
-        <div className="grid grid-cols-2 gap-x-2 px-1">
+        <div className="disk-grid grid grid-cols-2 gap-x-2 px-1">
           {disks.map((i) => {
             const tempStr = getStr(`TDISK${i}`, '--');
             const tempNum = getNum(`TDISK${i}`);

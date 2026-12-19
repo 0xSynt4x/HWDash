@@ -84,6 +84,7 @@ export const PanelHeader: React.FC<PanelHeaderProps> = ({ icon: Icon, title, rig
 interface StatRowProps {
   icon?: LucideIcon;
   label: string | React.ReactNode;
+  compactLabel?: string;
   value: string | React.ReactNode;
   colorClass?: string;
 }
@@ -91,15 +92,20 @@ interface StatRowProps {
 export const StatRow: React.FC<StatRowProps> = ({
   icon: Icon,
   label,
+  compactLabel,
   value,
   colorClass = 'text-[var(--text-primary)]',
 }) => (
-  <div className="flex items-center justify-between px-1 py-0 font-mono text-[14px] leading-tight hover:bg-[var(--bg-gradient-1)]/30 transition-colors rounded">
-    <div className="flex items-center gap-2 text-[var(--text-secondary)] w-24 shrink-0">
+  <div className="flex min-w-0 items-center justify-between px-1 py-0 font-mono text-[14px] leading-tight hover:bg-[var(--bg-gradient-1)]/30 transition-colors rounded">
+    <div
+      className="stat-row-label flex items-center gap-2 text-[var(--text-secondary)] w-24 shrink-0"
+      title={typeof label === 'string' ? label.replace(/:$/, '') : undefined}
+    >
       {Icon && <Icon size={12} className="opacity-60 shrink-0" />}
-      <span className="truncate">{label}</span>
+      <span className="stat-row-label-text truncate">{label}</span>
+      {compactLabel && <span className="stat-row-compact-label hidden">{compactLabel}</span>}
     </div>
-    <div className={`font-mono ${colorClass} text-right shrink-0`}>{value}</div>
+    <div className={`min-w-0 overflow-hidden font-mono ${colorClass} text-right`}>{value}</div>
   </div>
 );
 

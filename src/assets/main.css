@@ -36,6 +36,39 @@
   }
 }
 
+.dashboard-surface {
+  container: dashboard / size;
+}
+
+@container dashboard (max-height: 744px) {
+  .dashboard-layout-vertical,
+  .dashboard-card-stack {
+    gap: 4px;
+  }
+
+  .dashboard-layout-vertical .uptime-card {
+    min-height: 88px;
+    padding: 5px 8px 4px;
+  }
+
+  .dashboard-layout-vertical .uptime-card-header {
+    height: 20px;
+    padding-bottom: 3px;
+  }
+
+  .dashboard-layout-vertical .uptime-card-readouts {
+    padding: 2px 1px;
+  }
+
+  .dashboard-layout-vertical .uptime-card-reading {
+    gap: 2px;
+  }
+
+  .dashboard-layout-vertical .uptime-card-label {
+    line-height: 11px;
+  }
+}
+
 /* ==============================================
    HWDash Theme System
    4 Themes: Dark (Default), Light, Tesla, Ferrari
@@ -298,5 +331,36 @@ body {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+@media (max-width: 279px) {
+  .dashboard-surface {
+    padding: 8px;
+  }
+
+  [data-card-kind] {
+    padding-left: 4px;
+    padding-right: 4px;
+  }
+
+  .stat-row-label {
+    width: auto;
+    gap: 4px;
+  }
+
+  .stat-row-label-text {
+    display: none;
+  }
+
+  .stat-row-compact-label {
+    display: inline;
+    white-space: nowrap;
+  }
+
+  .disk-grid {
+    column-gap: 2px;
+    padding-left: 2px;
+    padding-right: 2px;
   }
 }

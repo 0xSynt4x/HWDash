@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
 import { Calendar } from 'lucide-react';
@@ -22,6 +22,16 @@ const BASE_SIZES = {
   horizontal: { w: 860, h: 480 },
 } as const;
 
+const MIN_WIDTHS = {
+  vertical: 240,
+  horizontal: 794,
+} as const;
+
+const MIN_HEIGHTS = {
+  vertical: 760,
+  horizontal: 360,
+} as const;
+
 export default function App() {
   const { settings, loaded, update, saveCardPalette, savingPalette } = useSettings();
   const { time, status, getStr, getNum, hwData } = useHardware();
@@ -34,7 +44,27 @@ export default function App() {
   const [paletteDraft, setPaletteDraft] = useState<CardPaletteSettings | null>(null);
   const [paletteCollapsed, setPaletteCollapsed] = useState(false);
   const [paletteError, setPaletteError] = useState<string | null>(null);
+  const windowSizeQueue = useRef<Promise<void>>(Promise.resolve());
+  const canvasSize = useRef<{ width: number; height: number }>({
+    width: BASE_SIZES.vertical.w,
+    height: BASE_SIZES.vertical.h,
+  });
+  const appliedZoom = useRef(1);
+  const appliedLayout = useRef(settings.layout);
+  const hasAppliedWindowSize = useRef(false);
+  const programmaticResize = useRef(false);
   const previewPalette = paletteDraft ?? settings.card_palette;
+
+  const captureDraggedSize = useCallback(() => {
+    if (programmaticResize.current || !hasAppliedWindowSize.current) return;
+
+    const currentZoom = appliedZoom.current;
+    const currentLayout = appliedLayout.current;
+    canvasSize.current = {
+      width: Math.max(MIN_WIDTHS[currentLayout], window.innerWidth / currentZoom),
+      height: Math.max(MIN_HEIGHTS[currentLayout], window.innerHeight / currentZoom),
+    };
+  }, []);
 
   const openCardPalette = useCallback(() => {
     if (!loaded) return;
@@ -74,24 +104,6 @@ export default function App() {
     });
     return Array.from(nics).sort((a, b) => a - b);
   }, [hwData]);
-
-  // 首帧渲染完成后让主窗口显示出来。
-  // 窗口建出来时是隐藏的（见 src-tauri/src/lib.rs）：DWM 一旦让窗口可见就
-  // 立刻要一帧，等页面画完再显示，才不会出现"整块面板全透明"。
-  // 等两帧：第一帧 DOM 上屏，第二帧确保合成器已把内容交出去。
-  useEffect(() => {
-    if (!isTauri()) return;
-    let raf2 = 0;
-    const raf1 = requestAnimationFrame(() => {
-      raf2 = requestAnimationFrame(() => {
-        invoke('show_main_window').catch(() => {});
-      });
-    });
-    return () => {
-      cancelAnimationFrame(raf1);
-      if (raf2) cancelAnimationFrame(raf2);
-    };
-  }, []);
 
   // 自动选择第一个可用 NIC(若当前未选或失效)
   useEffect(() => {
@@ -141,6 +153,8 @@ export default function App() {
   const handleWheel = useCallback(
     (e: React.WheelEvent) => {
       if (showSettings || paletteDraft) return;
+      // 在缩放前读取实际窗口尺寸，确保刚拖拽后的尺寸立刻参与缩放比例计算。
+      captureDraggedSize();
       const step = 0.05;
       const newZoom = Math.min(
         3.0,
@@ -148,15 +162,21 @@ export default function App() {
       );
       update('zoom', Number(newZoom.toFixed(2)));
     },
-    [settings.zoom, showSettings, paletteDraft, update]
+    [captureDraggedSize, settings.zoom, showSettings, paletteDraft, update]
   );
 
   const isVertical = settings.layout === 'vertical';
   const baseW = isVertical ? BASE_SIZES.vertical.w : BASE_SIZES.horizontal.w;
   const baseH = isVertical ? BASE_SIZES.vertical.h : BASE_SIZES.horizontal.h;
   const zoom = settings.zoom;
-  const scaledW = baseW * zoom;
-  const scaledH = baseH * zoom;
+  const minW = (isVertical ? MIN_WIDTHS.vertical : MIN_WIDTHS.horizontal) * zoom;
+  const minH = (isVertical ? MIN_HEIGHTS.vertical : MIN_HEIGHTS.horizontal) * zoom;
+
+  useEffect(() => {
+    if (!loaded) return;
+    window.addEventListener('resize', captureDraggedSize);
+    return () => window.removeEventListener('resize', captureDraggedSize);
+  }, [captureDraggedSize, loaded]);
 
   // 把主题 class 应用到 <html> 上,使 fixed 定位的弹层(SettingsMenu / NIC 菜单)也能继承主题变量
   useEffect(() => {
@@ -171,30 +191,98 @@ export default function App() {
   // 等设置加载完成后再调用,避免首屏把"默认尺寸"先施加一遍造成闪烁
   useEffect(() => {
     if (!isTauri() || !loaded) return;
-    getCurrentWindow()
-      .setSize(new LogicalSize(scaledW, scaledH))
-      .catch(() => {
-        /* 忽略 */
+    const currentWindow = getCurrentWindow();
+    // 顺序提交尺寸更新，连续缩放时最终应用最后一次尺寸。
+    const resize = windowSizeQueue.current
+      .catch(() => {})
+      .then(async () => {
+        if (!hasAppliedWindowSize.current || appliedLayout.current !== settings.layout) {
+          canvasSize.current = { width: baseW, height: baseH };
+        }
+
+        const previousZoom = appliedZoom.current;
+        appliedZoom.current = zoom;
+        appliedLayout.current = settings.layout;
+        hasAppliedWindowSize.current = true;
+        programmaticResize.current = true;
+
+        try {
+          // 先解除旧下限，再按拖拽后保存的画布尺寸缩放窗口。
+          await currentWindow.setMinSize(null);
+          await currentWindow.setSize(
+            new LogicalSize(canvasSize.current.width * zoom, canvasSize.current.height * zoom)
+          );
+          await currentWindow.setMinSize(new LogicalSize(minW, minH));
+        } catch (error) {
+          appliedZoom.current = previousZoom;
+          throw error;
+        }
+      })
+      .catch((error) => {
+        console.error('Failed to resize main window:', error);
       });
-  }, [scaledW, scaledH, loaded]);
+    windowSizeQueue.current = resize;
+    resize.then(() => {
+      if (windowSizeQueue.current !== resize) return;
+      requestAnimationFrame(() => {
+        if (windowSizeQueue.current !== resize) return;
+        programmaticResize.current = false;
+        captureDraggedSize();
+      });
+    });
+  }, [baseW, baseH, captureDraggedSize, loaded, minH, minW, settings.layout, zoom]);
+
+  // 恢复保存的尺寸后等待两帧，再显示隐藏窗口。
+  useEffect(() => {
+    if (!isTauri() || !loaded) return;
+    let raf1 = 0;
+    let raf2 = 0;
+    let cancelled = false;
+    windowSizeQueue.current
+      .catch(() => {})
+      .then(
+        () =>
+          new Promise<void>((resolve) => {
+            raf1 = requestAnimationFrame(() => {
+              raf2 = requestAnimationFrame(() => resolve());
+            });
+          })
+      )
+      .then(() => {
+        if (!cancelled) return invoke('show_main_window');
+      })
+      .catch((error) => {
+        console.error('Failed to show main window:', error);
+      });
+
+    return () => {
+      cancelled = true;
+      if (raf1) cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+    };
+  }, [loaded]);
 
   return (
     <div
       className="w-screen h-screen overflow-hidden bg-transparent"
       onWheel={handleWheel}
     >
-      {/* 外层占据缩放后的实际像素,使窗口刚好包住内容,无空白边框 */}
-      <div style={{ width: `${scaledW}px`, height: `${scaledH}px` }}>
+      {/* 按窗口反算逻辑画布尺寸，再用缩放倍率映射回实际窗口宽高。 */}
+      <div
+        style={{
+          width: `${100 / zoom}%`,
+          height: `${100 / zoom}%`,
+          transform: `scale(${zoom})`,
+          transformOrigin: 'top left',
+        }}
+      >
         <div
           onContextMenu={handleGlobalContextMenu}
           data-card-palette={previewPalette.enabled ? 'enabled' : 'disabled'}
-          className="relative bg-[var(--bg-main)] text-[var(--text-primary)] font-mono flex shadow-2xl overflow-hidden"
+          className="dashboard-surface relative bg-[var(--bg-main)] text-[var(--text-primary)] font-mono flex shadow-2xl overflow-hidden p-4"
           style={{
-            width: `${baseW}px`,
-            height: `${baseH}px`,
-            transform: `scale(${zoom})`,
-            transformOrigin: 'top left',
-            padding: '16px',
+            width: '100%',
+            height: '100%',
             ...cardPaletteVariables(previewPalette),
             backgroundImage:
               'radial-gradient(circle at 20% 30%, var(--bg-gradient-1) 0%, transparent 40%), radial-gradient(circle at 80% 70%, var(--bg-gradient-2) 0%, transparent 40%)',
@@ -228,18 +316,18 @@ export default function App() {
 
           {isVertical ? (
             // ============ 纵向布局 ============
-            <div className="flex flex-col gap-2 w-full h-full pt-2">
+            <div className="dashboard-layout-vertical flex flex-col gap-2 w-full h-full pt-2">
               <div className="flex flex-row items-center justify-between pb-2 border-b border-[var(--border-color)]/50 mt-1 px-1">
                 <div className="flex items-center gap-3">
-                    <div className="flex flex-col items-start leading-none gap-1">
-                      <AnimatedWeather 
-                        icon={weather.split('|')[0]} 
-                        className="text-4xl text-[var(--accent)] font-semibold" 
-                      />
-                      <span className="text-lg font-light text-[var(--text-secondary)]">
-                        {weather.split('|')[1]}
-                      </span>
-                    </div>
+                  <div className="flex flex-col items-start leading-none gap-1">
+                    <AnimatedWeather
+                      icon={weather.split('|')[0]}
+                      className="text-4xl text-[var(--accent)] font-semibold"
+                    />
+                    <span className="text-lg font-light text-[var(--text-secondary)]">
+                      {weather.split('|')[1]}
+                    </span>
+                  </div>
                 </div>
                 <div className="flex flex-col items-end">
                   <div className="font-digital text-4xl tracking-widest leading-none font-bold text-[var(--text-primary)]">
@@ -252,7 +340,7 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="flex flex-col gap-2 w-full">
+              <div className="dashboard-card-stack flex flex-col gap-2 w-full">
                 <CpuWidget
                   cpuName={settings.cpu_name}
                   setCpuName={(v) => update('cpu_name', v)}
@@ -278,7 +366,7 @@ export default function App() {
               <FrameMetricsWidget getStr={getStr} />
 
               <UptimeCard
-                className="flex-1 mt-auto min-h-[180px]"
+                className="flex-1 mt-auto min-h-[88px]"
                 getStr={getStr}
                 getNum={getNum}
               />
