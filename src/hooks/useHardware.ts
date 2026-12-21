@@ -126,5 +126,7 @@ export function useHardware() {
     [hwData]
   );
 
-  return { hwData, time, status, getStr, getNum };
+  const pawnIoStatus = hwData.__pawnio_status ?? 'unknown';
+
+  return { hwData, time, status, pawnIoStatus, getStr, getNum };
 }

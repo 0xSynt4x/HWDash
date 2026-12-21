@@ -17,6 +17,9 @@ namespace HwMonitorSidecar;
 class Program
 {
     static Computer? _computer;
+    static string _pawnIoStatus = "unknown";
+    static string _baseboardManufacturer = "";
+    static string _baseboardProduct = "";
 
     /// <summary>
     /// 采集锁:串行化所有 LHM 对象操作(采集、映射、强制刷新)。
@@ -235,6 +238,11 @@ class Program
 
         var isAdmin = IsRunningAsAdmin();
         Log($"Initializing LibreHardwareMonitor... Admin={isAdmin}");
+        _pawnIoStatus = DetectPawnIoStatus();
+        if (_pawnIoStatus == "missing")
+        {
+            Log("PawnIO is not installed. Some CPU and motherboard sensors may be unavailable.");
+        }
 
         if (!isAdmin)
         {
@@ -305,8 +313,9 @@ class Program
         var warmLetters = GetDiskLetters();
         var warmNics = GetPhysicalNicNames();
         var warmIp = GetPrimaryIP();
+        (_baseboardManufacturer, _baseboardProduct) = GetBaseboardIdentity();
         var warmMs = (Stopwatch.GetTimestamp() - tWarm) * 1000.0 / Stopwatch.Frequency;
-        Log($"WMI warmup: {warmMs:F0}ms (disks={warmLetters.Count}, nics={warmNics?.Count ?? -1}, ip={warmIp})");
+        Log($"WMI warmup: {warmMs:F0}ms (disks={warmLetters.Count}, nics={warmNics?.Count ?? -1}, ip={warmIp}, baseboard={_baseboardManufacturer} {_baseboardProduct})");
 
         // 父进程监控:父进程(hwdash)一旦消失就自行退出。
         // hwdash 被强杀/崩溃时它的清理代码跑不到,靠这里兜底,避免本进程变成
@@ -391,6 +400,7 @@ class Program
                 {
                     var data = ReadSensors();
                     data["__admin"] = isAdmin.ToString().ToLowerInvariant();
+                    data["__pawnio_status"] = _pawnIoStatus;
                     var json = JsonSerializer.Serialize(data, new JsonSerializerOptions
                     {
                         WriteIndented = false
@@ -420,6 +430,7 @@ class Program
                     //   写入侧统一走 _collectLock,读侧不阻塞。
                     var data = RefreshHddsAndCollect();
                     data["__admin"] = isAdmin.ToString().ToLowerInvariant();
+                    data["__pawnio_status"] = _pawnIoStatus;
                     var json = JsonSerializer.Serialize(data, new JsonSerializerOptions
                     {
                         WriteIndented = false
@@ -640,6 +651,76 @@ class Program
         {
             return false;
         }
+    }
+
+    static string DetectPawnIoStatus()
+    {
+        try
+        {
+            return LibreHardwareMonitor.PawnIo.PawnIo.IsInstalled ? "installed" : "missing";
+        }
+        catch (Exception ex)
+        {
+            Log($"PawnIO detection failed: {ex.GetType().Name}: {ex.Message}");
+            return "unknown";
+        }
+    }
+
+    static (string Manufacturer, string Product) GetBaseboardIdentity()
+    {
+        try
+        {
+            using var searcher = new ManagementObjectSearcher(
+                "SELECT Manufacturer, Product FROM Win32_BaseBoard");
+            using var boards = searcher.Get();
+
+            foreach (ManagementObject board in boards)
+            {
+                var manufacturer = board["Manufacturer"]?.ToString()?.Trim() ?? "";
+                var product = board["Product"]?.ToString()?.Trim() ?? "";
+                if (manufacturer.Length > 0 || product.Length > 0)
+                    return (manufacturer, product);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"Baseboard identification failed: {ex.GetType().Name}: {ex.Message}");
+        }
+
+        return ("", "");
+    }
+
+    static bool HasVerifiedIt8696SensorLayout(string manufacturer, string product)
+    {
+        return manufacturer.Contains("Gigabyte", StringComparison.OrdinalIgnoreCase) &&
+               product.Equals("X870 AORUS ELITE WIFI7", StringComparison.OrdinalIgnoreCase);
+    }
+
+    static KeyValuePair<string, float> FindMotherboardSensor(
+        List<KeyValuePair<string, float>> entries,
+        string manufacturer,
+        string product,
+        string[] semanticNames,
+        string numberedFallback)
+    {
+        foreach (var entry in entries)
+        {
+            foreach (var semanticName in semanticNames)
+            {
+                if (entry.Key.Contains(semanticName, StringComparison.OrdinalIgnoreCase) &&
+                    entry.Value > 0)
+                {
+                    return entry;
+                }
+            }
+        }
+
+        if (!HasVerifiedIt8696SensorLayout(manufacturer, product))
+            return default;
+
+        return entries.FirstOrDefault(entry =>
+            entry.Key.EndsWith(numberedFallback, StringComparison.OrdinalIgnoreCase) &&
+            entry.Value > 0);
     }
 
     /// <summary>
@@ -1865,7 +1946,8 @@ class Program
         // "/Voltage/Vcore" 这种片段本身就同时满足两个条件,所以合成一个正向片段即可。
         var moboVcore = moboQ.FirstOrDefault(
             new[] { "/Voltage/Vcore", "/Voltage/VCore" }, new string[0]);
-        if (moboVcore.Value <= 0)
+        if (moboVcore.Value <= 0 &&
+            HasVerifiedIt8696SensorLayout(_baseboardManufacturer, _baseboardProduct))
         {
             // 兜底:LHM default 分支下电压传感器是通用占位名 "Voltage #1"
             moboVcore = moboQ.FirstEndingWith("/Voltage/Voltage #1");
@@ -1891,51 +1973,53 @@ class Program
         }
 
         // ==================== 主板 (SuperIO: ITE IT8696E) ====================
-        // 传感器挂在 "Motherboard/ITE IT8696E/" 下,名字是 LHM 的通用占位名
-        // (Voltage #N / Temperature #N / Fan #N),语义按技嘉 IT8696E 标准映射对齐。
-        // 依据:1) LHM 源码中同为 IT8696E 的 X870_AORUS_ELITE_WIFI7 分支即用此映射
-        //         (System #1 / PCH / CPU / PCIe x16 / VRM MOS / EC);
-        //       2) 实测交叉验证:Temperature #3=52 对应 AIDA64 的 TCPU=52,
-        //         Voltage #1≈1.0 对应 AIDA64 的 VCPU=1.020,
-        //         +3V Standby=3.288 与 AIDA64 的 V3VSB=3.288 完全一致。
-        //   温度: #1=System #2=PCH #3=CPU #4=PCIe x16 #5=VRM MOS #6=EC
-        //   风扇: #1=CPU Fan #2=System Fan #1 #3=System Fan #2 ...
+        // LHM 的部分主板分支会提供语义名称，另一些只返回 Temperature #N / Fan #N。
+        // 通用编号只在 WMI 确认型号为 Gigabyte X870 AORUS ELITE WIFI7 时使用，
+        // 该布局对应 LHM 对此型号的 IT8696E 传感器顺序。其他型号只按语义名称匹配。
 
-        // 芯片组温度 (PCH):优先具体型号分支的语义名,兜底 default 的 Temperature #2
-        var chipTemp = moboQ.FirstOrDefault(
-            new[] { "/Temperature/PCH", "/Temperature/Chipset" }, new string[0]);
-        if (chipTemp.Value <= 0)
-            chipTemp = moboQ.FirstEndingWith("/Temperature/Temperature #2");
+        // 芯片组温度 (PCH):先按语义名匹配,已验证型号才使用编号兜底。
+        var chipTemp = FindMotherboardSensor(
+            moboEntries,
+            _baseboardManufacturer,
+            _baseboardProduct,
+            new[] { "/Temperature/PCH", "/Temperature/Chipset" },
+            "/Temperature/Temperature #2");
         result["TCHIP"] = chipTemp.Value > 0
             ? chipTemp.Value.ToString("F0", CultureInfo.InvariantCulture)
-            : "0";
+            : "--";
 
-        // VRM 温度:优先语义名,兜底 default 的 Temperature #5 (VRM MOS)
-        var vrmTemp = moboQ.FirstOrDefault(
-            new[] { "/Temperature/VRM", "/Temperature/Voltage Regulator" }, new string[0]);
-        if (vrmTemp.Value <= 0)
-            vrmTemp = moboQ.FirstEndingWith("/Temperature/Temperature #5");
+        // VRM 温度:先按语义名匹配,已验证型号才使用编号兜底。
+        var vrmTemp = FindMotherboardSensor(
+            moboEntries,
+            _baseboardManufacturer,
+            _baseboardProduct,
+            new[] { "/Temperature/VRM", "/Temperature/Voltage Regulator" },
+            "/Temperature/Temperature #5");
         result["TVRM"] = vrmTemp.Value > 0
             ? vrmTemp.Value.ToString("F0", CultureInfo.InvariantCulture)
-            : "0";
+            : "--";
 
-        // CPU 风扇:优先语义名,兜底 default 的 Fan #1
-        var cpuFan = moboQ.FirstOrDefault(
-            new[] { "/Fan/CPU Fan" }, new string[0]);
-        if (cpuFan.Value <= 0)
-            cpuFan = moboQ.FirstEndingWith("/Fan/Fan #1");
+        // CPU 风扇:先按语义名匹配,已验证型号才使用编号兜底。
+        var cpuFan = FindMotherboardSensor(
+            moboEntries,
+            _baseboardManufacturer,
+            _baseboardProduct,
+            new[] { "/Fan/CPU Fan", "/Fan/CPU Fan #1" },
+            "/Fan/Fan #1");
         result["FCPU"] = cpuFan.Value > 0
             ? cpuFan.Value.ToString("F0", CultureInfo.InvariantCulture)
-            : "0";
+            : "--";
 
-        // 机箱风扇:优先语义名,兜底 default 的 Fan #2 (System Fan #1)
-        var chassisFan = moboQ.FirstOrDefault(
-            new[] { "/Fan/System Fan #1", "/Fan/Chassis" }, new string[0]);
-        if (chassisFan.Value <= 0)
-            chassisFan = moboQ.FirstEndingWith("/Fan/Fan #2");
+        // 机箱风扇:先按语义名匹配,已验证型号才使用编号兜底。
+        var chassisFan = FindMotherboardSensor(
+            moboEntries,
+            _baseboardManufacturer,
+            _baseboardProduct,
+            new[] { "/Fan/System Fan #1", "/Fan/Chassis", "/Fan/Case Fan" },
+            "/Fan/Fan #2");
         result["FCHA1"] = chassisFan.Value > 0
             ? chassisFan.Value.ToString("F0", CultureInfo.InvariantCulture)
-            : "0";
+            : "--";
 
         // ==================== GPU (优先独显) ====================
         var gpuEntries = GetPreferredGpuEntries(raw);
@@ -2641,12 +2725,10 @@ static class PresentMonBridge
     [DllImport("user32.dll")]
     static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
-    // PresentMon64.exe 的查找顺序:sidecar 同目录 → D:\tools(寒哥机器的现成位置) → PATH。
-    // 打进安装包时不带 PresentMon(体积 + 许可),靠环境里已有的副本。
+    // PresentMon 随安装包放在 sidecar 同目录,只从这个确定位置加载。
     static readonly string[] ExeCandidates =
     {
         Path.Combine(AppContext.BaseDirectory, "PresentMon64.exe"),
-        @"D:\tools\PresentMon64.exe",
     };
 
     // ─── Job Object:把 PresentMon 子进程绑死在 sidecar 上 ───────────────

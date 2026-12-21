@@ -11,10 +11,28 @@ $config = if ($Release) { "Release" } else { "Debug" }
 
 Write-Host "Building hwdash-sidecar ($config)..."
 
-dotnet publish -c $config -r win-x64 --self-contained false -o "$Output" /p:DebugType=None /p:DebugSymbols=false
+$outputPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot $Output))
+New-Item -ItemType Directory -Force -Path $outputPath | Out-Null
+
+dotnet publish -c $config -r win-x64 --self-contained true `
+    -o $outputPath `
+    -p:PublishSingleFile=true `
+    -p:IncludeNativeLibrariesForSelfExtract=false `
+    -p:DebugType=None `
+    -p:DebugSymbols=false
 
 if ($LASTEXITCODE -eq 0) {
-    Write-Host "Build successful! Output: $Output"
+    $sidecarExe = Join-Path $outputPath "hwdash-sidecar.exe"
+    if (-not (Test-Path -LiteralPath $sidecarExe -PathType Leaf)) {
+        Write-Error "Publish completed without hwdash-sidecar.exe"
+        exit 1
+    }
+
+    Copy-Item -LiteralPath $sidecarExe `
+        -Destination (Join-Path $outputPath "hwdash-sidecar-x86_64-pc-windows-msvc.exe") `
+        -Force -ErrorAction Stop
+    Write-Host "Build successful! Output: $outputPath"
 } else {
     Write-Host "Build failed with exit code $LASTEXITCODE"
+    exit $LASTEXITCODE
 }

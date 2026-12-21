@@ -115,6 +115,8 @@ sidecar 对「确实没有的传感器」返回**空串**（不是 null）。
 ## 十、PresentMon
 
 - CSV 是 **26 列**（PresentMon 2.5）—— 解析槽位必须按实际列数来
+- FPS 和帧指标都来自 PresentMon ETW；`SRTSSFPS` 是前端沿用的字段名
+- PresentMon x64 可执行文件和许可文本随 HWDash 安装包发布，与 sidecar 同目录
 - 已做零分配解析 + 定长环形缓冲 + 限制保留 8 个进程
 - 孤儿 ETW 会话清理：启动前 + 退出时各一次
   （被强杀会留下永久空转的采集器，本机实际发生过，丢 283 万事件）

@@ -1,7 +1,7 @@
 [中文](https://github.com/0xSynt4x/HWDash/blob/main/README.md)  [english](https://github.com/0xSynt4x/HWDash/blob/main/README-en.md)
 # HWDash
 
-HWDash is a desktop hardware monitoring panel built with Tauri, React, and Vite, designed for AIDA64 sensor panel scenarios. The app reads system sensor data written by AIDA64 and displays real-time information including CPU, GPU, memory, network, power consumption, fan speed, and FPS, providing a compact interface suitable for secondary screen display.
+HWDash is a Windows hardware monitoring panel built with Tauri, React, and Vite. A bundled LibreHardwareMonitor sidecar reads CPU, GPU, memory, network, storage, and motherboard sensors. Bundled PresentMon collects FPS and frame-time metrics.
 
 <img width="260" height="962" alt="image" src="https://github.com/user-attachments/assets/ff9ac4fa-e62c-4f2e-b0e8-bfdc8ba65832" />
 <img width="260" height="966" alt="image" src="https://github.com/user-attachments/assets/e45d570c-adac-42cd-9017-3f54231868bb" />
@@ -9,7 +9,8 @@ HWDash is a desktop hardware monitoring panel built with Tauri, React, and Vite,
 
 ## Features
 
-- Real-time reading of AIDA64 hardware data with status refresh
+- Real-time CPU, GPU, memory, network, storage, and motherboard sensor readings
+- Foreground-app FPS and frame metrics collected with PresentMon
 - Core monitoring modules: CPU, GPU, RAM, network, etc.
 - Built-in power consumption and FPS dynamic charts
 - Global 7-segment digital font (Digital-7 Mono) for crisp numeric readings
@@ -17,7 +18,7 @@ HWDash is a desktop hardware monitoring panel built with Tauri, React, and Vite,
 - Portrait and landscape layouts, mouse-wheel zoom (0.3×–3×)
 - Portable settings: stored as `settings.json` next to the exe; copy the folder to a USB stick and run anywhere
 - System tray: left-click to summon the window, right-click for show/quit menu
-- Integrated animated SVG weather icons and time display via open-meteo public API (60-second backend cache)
+- Animated weather icons and time display using Tencent Weather
 - Transparent borderless window, ideal as a secondary-monitor overlay
 
 ## Tech Stack
@@ -33,17 +34,26 @@ HWDash is a desktop hardware monitoring panel built with Tauri, React, and Vite,
 
 ### Prerequisites
 
-Ensure the following are installed:
+Runtime requirements for the packaged app:
 
-1. Node.js 18+
-2. Rust toolchain
-3. Windows C++ Build Tools
-4. AIDA64 installed and running
+1. Windows 10/11 x64
+2. Microsoft Edge WebView2 Runtime
+3. PawnIO is optional. Without it, some CPU and motherboard sensors may be unavailable
+
+The sidecar includes the .NET runtime, so the packaged app does not require a separate .NET 8 Runtime installation.
+
+Building from source also requires Node.js 18+, the Rust toolchain, Windows C++ Build Tools, and the .NET 8 SDK.
 
 ### Install Dependencies
 
 ```bash
 npm install
+```
+
+Publish the self-contained sidecar from `hwmon-sidecar/`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
 ### Development Mode
@@ -62,23 +72,23 @@ Build output is located at `src-tauri/target/release/bundle/nsis/`.
 
 ## Data Source
 
-HWDash relies on AIDA64 writing sensor data to the Windows Registry. On startup, the app reads this data through the Tauri Rust backend and renders it on the frontend interface.
+LibreHardwareMonitor collects hardware sensors through the sidecar. PresentMon collects FPS and frame metrics through ETW and is included in the installer.
 
-If AIDA64 is not outputting data properly, the interface will show a waiting for connection or empty registry status.
+When PawnIO is missing or hardware does not expose a sensor, the corresponding reading may be unavailable.
 
 ## Project Structure
 
 ```text
 src/
   components/    React UI components and monitoring cards
-  hooks/         AIDA64, weather, and settings hooks
+  hooks/         hardware, weather, and settings hooks
   utils/         Color and display helper utilities
   assets/
     fonts/       Digital-7 Mono 7-segment font
     main.css     Global styles + theme variables + Tailwind
 src-tauri/
   src/
-    lib.rs       Tauri entry, tray, registry reader, weather endpoint
+    lib.rs       Tauri entry, tray, sidecar management, weather endpoint
     settings.rs  Portable settings.json read/write
   capabilities/  Tauri v2 permission declarations
   tauri.conf.json  App config (with CSP)
@@ -96,21 +106,17 @@ The app supports the following runtime configurations (right-click anywhere on t
 - Global zoom (mouse wheel or Settings slider, 0.3×–3×)
 - Location (preset cities or custom lat/lon for weather)
 
-Settings are persisted as `settings.json` next to the exe (portable mode).
-You can copy the entire folder anywhere and your config follows.
-If the exe directory is read-only, it falls back to `%APPDATA%\com.dylan.hwdash\settings.json`.
+Settings and window placement are stored as `settings.json` and `window-state.json` next to the exe.
 
 ## Data & Privacy
 
-- Registry read-only: only reads `HKCU\Software\FinalWire\AIDA64\SensorValues`, never writes
-- Weather: default coordinates are `0,0` (placeholder); the app does **not** make any network request on first launch until you pick a city
-- Weather service: [open-meteo.com](https://open-meteo.com) — free, no API key, no account required
-- Strict CSP: `default-src 'self'`, no external scripts/connections allowed in the frontend
-- All settings stored locally; no telemetry, no upload
+- Hardware and frame data are collected locally. HWDash does not upload sensor readings or telemetry
+- Weather requests go through the Rust backend to Tencent Weather using the configured location
+- The WebView CSP limits direct external connections. Weather and sidecar requests are proxied through Rust commands
 
 ## Use Cases
 
-- AIDA64 secondary screen sensor panel
+- Secondary-screen hardware monitoring panel
 - Desktop real-time hardware monitoring
 - Compact always-on system status display
 

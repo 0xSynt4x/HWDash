@@ -34,7 +34,7 @@ const MIN_HEIGHTS = {
 
 export default function App() {
   const { settings, loaded, update, saveCardPalette, savingPalette } = useSettings();
-  const { time, status, getStr, getNum, hwData } = useHardware();
+  const { time, status, pawnIoStatus, getStr, getNum, hwData } = useHardware();
   const { weather } = useWeather(settings.weather_province, settings.weather_city);
 
   const [showNicMenu, setShowNicMenu] = useState(false);
@@ -44,6 +44,12 @@ export default function App() {
   const [paletteDraft, setPaletteDraft] = useState<CardPaletteSettings | null>(null);
   const [paletteCollapsed, setPaletteCollapsed] = useState(false);
   const [paletteError, setPaletteError] = useState<string | null>(null);
+  const pawnIoWarning =
+    pawnIoStatus === 'missing'
+      ? '未检测到 PawnIO。安装 PawnIO 驱动并重启 HWDash，部分 CPU 和主板传感器才能读取。'
+      : null;
+  const statusColor =
+    status !== 'Connected' ? '#ff0055' : pawnIoWarning ? '#ffb347' : '#00ff00';
   const windowSizeQueue = useRef<Promise<void>>(Promise.resolve());
   const canvasSize = useRef<{ width: number; height: number }>({
     width: BASE_SIZES.vertical.w,
@@ -308,10 +314,11 @@ export default function App() {
           <div
             className="absolute top-4 right-4 w-2 h-2 rounded-full z-50 shadow-[0_0_8px_currentColor] transition-colors"
             style={{
-              color: status === 'Connected' ? '#00ff00' : '#ff0055',
+              color: statusColor,
               backgroundColor: 'currentColor',
             }}
-            title={status}
+            title={pawnIoWarning ?? status}
+            aria-label={pawnIoWarning ?? status}
           />
 
           {isVertical ? (
