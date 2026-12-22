@@ -5,12 +5,19 @@ const isTauri = (): boolean => '__TAURI_INTERNALS__' in window;
 
 const REFRESH_INTERVAL_MS = 10 * 60 * 1000; // 10 分钟
 
-export function useWeather(province: string, city: string) {
+export function useWeather(province: string, city: string, enabled = true) {
   const [weather, setWeather] = useState<string>('☁|--°C');
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
+
+    if (!enabled) {
+      setLoading(false);
+      return () => {
+        cancelled = true;
+      };
+    }
 
     // 未配置省市时不发起请求(相当于原来的"坐标占位"保护)
     const isPlaceholder = !province || !city;
@@ -42,7 +49,7 @@ export function useWeather(province: string, city: string) {
       cancelled = true;
       if (interval !== null) window.clearInterval(interval);
     };
-  }, [province, city]);
+  }, [enabled, province, city]);
 
   return { weather, loading };
 }

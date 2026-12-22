@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { createDefaultCardPalette, normalizeCardPalette } from '../utils/cardPalette';
 import type { CardPaletteSettings } from '../utils/cardPalette';
 
@@ -52,6 +53,7 @@ export function useSettings() {
   const [loaded, setLoaded] = useState(false);
   const [savingPalette, setSavingPalette] = useState(false);
   const settingsRef = useRef(settings);
+  const baseSettingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
   const writeTimer = useRef<number | null>(null);
   const dirtyRef = useRef(false);
   const savingPaletteRef = useRef(false);
@@ -59,12 +61,49 @@ export function useSettings() {
 
   // 自动保存与显式保存共用队列，避免旧快照在新配色之后落盘。
   const persist = useCallback((snapshot: AppSettings) => {
+    const baseSnapshot = baseSettingsRef.current;
     const pending = writeQueue.current.catch(() => {}).then(() =>
-      invoke('write_settings', { settings: snapshot })
+      invoke<AppSettings>('write_settings', { settings: snapshot, baseSettings: baseSnapshot })
     );
     writeQueue.current = pending;
-    return pending;
+    return pending.then((saved) => {
+      baseSettingsRef.current = saved;
+      if (!dirtyRef.current && !savingPaletteRef.current) {
+        settingsRef.current = saved;
+        setSettings(saved);
+      }
+      return saved;
+    });
   }, []);
+
+  useEffect(() => {
+    if (!loaded || !isTauri()) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+
+    listen<AppSettings>('settings-changed', (event) => {
+      if (dirtyRef.current || savingPaletteRef.current) return;
+      const restored = {
+        ...DEFAULT_SETTINGS,
+        ...event.payload,
+        card_palette: normalizeCardPalette(event.payload.card_palette),
+      };
+      baseSettingsRef.current = restored;
+      settingsRef.current = restored;
+      setSettings(restored);
+    }).then((stopListening) => {
+      if (cancelled) {
+        stopListening();
+        return;
+      }
+      unlisten = stopListening;
+    });
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [loaded]);
 
   // 启动时加载
   useEffect(() => {
@@ -82,6 +121,7 @@ export function useSettings() {
             ...remote,
             card_palette: normalizeCardPalette(remote.card_palette),
           };
+          baseSettingsRef.current = restored;
           settingsRef.current = restored;
           setSettings(restored);
         }
@@ -146,9 +186,9 @@ export function useSettings() {
       const snapshot = { ...settingsRef.current, card_palette: normalized };
       hadPendingChanges = dirtyRef.current;
       dirtyRef.current = false;
-      if (isTauri()) await persist(snapshot);
-      const committed = { ...settingsRef.current, card_palette: normalized };
+      const committed = isTauri() ? await persist(snapshot) : snapshot;
       settingsRef.current = committed;
+      baseSettingsRef.current = committed;
       setSettings(committed);
     } catch (error) {
       dirtyRef.current = hadPendingChanges || dirtyRef.current;

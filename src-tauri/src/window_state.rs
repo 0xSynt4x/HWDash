@@ -148,7 +148,10 @@ pub fn resolve_position<R: Runtime>(app: &AppHandle<R>) -> Option<PhysicalPositi
     if let Some(name) = saved.monitor_name.as_deref() {
         if let Some(m) = monitors.iter().find(|m| monitor_name(m) == Some(name)) {
             let p = m.position();
-            return Some(PhysicalPosition::new(p.x + saved.offset_x, p.y + saved.offset_y));
+            return Some(PhysicalPosition::new(
+                p.x + saved.offset_x,
+                p.y + saved.offset_y,
+            ));
         }
     }
 

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { Calendar } from 'lucide-react';
 import { SettingsMenu } from './components/SettingsMenu';
 import { useHardware } from './hooks/useHardware';
@@ -11,11 +12,31 @@ import { CpuWidget, GpuWidget, RamWidget, NetworkWidget, StorageWidget, SystemTe
 import { FrameMetricsWidget } from './components/FrameMetricsWidget';
 import { AnimatedWeather } from './components/AnimatedWeather';
 import { CardPaletteEditor } from './components/CardPaletteEditor';
+import { DetachableCard } from './components/DetachableCard';
+import type { WidgetWindowId } from './components/DetachableCard';
+import { WidgetWindow } from './components/WidgetWindow';
 import { cardPaletteVariables, normalizeCardPalette } from './utils/cardPalette';
 import type { CardPaletteSettings } from './utils/cardPalette';
 import './components/CardPaletteEditor.css';
 
 const isTauri = (): boolean => '__TAURI_INTERNALS__' in window;
+
+const widgetWindowIds: WidgetWindowId[] = [
+  'cpu',
+  'gpu',
+  'system',
+  'memory',
+  'network',
+  'storage',
+  'frames',
+  'uptime',
+];
+
+const currentWidgetWindow = (): WidgetWindowId | null => {
+  if (!isTauri()) return null;
+  const widget = new URLSearchParams(window.location.search).get('widget');
+  return widgetWindowIds.find((id) => id === widget) ?? null;
+};
 
 const BASE_SIZES = {
   vertical: { w: 280, h: 960 },
@@ -33,10 +54,15 @@ const MIN_HEIGHTS = {
 } as const;
 
 export default function App() {
+  const widgetId = currentWidgetWindow();
   const { settings, loaded, update, saveCardPalette, savingPalette } = useSettings();
   const { time, status, pawnIoStatus, getStr, getNum, hwData } = useHardware();
-  const { weather } = useWeather(settings.weather_province, settings.weather_city);
+  const { weather } = useWeather(settings.weather_province, settings.weather_city, !widgetId);
 
+  const [detachedWidgets, setDetachedWidgets] = useState<WidgetWindowId[]>([]);
+  const [widgetZoom, setWidgetZoom] = useState(1);
+  const [widgetZoomLoaded, setWidgetZoomLoaded] = useState(!widgetId);
+  const widgetZoomRef = useRef(1);
   const [showNicMenu, setShowNicMenu] = useState(false);
   const [menuPos, setMenuPos] = useState({ x: 0, y: 0 });
   const [showSettings, setShowSettings] = useState(false);
@@ -60,6 +86,90 @@ export default function App() {
   const hasAppliedWindowSize = useRef(false);
   const programmaticResize = useRef(false);
   const previewPalette = paletteDraft ?? settings.card_palette;
+
+  useEffect(() => {
+    if (!widgetId || !loaded || !isTauri()) return;
+    let cancelled = false;
+    invoke<number>('get_widget_zoom')
+      .then((zoom) => {
+        if (!cancelled) {
+          widgetZoomRef.current = zoom;
+          setWidgetZoom(zoom);
+        }
+      })
+      .catch((error) => {
+        console.error('Could not load widget zoom:', error);
+      })
+      .finally(() => {
+        if (!cancelled) setWidgetZoomLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loaded, widgetId]);
+
+  useEffect(() => {
+    if (!isTauri() || widgetId) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+
+    listen<string[]>('widget-windows-changed', (event) => {
+      setDetachedWidgets(event.payload.filter((widget): widget is WidgetWindowId =>
+        widgetWindowIds.includes(widget as WidgetWindowId)
+      ));
+    }).then((stopListening) => {
+      if (cancelled) {
+        stopListening();
+        return;
+      }
+      unlisten = stopListening;
+    });
+
+    invoke<string[]>('get_detached_widgets')
+      .then((widgets) => {
+        if (cancelled) return;
+        setDetachedWidgets(widgets.filter((widget): widget is WidgetWindowId =>
+          widgetWindowIds.includes(widget as WidgetWindowId)
+        ));
+      })
+      .catch((error) => console.error('Could not load detached widgets:', error));
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [widgetId]);
+
+  const changeWidgetZoom = useCallback(async (zoom: number) => {
+    if (!widgetId || !isTauri()) return;
+    const nextZoom = Math.min(2, Math.max(0.5, Number(zoom.toFixed(2))));
+    const currentZoom = widgetZoomRef.current;
+    if (nextZoom === currentZoom) return;
+    const canvasWidth = window.innerWidth / currentZoom;
+    const canvasHeight = window.innerHeight / currentZoom;
+
+    try {
+      const savedZoom = await invoke<number>('set_widget_zoom', { zoom: nextZoom });
+      widgetZoomRef.current = savedZoom;
+      setWidgetZoom(savedZoom);
+    } catch (error) {
+      widgetZoomRef.current = currentZoom;
+      setWidgetZoom(currentZoom);
+      console.error('Could not save widget zoom:', error);
+      return;
+    }
+
+    try {
+      await getCurrentWindow().setSize(
+        new LogicalSize(
+          canvasWidth * widgetZoomRef.current,
+          canvasHeight * widgetZoomRef.current
+        )
+      );
+    } catch (error) {
+      console.error('Could not resize widget window:', error);
+    }
+  }, [widgetId]);
 
   const captureDraggedSize = useCallback(() => {
     if (programmaticResize.current || !hasAppliedWindowSize.current) return;
@@ -159,6 +269,10 @@ export default function App() {
   const handleWheel = useCallback(
     (e: React.WheelEvent) => {
       if (showSettings || paletteDraft) return;
+      if (widgetId) {
+        void changeWidgetZoom(widgetZoomRef.current + (e.deltaY < 0 ? 0.05 : -0.05));
+        return;
+      }
       // 在缩放前读取实际窗口尺寸，确保刚拖拽后的尺寸立刻参与缩放比例计算。
       captureDraggedSize();
       const step = 0.05;
@@ -168,7 +282,7 @@ export default function App() {
       );
       update('zoom', Number(newZoom.toFixed(2)));
     },
-    [captureDraggedSize, settings.zoom, showSettings, paletteDraft, update]
+    [captureDraggedSize, changeWidgetZoom, settings.zoom, showSettings, paletteDraft, update, widgetId]
   );
 
   const isVertical = settings.layout === 'vertical';
@@ -179,10 +293,46 @@ export default function App() {
   const minH = (isVertical ? MIN_HEIGHTS.vertical : MIN_HEIGHTS.horizontal) * zoom;
 
   useEffect(() => {
-    if (!loaded) return;
+    if (!loaded || widgetId) return;
     window.addEventListener('resize', captureDraggedSize);
     return () => window.removeEventListener('resize', captureDraggedSize);
-  }, [captureDraggedSize, loaded]);
+  }, [captureDraggedSize, loaded, widgetId]);
+
+  useEffect(() => {
+    if (!isTauri() || !loaded || widgetId) return;
+    const cardArea = document.querySelector<HTMLElement>('.dashboard-card-area');
+    if (!cardArea) return;
+
+    const currentWindow = getCurrentWindow();
+    let active = true;
+    let frame = 0;
+    const reportCardArea = () => {
+      if (frame) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        const bounds = cardArea.getBoundingClientRect();
+        void currentWindow
+          .scaleFactor()
+          .then((scaleFactor) => {
+            if (!active) return;
+            return invoke('report_main_card_area', {
+              left: Math.round(bounds.left * scaleFactor),
+              width: Math.max(1, Math.round(bounds.width * scaleFactor)),
+            });
+          })
+          .catch((error) => console.error('Could not report main card area:', error));
+      });
+    };
+    const observer = new ResizeObserver(reportCardArea);
+    observer.observe(cardArea);
+    reportCardArea();
+
+    return () => {
+      active = false;
+      observer.disconnect();
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [loaded, settings.layout, widgetId, zoom]);
 
   // 把主题 class 应用到 <html> 上,使 fixed 定位的弹层(SettingsMenu / NIC 菜单)也能继承主题变量
   useEffect(() => {
@@ -196,7 +346,7 @@ export default function App() {
   // Tauri 窗口尺寸跟随缩放后的视觉尺寸:
   // 等设置加载完成后再调用,避免首屏把"默认尺寸"先施加一遍造成闪烁
   useEffect(() => {
-    if (!isTauri() || !loaded) return;
+    if (!isTauri() || !loaded || widgetId) return;
     const currentWindow = getCurrentWindow();
     // 顺序提交尺寸更新，连续缩放时最终应用最后一次尺寸。
     const resize = windowSizeQueue.current
@@ -236,11 +386,11 @@ export default function App() {
         captureDraggedSize();
       });
     });
-  }, [baseW, baseH, captureDraggedSize, loaded, minH, minW, settings.layout, zoom]);
+  }, [baseW, baseH, captureDraggedSize, loaded, minH, minW, settings.layout, widgetId, zoom]);
 
   // 恢复保存的尺寸后等待两帧，再显示隐藏窗口。
   useEffect(() => {
-    if (!isTauri() || !loaded) return;
+    if (!isTauri() || !loaded || (widgetId && !widgetZoomLoaded)) return;
     let raf1 = 0;
     let raf2 = 0;
     let cancelled = false;
@@ -266,7 +416,154 @@ export default function App() {
       if (raf1) cancelAnimationFrame(raf1);
       if (raf2) cancelAnimationFrame(raf2);
     };
-  }, [loaded]);
+  }, [loaded, widgetId, widgetZoomLoaded]);
+
+  const wrapCard = (
+    widget: WidgetWindowId,
+    title: string,
+    card: React.ReactNode,
+    className = ''
+  ) => {
+    if (detachedWidgets.includes(widget)) return null;
+    return (
+      <DetachableCard widget={widget} title={title} className={className}>
+        {card}
+      </DetachableCard>
+    );
+  };
+
+  if (widgetId) {
+    let widgetContent: React.ReactNode;
+    switch (widgetId) {
+      case 'cpu':
+        widgetContent = (
+          <CpuWidget
+            cpuName={settings.cpu_name}
+            setCpuName={(value) => update('cpu_name', value)}
+            getNum={getNum}
+            getStr={getStr}
+          />
+        );
+        break;
+      case 'gpu':
+        widgetContent = (
+          <GpuWidget
+            gpuName={settings.gpu_name}
+            setGpuName={(value) => update('gpu_name', value)}
+            getNum={getNum}
+            getStr={getStr}
+          />
+        );
+        break;
+      case 'system':
+        widgetContent = (
+          <SystemTelemetryWidget
+            networkName={settings.network_name}
+            setNetworkName={(value) => update('network_name', value)}
+            nicIndex={settings.nic_index}
+            getStr={getStr}
+            getNum={getNum}
+            onContextMenu={handleNetworkRightClick}
+          />
+        );
+        break;
+      case 'memory':
+        widgetContent = <RamWidget getNum={getNum} getStr={getStr} />;
+        break;
+      case 'network':
+        widgetContent = (
+          <NetworkWidget
+            networkName={settings.network_name}
+            setNetworkName={(value) => update('network_name', value)}
+            nicIndex={settings.nic_index}
+            getStr={getStr}
+            getNum={getNum}
+            onContextMenu={handleNetworkRightClick}
+          />
+        );
+        break;
+      case 'storage':
+        widgetContent = <StorageWidget getStr={getStr} getNum={getNum} />;
+        break;
+      case 'frames':
+        widgetContent = <FrameMetricsWidget getStr={getStr} />;
+        break;
+      case 'uptime':
+        widgetContent = <UptimeCard getStr={getStr} getNum={getNum} />;
+        break;
+    }
+
+    return (
+      <div className="h-screen w-screen overflow-hidden" onWheel={handleWheel} onContextMenu={handleGlobalContextMenu}>
+        <WidgetWindow
+          widget={widgetId}
+          zoom={widgetZoom}
+          palette={previewPalette}
+        >
+          {widgetContent}
+        </WidgetWindow>
+
+        {paletteDraft && (
+          <CardPaletteEditor
+            value={paletteDraft}
+            collapsed={paletteCollapsed}
+            saving={savingPalette}
+            error={paletteError}
+            onChange={(value) => {
+              setPaletteDraft(value);
+              setPaletteError(null);
+            }}
+            onCollapse={setPaletteCollapsed}
+            onCancel={cancelCardPalette}
+            onSave={commitCardPalette}
+          />
+        )}
+
+        {showSettings && (
+          <SettingsMenu
+            x={settingsPos.x}
+            y={settingsPos.y}
+            onClose={() => setShowSettings(false)}
+            onOpenCardPalette={openCardPalette}
+            settings={settings}
+            update={update}
+          />
+        )}
+
+        {showNicMenu && (
+          <div
+            className="fixed z-[100] rounded border border-[var(--accent)] bg-[var(--bg-panel)] py-1 font-mono text-[13px] shadow-lg"
+            style={{ top: menuPos.y, left: menuPos.x }}
+            onClick={(event) => event.stopPropagation()}
+            onContextMenu={(event) => event.stopPropagation()}
+          >
+            <div className="mb-1 border-b border-[var(--border-color)] px-2 py-1 text-[var(--text-secondary)]">
+              Select Network Adapter
+            </div>
+            {availableNics.length > 0 ? (
+              availableNics.map((nic) => (
+                <div
+                  key={nic}
+                  className={
+                    'cursor-pointer px-4 py-1 hover:bg-[var(--accent)] hover:bg-opacity-20 ' +
+                    (settings.nic_index === nic ? 'text-[var(--accent)]' : 'text-[var(--text-primary)]')
+                  }
+                  onClick={() => {
+                    update('nic_index', nic);
+                    setShowNicMenu(false);
+                  }}
+                >
+                  {getStr('SNIC' + nic + 'NAME', 'NIC ' + nic)}
+                </div>
+              ))
+            ) : (
+              <div className="px-4 py-1 text-[var(--text-primary)]">No NICs found</div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div
@@ -284,6 +581,12 @@ export default function App() {
       >
         <div
           onContextMenu={handleGlobalContextMenu}
+          onMouseDown={(event) => {
+            if (event.button !== 0 || event.target !== event.currentTarget || !isTauri()) return;
+            getCurrentWindow().startDragging().catch((error) => {
+              console.error('startDragging failed:', error);
+            });
+          }}
           data-card-palette={previewPalette.enabled ? 'enabled' : 'disabled'}
           className="dashboard-surface relative bg-[var(--bg-main)] text-[var(--text-primary)] font-mono flex shadow-2xl overflow-hidden p-4"
           style={{
@@ -297,17 +600,7 @@ export default function App() {
           {/* Tauri v2 拖动区域:左键按下顶部 32px 区域开始拖动窗口 */}
           <div
             data-tauri-drag-region
-            onMouseDown={(e) => {
-              // 只响应左键,且必须是该区域本体(避免遮挡内部交互)
-              if (e.button !== 0) return;
-              if (e.target !== e.currentTarget) return;
-              if (!isTauri()) return;
-              // 显式调用 startDragging,作为 data-tauri-drag-region 的双保险
-              getCurrentWindow().startDragging().catch((err) => {
-                console.error('startDragging failed:', err);
-              });
-            }}
-            className="absolute top-0 left-0 w-full h-8 z-50 cursor-move select-none"
+            className="pointer-events-none absolute top-0 left-0 w-full h-8 z-50 cursor-move select-none"
           />
 
           {/* 状态指示灯 */}
@@ -323,7 +616,7 @@ export default function App() {
 
           {isVertical ? (
             // ============ 纵向布局 ============
-            <div className="dashboard-layout-vertical flex flex-col gap-2 w-full h-full pt-2">
+            <div className="dashboard-card-area dashboard-layout-vertical flex flex-col gap-2 w-full h-full pt-2">
               <div className="flex flex-row items-center justify-between pb-2 border-b border-[var(--border-color)]/50 mt-1 px-1">
                 <div className="flex items-center gap-3">
                   <div className="flex flex-col items-start leading-none gap-1">
@@ -348,39 +641,55 @@ export default function App() {
               </div>
 
               <div className="dashboard-card-stack flex flex-col gap-2 w-full">
-                <CpuWidget
-                  cpuName={settings.cpu_name}
-                  setCpuName={(v) => update('cpu_name', v)}
-                  getNum={getNum}
-                  getStr={getStr}
-                />
-                <GpuWidget
-                  gpuName={settings.gpu_name}
-                  setGpuName={(v) => update('gpu_name', v)}
-                  getNum={getNum}
-                  getStr={getStr}
-                />
-                <SystemTelemetryWidget
-                  networkName={settings.network_name}
-                  setNetworkName={(v) => update('network_name', v)}
-                  nicIndex={settings.nic_index}
-                  getStr={getStr}
-                  getNum={getNum}
-                  onContextMenu={handleNetworkRightClick}
-                />
+                {wrapCard(
+                  'cpu',
+                  settings.cpu_name,
+                  <CpuWidget
+                    cpuName={settings.cpu_name}
+                    setCpuName={(value) => update('cpu_name', value)}
+                    getNum={getNum}
+                    getStr={getStr}
+                  />,
+                  'w-full'
+                )}
+                {wrapCard(
+                  'gpu',
+                  settings.gpu_name,
+                  <GpuWidget
+                    gpuName={settings.gpu_name}
+                    setGpuName={(value) => update('gpu_name', value)}
+                    getNum={getNum}
+                    getStr={getStr}
+                  />,
+                  'w-full'
+                )}
+                {wrapCard(
+                  'system',
+                  'System',
+                  <SystemTelemetryWidget
+                    networkName={settings.network_name}
+                    setNetworkName={(value) => update('network_name', value)}
+                    nicIndex={settings.nic_index}
+                    getStr={getStr}
+                    getNum={getNum}
+                    onContextMenu={handleNetworkRightClick}
+                  />,
+                  'w-full'
+                )}
               </div>
 
-              <FrameMetricsWidget getStr={getStr} />
+              {wrapCard('frames', 'Frame Metrics', <FrameMetricsWidget getStr={getStr} />, 'w-full')}
 
-              <UptimeCard
-                className="flex-1 mt-auto min-h-[88px]"
-                getStr={getStr}
-                getNum={getNum}
-              />
+              {wrapCard(
+                'uptime',
+                'Uptime',
+                <UptimeCard className="flex-1 mt-auto min-h-[88px]" getStr={getStr} getNum={getNum} />,
+                'flex-1 mt-auto min-h-[88px] w-full'
+              )}
             </div>
           ) : (
             // ============ 横向布局 ============
-            <div className="flex flex-col gap-3 w-full h-full pt-2 pb-1">
+            <div className="dashboard-card-area flex flex-col gap-3 w-full h-full pt-2 pb-1">
               <div className="grid grid-cols-[250px_1fr] gap-4 min-h-0 shrink overflow-y-auto" onWheel={(event) => event.stopPropagation()}>
                 <div className="flex flex-col justify-between h-full pb-0">
                   <div className="flex flex-row items-center justify-between pb-2 border-b border-[var(--border-color)]/40 px-1 mt-1">
@@ -407,42 +716,68 @@ export default function App() {
                   </div>
 
                   <div className="flex flex-col gap-2 w-full mt-auto pt-2">
-                    <RamWidget getNum={getNum} getStr={getStr} />
-                    <StorageWidget getStr={getStr} getNum={getNum} />
-                    <NetworkWidget
-                      networkName={settings.network_name}
-                      setNetworkName={(v) => update('network_name', v)}
-                      nicIndex={settings.nic_index}
-                      getStr={getStr}
-                      getNum={getNum}
-                      onContextMenu={handleNetworkRightClick}
-                    />
+                    {wrapCard('memory', 'Memory', <RamWidget getNum={getNum} getStr={getStr} />)}
+                    {wrapCard(
+                      'storage',
+                      'Storage',
+                      <StorageWidget getStr={getStr} getNum={getNum} />
+                    )}
+                    {wrapCard(
+                      'network',
+                      settings.network_name,
+                      <NetworkWidget
+                        networkName={settings.network_name}
+                        setNetworkName={(value) => update('network_name', value)}
+                        nicIndex={settings.nic_index}
+                        getStr={getStr}
+                        getNum={getNum}
+                        onContextMenu={handleNetworkRightClick}
+                      />
+                    )}
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-4 h-full">
-                  <CpuWidget
-                    cpuName={settings.cpu_name}
-                    setCpuName={(v) => update('cpu_name', v)}
-                    getNum={getNum}
-                    getStr={getStr}
-                  />
-                  <GpuWidget
-                    gpuName={settings.gpu_name}
-                    setGpuName={(v) => update('gpu_name', v)}
-                    getNum={getNum}
-                    getStr={getStr}
-                  />
+                <div
+                  className={
+                    'grid gap-4 h-full ' +
+                    (detachedWidgets.includes('cpu') !== detachedWidgets.includes('gpu')
+                      ? 'grid-cols-1'
+                      : 'grid-cols-2')
+                  }
+                >
+                  {wrapCard(
+                    'cpu',
+                    settings.cpu_name,
+                    <CpuWidget
+                      cpuName={settings.cpu_name}
+                      setCpuName={(value) => update('cpu_name', value)}
+                      getNum={getNum}
+                      getStr={getStr}
+                    />,
+                    'h-full min-w-0'
+                  )}
+                  {wrapCard(
+                    'gpu',
+                    settings.gpu_name,
+                    <GpuWidget
+                      gpuName={settings.gpu_name}
+                      setGpuName={(value) => update('gpu_name', value)}
+                      getNum={getNum}
+                      getStr={getStr}
+                    />,
+                    'h-full min-w-0'
+                  )}
                 </div>
               </div>
 
-              <FrameMetricsWidget getStr={getStr} />
+              {wrapCard('frames', 'Frame Metrics', <FrameMetricsWidget getStr={getStr} />, 'w-full')}
 
-              <UptimeCard
-                className="uptime-card-landscape flex-1 w-full"
-                getStr={getStr}
-                getNum={getNum}
-              />
+              {wrapCard(
+                'uptime',
+                'Uptime',
+                <UptimeCard className="uptime-card-landscape flex-1 w-full" getStr={getStr} getNum={getNum} />,
+                'flex-1 min-h-0 w-full'
+              )}
             </div>
           )}
 

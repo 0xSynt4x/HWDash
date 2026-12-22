@@ -2,10 +2,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+
+static FILE_LOCK: Mutex<()> = Mutex::new(());
 
 /// 应用设置:替代 localStorage,便携模式持久化为 JSON
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
     #[serde(default = "default_theme")]
     pub theme: String,
@@ -214,6 +216,11 @@ fn resolve_settings_path() -> PathBuf {
 
 #[tauri::command]
 pub fn read_settings() -> AppSettings {
+    let _guard = FILE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    read_settings_from_disk()
+}
+
+fn read_settings_from_disk() -> AppSettings {
     let path = settings_path();
     match fs::read_to_string(&path) {
         Ok(content) => match serde_json::from_str::<AppSettings>(&content) {
@@ -233,7 +240,14 @@ pub fn read_settings() -> AppSettings {
 }
 
 #[tauri::command]
-pub fn write_settings(settings: AppSettings) -> Result<(), String> {
+pub fn write_settings(
+    settings: AppSettings,
+    base_settings: AppSettings,
+    app: tauri::AppHandle,
+) -> Result<AppSettings, String> {
+    let _guard = FILE_LOCK.lock().map_err(|error| error.to_string())?;
+    let current_settings = read_settings_from_disk();
+    let settings = merge_settings(&current_settings, &base_settings, &settings);
     let path = settings_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -257,7 +271,40 @@ pub fn write_settings(settings: AppSettings) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         e.to_string()
     })?;
-    Ok(())
+    let _ = tauri::Emitter::emit(&app, "settings-changed", &settings);
+    Ok(settings)
+}
+
+fn merge_settings(
+    current: &AppSettings,
+    base: &AppSettings,
+    incoming: &AppSettings,
+) -> AppSettings {
+    let mut merged = current.clone();
+
+    macro_rules! merge_field {
+        ($field:ident) => {
+            if incoming.$field != base.$field {
+                merged.$field = incoming.$field.clone();
+            }
+        };
+    }
+
+    merge_field!(theme);
+    merge_field!(layout);
+    merge_field!(zoom);
+    merge_field!(cpu_name);
+    merge_field!(gpu_name);
+    merge_field!(network_name);
+    merge_field!(nic_index);
+    merge_field!(latitude);
+    merge_field!(longitude);
+    merge_field!(location_name);
+    merge_field!(weather_province);
+    merge_field!(weather_city);
+    merge_field!(card_palette);
+
+    merged
 }
 
 #[tauri::command]
@@ -267,7 +314,7 @@ pub fn settings_file_path() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppSettings, CardPaletteColors, CardPaletteSettings};
+    use super::{merge_settings, AppSettings, CardPaletteColors, CardPaletteSettings};
     use serde_json::json;
 
     #[test]
@@ -478,5 +525,21 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn simultaneous_window_changes_preserve_unmodified_settings() {
+        let base = AppSettings::default();
+        let mut current = base.clone();
+        current.theme = "light".to_string();
+
+        let mut incoming = base.clone();
+        incoming.gpu_name = "Custom GPU".to_string();
+
+        let merged = merge_settings(&current, &base, &incoming);
+
+        assert_eq!(merged.theme, "light");
+        assert_eq!(merged.gpu_name, "Custom GPU");
+        assert_eq!(merged.cpu_name, base.cpu_name);
     }
 }

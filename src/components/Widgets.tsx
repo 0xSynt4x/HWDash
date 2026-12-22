@@ -449,6 +449,7 @@ export const StorageWidget: React.FC<StorageWidgetProps> = ({ getStr, getNum }) 
             <div
               key={i}
               title={getStr(`SDISK${i}NAME`, '')}
+              data-window-drag-ignore
               onDoubleClick={refreshHdd}
               className="flex items-center gap-1 font-mono leading-none overflow-hidden cursor-help select-none"
               style={{ height: 18 }}
@@ -602,6 +603,7 @@ export const SystemTelemetryWidget: React.FC<SystemTelemetryWidgetProps> = ({
               <div
                 key={i}
                 title={getStr(`SDISK${i}NAME`, '')}
+                data-window-drag-ignore
                 onDoubleClick={refreshHdd}
                 className="flex h-[18px] min-w-0 cursor-help select-none items-center gap-1 overflow-hidden font-mono leading-none"
               >
