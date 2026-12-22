@@ -121,7 +121,6 @@ fn nearest_snap(value: i64, candidates: impl Iterator<Item = i64>, threshold: i6
 /// 显示器候选只给内侧（左/右-宽、上/下-高）：窗口探出屏外时不吸到
 /// 显示器外侧贴边（旧版行为）。卡片候选给四候选（左-宽、左、右-宽、右 /
 /// 上-高、上、下-高、下），即贴边与对齐。
-#[cfg(test)]
 pub fn snap_position_typed(
     pos: (i32, i32),
     size: (i32, i32),
@@ -165,6 +164,7 @@ pub fn snap_position_typed(
 /// 兼容旧签名：全部候选按卡片四候选处理。
 /// 调用方应改用 snap_position_typed 把显示器与卡片分开传，
 /// 否则显示器外侧候选仍会触发。
+#[cfg(test)]
 pub fn snap_position(
     pos: (i32, i32),
     size: (i32, i32),
