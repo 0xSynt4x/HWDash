@@ -4,6 +4,8 @@
 //! 第 2 阶段：GPU（NVML 动态加载 + NVAPI 电压/核心功耗）。
 //! 第 3 阶段：CPU（PawnIO 签名模块：SMN 温度/能量功耗/APERF 有效频率/
 //! SMU PM 表电压；Intel 留骨架）。
+//! 第 4 阶段：主板 SuperIO IT8696E（LpcIO 模块；VCPU 切回 SuperIO
+//! Vcore 口径，SMU 电压为回退）。
 //! 产出与 sidecar `/api/hardware` 相同的键名/格式/键序（字符串值），
 //! 未实现的键按 sidecar 缺失口径填 "0"/"--"/""，帧指标键直接缺失（前端显示 --）。
 //! 通过环境变量 HWDASH_RUST_COLLECTOR=1 启用，默认仍走 sidecar。
@@ -325,6 +327,66 @@ fn lane_average(table: &[f32], base: usize, lanes: usize) -> Option<f64> {
 }
 
 // ---------------------------------------------------------------------------
+// 主板读数与换算（第 4 阶段；IT8696E，寄存器/分压事实参考 LHM IT87XX 与
+// Gigabyte X870 AORUS ELITE WIFI7 板级配置，通道编号与 sidecar 已验证
+// 布局一致：Voltage#1=Vcore、Temperature#2=PCH、Temperature#5=VRM、
+// Fan#1=CPU 风扇、Fan#2=System Fan #1）
+// ---------------------------------------------------------------------------
+
+/// 一轮主板读数。None = 读不到，按 sidecar 缺失口径填 "--"。
+#[derive(Default, Clone)]
+pub struct BoardReading {
+    pub vcore_v: Option<f64>,
+    pub chip_c: Option<f64>,
+    pub vrm_c: Option<f64>,
+    pub cpu_fan_rpm: Option<f64>,
+    pub chassis_fan_rpm: Option<f64>,
+    /// 全部电压通道 V（contracts 无主板电压键，仅内部校准/扩展用）：
+    /// Vcore/+3.3V/+12V/+5V/CPU NB-SoC/CPU Misc/CPU VDDIO/DRAM VDD/DRAM VDDQ。
+    #[allow(dead_code)]
+    pub voltages: [Option<f64>; 9],
+}
+
+/// IT8696E 电压增益 0.012 V/LSB；板级分压 Voltage = value + value*Ri/Rf
+/// （Vf=0）。Ri/Rf 为技嘉 X870 板级系数（LHM 板级配置事实）。
+pub fn ite_voltage(raw: u8, ri: f64, rf: f64) -> Option<f64> {
+    if raw == 0 || rf == 0.0 {
+        return None;
+    }
+    let value = raw as f64 * 0.012;
+    valid_range(value + value * ri / rf, 0.01, 20.0)
+}
+
+/// X870 AORUS ELITE WIFI7 电压通道 (Ri, Rf)，索引 0..8。
+pub const IT8696E_X870_DIVIDERS: [(f64, f64); 9] = [
+    (0.0, 1.0),   // Vcore
+    (6.49, 10.0), // +3.3V
+    (5.0, 1.0),   // +12V
+    (1.5, 1.0),   // +5V
+    (0.0, 1.0),   // CPU NB/SoC
+    (0.0, 1.0),   // CPU Misc
+    (0.0, 1.0),   // CPU VDDIO
+    (0.0, 1.0),   // DRAM VDD
+    (0.0, 1.0),   // DRAM VDDQ
+];
+
+/// IT87xx 温度寄存器：有符号 °C，0/127 为无效（LHM 同口径）。
+pub fn ite_temperature(raw: u8) -> Option<f64> {
+    let value = raw as i8 as f64;
+    (value > 0.0 && value < 127.0).then_some(value)
+}
+
+/// IT87xx 16 位风扇计数 → RPM：1.35e6/(count*2)；0xffff=停转(0)，
+/// ≤0x3f 为噪声/未接（LHM/Argus 同口径）。
+pub fn ite_fan_rpm(count: u16) -> Option<f64> {
+    match count {
+        0xffff => Some(0.0),
+        0..=0x3f => None,
+        _ => valid_range(1_350_000.0 / (count as f64 * 2.0), 0.0, 20_000.0),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 采集器状态（差分基线；轮询线程独占）
 // ---------------------------------------------------------------------------
 
@@ -343,7 +405,10 @@ pub struct Collector {
     /// CPU 数据源（PawnIO，懒加载；失败 30s 后重试）。
     cpu: Option<win::CpuSource>,
     cpu_attempt: Option<Instant>,
-    /// PawnIO 状态灯（随 CPU 数据源加载结果更新）。
+    /// 主板数据源（PawnIO LpcIO/IT8696E，懒加载；失败 30s 后重试）。
+    board: Option<win::BoardSource>,
+    board_attempt: Option<Instant>,
+    /// PawnIO 状态灯（随 CPU/主板数据源加载结果更新）。
     pawnio: &'static str,
 }
 
@@ -362,6 +427,9 @@ impl Collector {
 
         // ---- CPU（PawnIO：温度/电压/功耗/请求与有效频率）----
         let cpu = self.cpu_reading();
+        // ---- 主板 SuperIO（IT8696E：Vcore/CHIP/VRM/双风扇）----
+        let board = self.board_reading();
+        let bpick = |f: fn(&BoardReading) -> Option<f64>| board.as_ref().and_then(f);
         let pick = |f: fn(&CpuReading) -> Option<f64>| cpu.as_ref().and_then(f);
         push(
             "TCPU",
@@ -387,9 +455,12 @@ impl Collector {
                     .unwrap_or(cpu_clk),
             ),
         );
+        // VCPU 口径与 sidecar 一致：SuperIO Vcore 优先，SMU 电压回退。
         push(
             "VCPU",
-            pick(|r| r.voltage_v)
+            bpick(|r| r.vcore_v)
+                .filter(|v| *v > 0.0)
+                .or_else(|| pick(|r| r.voltage_v))
                 .map(fmt_f3)
                 .unwrap_or_else(|| "--".into()),
         );
@@ -400,11 +471,16 @@ impl Collector {
                 .unwrap_or_else(|| "0".into()),
         );
 
-        // ---- 主板 SuperIO（IT8696E 待补）----
-        push("TCHIP", "--".into());
-        push("TVRM", "--".into());
-        push("FCPU", "--".into());
-        push("FCHA1", "--".into());
+        // 主板键：sidecar 规则值 >0 才格式化（停转风扇 0 显示 "--"）。
+        let board_fmt = |v: Option<f64>| {
+            v.filter(|x| *x > 0.0)
+                .map(fmt_f0)
+                .unwrap_or_else(|| "--".into())
+        };
+        push("TCHIP", board_fmt(bpick(|r| r.chip_c)));
+        push("TVRM", board_fmt(bpick(|r| r.vrm_c)));
+        push("FCPU", board_fmt(bpick(|r| r.cpu_fan_rpm)));
+        push("FCHA1", board_fmt(bpick(|r| r.chassis_fan_rpm)));
 
         // ---- GPU（NVML + NVAPI 电压/核心功耗；无 NVIDIA 卡时全 "0"）----
         let gpu = self.gpu_reading();
@@ -457,6 +533,21 @@ impl Collector {
             self.pawnio = status;
         }
         self.cpu.as_mut().and_then(|c| c.read())
+    }
+
+    fn board_reading(&mut self) -> Option<BoardReading> {
+        if self.board.is_none()
+            && self
+                .board_attempt
+                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(30))
+        {
+            self.board_attempt = Some(Instant::now());
+            self.board = win::BoardSource::load();
+            if self.board.is_some() {
+                self.pawnio = "installed";
+            }
+        }
+        self.board.as_mut().and_then(|b| b.read())
     }
 
     fn gpu_reading(&mut self) -> Option<GpuReading> {
@@ -1069,6 +1160,7 @@ mod win {
     const PAWNIO_EXECUTE: u32 = (41394 << 16) | (0x841 << 2);
     const AMD_ZEN_BIN: &[u8] = include_bytes!("../resources/pawnio/AMDFamily17.bin");
     const RYZEN_SMU_BIN: &[u8] = include_bytes!("../resources/pawnio/RyzenSMU.bin");
+    const LPCIO_BIN: &[u8] = include_bytes!("../resources/pawnio/LpcIO.bin");
 
     /// 一个已加载模块的设备句柄（关闭即卸载）。
     struct PawnModule(isize);
@@ -1154,11 +1246,11 @@ mod win {
         }
     }
 
-    /// 与其他监控软件互斥 SMN 选择器（PCI 惯例全局互斥体），短超时抢占，
-    /// 抢不到跳过本轮 SMN/SMU 读取，不阻塞面板。
-    struct PciLock(isize);
-    impl PciLock {
-        fn acquire() -> Option<Self> {
+    /// 与其他监控软件互斥总线选择器（全局命名互斥体惯例名），短超时
+    /// 抢占，抢不到跳过本轮读取，不阻塞面板。
+    struct BusLock(isize);
+    impl BusLock {
+        fn acquire(name: &str) -> Option<Self> {
             // 签名与 app_win.rs 的同名 FFI 保持一致，避免 clashing 声明。
             extern "system" {
                 fn CreateMutexW(
@@ -1168,7 +1260,7 @@ mod win {
                 ) -> windows::Win32::Foundation::HANDLE;
                 fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
             }
-            let w = wide(r"Global\Access_PCI");
+            let w = wide(name);
             let handle =
                 unsafe { CreateMutexW(std::ptr::null(), 0, windows::core::PCWSTR(w.as_ptr())) };
             let h = handle.0 as isize;
@@ -1185,7 +1277,7 @@ mod win {
             }
         }
     }
-    impl Drop for PciLock {
+    impl Drop for BusLock {
         fn drop(&mut self) {
             extern "system" {
                 fn ReleaseMutex(handle: isize) -> i32;
@@ -1343,7 +1435,7 @@ mod win {
             let mut r = super::CpuReading::default();
 
             // 温度 + 电压走 SMN/SMU，需 PCI 互斥；抢不到保留 3s 内旧温度。
-            if let Some(_lock) = PciLock::acquire() {
+            if let Some(_lock) = BusLock::acquire(r"Global\Access_PCI") {
                 if let Some(t) = self.zen.smn(0x0005_9800).and_then(super::amd_tctl_c) {
                     self.last_temp = Some((now, t));
                 }
@@ -1437,6 +1529,148 @@ mod win {
                 .flat_map(|v| [f32::from_bits(*v as u32), f32::from_bits((v >> 32) as u32)])
                 .collect();
             super::smu_core_voltage(version, &table)
+        }
+    }
+
+    // ---- 主板 SuperIO：IT8696E（第 4 阶段）----
+    //
+    // LpcIO 模块流程（接口事实参考 Argus board 实现与 LHM LpcIO）：
+    // select_slot 选槽 → ITE 配置模式解锁序列 → 读芯片 ID(0x20) →
+    // find_bars → LDN 4（环境控制器）读 HWM 基址(0x60) → 恢复 LDN 并
+    // 退出配置模式。之后经基址+5/+6 索引端口读 HWM 寄存器（只写索引
+    // 选择器，绝不写 PWM/风扇曲线/配置寄存器）。未知芯片不乱读：
+    // ID 不是 0x8696 直接放弃该槽。固件已留在配置模式的芯片不发解锁
+    // 序列、也不退出（Linux it87/Argus 同纪律，避免部分板卡挂死）。
+    // 总线访问全程持 Global\Access_ISABUS.HTP.Method（LHM 同款互斥）。
+
+    const IT8696E_ID: u16 = 0x8696;
+
+    pub struct BoardSource {
+        module: PawnModule,
+        base: u16,
+    }
+
+    impl BoardSource {
+        pub fn load() -> Option<Self> {
+            let _lock = BusLock::acquire(r"Global\Access_ISABUS.HTP.Method")?;
+            for (slot, port) in [(0u64, 0x2eu16), (1, 0x4e)] {
+                if let Some(source) = Self::detect(slot, port) {
+                    return Some(source);
+                }
+            }
+            None
+        }
+
+        fn detect(slot: u64, port: u16) -> Option<Self> {
+            let module = PawnModule::open(LPCIO_BIN)?;
+            if !module.call(b"ioctl_select_slot", &[slot], &mut []) {
+                return None;
+            }
+            let config_word = |reg: u8| {
+                module
+                    .read(b"ioctl_superio_inw", &[reg as u64])
+                    .map(|v| v as u16)
+            };
+            let config_read = |reg: u8| {
+                module
+                    .read(b"ioctl_superio_inb", &[reg as u64])
+                    .and_then(|v| u8::try_from(v).ok())
+            };
+            let config_write = |reg: u8, value: u8| {
+                module.call(b"ioctl_superio_outb", &[reg as u64, value as u64], &mut [])
+            };
+            let port_write =
+                |value: u8| module.call(b"ioctl_pio_outb", &[port as u64, value as u64], &mut []);
+
+            // 已在配置模式（ID 直接可读且为 ITE 86/87xx）则不发解锁序列。
+            let left_in_config = config_word(0x20).is_some_and(|id| matches!(id >> 8, 0x86 | 0x87));
+            let keyed = !left_in_config;
+            if keyed {
+                let last = if port == 0x2e { 0x55 } else { 0xaa };
+                if ![0x87u8, 0x01, 0x55, last].iter().all(|&b| port_write(b)) {
+                    return None;
+                }
+            }
+            // 无论成败都恢复 LDN 并退出配置模式（keyed 时）。
+            let saved_ldn = config_read(0x07);
+            let result = (|| {
+                if config_word(0x20)? != IT8696E_ID {
+                    return None;
+                }
+                if !module.call(b"ioctl_find_bars", &[], &mut []) || !config_write(0x07, 0x04) {
+                    return None;
+                }
+                // 环境控制器未激活不读。
+                if config_read(0x30)? & 1 == 0 {
+                    return None;
+                }
+                let base = config_word(0x60)?;
+                let confirm = config_word(0x60)?;
+                // 基址两次一致、8 端口对齐、避开固定/PCI 配置端口。
+                if base != confirm
+                    || !(0x100..=0xfff0).contains(&base)
+                    || base & 7 != 0
+                    || (0xcf8..=0xcff).contains(&base)
+                {
+                    return None;
+                }
+                Some(base)
+            })();
+            let mut restored = true;
+            if let Some(ldn) = saved_ldn {
+                restored &= config_write(0x07, ldn);
+            }
+            if keyed {
+                // ITE 经配置寄存器 0x02 bit1 退出配置模式。
+                restored &= config_write(0x02, 0x02);
+            }
+            let base = result.filter(|_| restored)?;
+            let source = Self { module, base };
+            // HWM 厂商 ID 校验（0x90/0x7f，LHM 同口径）+ 监控使能位。
+            let vendor = source.hwm_byte(0x58)?;
+            let config = source.hwm_byte(0x00)?;
+            (matches!(vendor, 0x90 | 0x7f) && config & 0x10 != 0).then_some(source)
+        }
+
+        /// HWM 寄存器读：base+5 写索引、base+6 读数据（只写选择器）。
+        fn hwm_byte(&self, register: u8) -> Option<u8> {
+            if !self.module.call(
+                b"ioctl_pio_outb",
+                &[(self.base + 5) as u64, register as u64],
+                &mut [],
+            ) {
+                return None;
+            }
+            self.module
+                .read(b"ioctl_pio_inb", &[(self.base + 6) as u64])
+                .and_then(|v| u8::try_from(v).ok())
+        }
+
+        pub fn read(&mut self) -> Option<super::BoardReading> {
+            let _lock = BusLock::acquire(r"Global\Access_ISABUS.HTP.Method")?;
+            // 每轮复核厂商 ID，防基址被其他软件改走后误读。
+            if !matches!(self.hwm_byte(0x58)?, 0x90 | 0x7f) {
+                return None;
+            }
+            let mut r = super::BoardReading::default();
+            // 电压 VIN 寄存器 0x20..（索引 0..8 对应 0x20..0x28）。
+            for (i, &(ri, rf)) in super::IT8696E_X870_DIVIDERS.iter().enumerate() {
+                r.voltages[i] = self
+                    .hwm_byte(0x20 + i as u8)
+                    .and_then(|raw| super::ite_voltage(raw, ri, rf));
+            }
+            r.vcore_v = r.voltages[0];
+            // 温度基址 0x29：索引 1=PCH(TCHIP)、4=VRM(TVRM)。
+            r.chip_c = self.hwm_byte(0x29 + 1).and_then(super::ite_temperature);
+            r.vrm_c = self.hwm_byte(0x29 + 4).and_then(super::ite_temperature);
+            // 风扇 16 位计数：低字节 0x0d/0x0e、高字节 0x18/0x19。
+            let fan = |low: u8, high: u8| {
+                let count = u16::from_le_bytes([self.hwm_byte(low)?, self.hwm_byte(high)?]);
+                super::ite_fan_rpm(count)
+            };
+            r.cpu_fan_rpm = fan(0x0d, 0x18);
+            r.chassis_fan_rpm = fan(0x0e, 0x19);
+            Some(r)
         }
     }
 
@@ -1850,6 +2084,16 @@ mod win {
             None
         }
     }
+
+    pub struct BoardSource;
+    impl BoardSource {
+        pub fn load() -> Option<Self> {
+            None
+        }
+        pub fn read(&mut self) -> Option<super::BoardReading> {
+            None
+        }
+    }
 }
 
 use win::{
@@ -2035,6 +2279,32 @@ mod tests {
         // 未知版本绝不套布局
         assert_eq!(smu_core_voltage(0x0062_9999, &t2), None);
         assert_eq!(smu_core_voltage(0x0062_0105, &[]), None);
+    }
+
+    #[test]
+    fn board_conversions() {
+        // Vcore: raw 85 * 0.012 = 1.020V (sidecar 实测口径), 无分压
+        assert_eq!(ite_voltage(85, 0.0, 1.0), Some(85.0 * 0.012));
+        // +12V: raw 167*0.012=2.004, *(1+5/1)=12.024
+        let v12 = ite_voltage(167, 5.0, 1.0).unwrap();
+        assert!((v12 - 12.024).abs() < 1e-9);
+        // +3.3V: raw 167, *(1+6.49/10)
+        let v33 = ite_voltage(167, 6.49, 10.0).unwrap();
+        assert!((v33 - 2.004 * 1.649).abs() < 1e-9);
+        assert_eq!(ite_voltage(0, 0.0, 1.0), None);
+        assert_eq!(ite_voltage(85, 0.0, 0.0), None);
+        assert_eq!(IT8696E_X870_DIVIDERS.len(), 9);
+        assert_eq!(IT8696E_X870_DIVIDERS[0], (0.0, 1.0));
+        // 温度: 有符号, 0/127/负值无效
+        assert_eq!(ite_temperature(45), Some(45.0));
+        assert_eq!(ite_temperature(0), None);
+        assert_eq!(ite_temperature(127), None);
+        assert_eq!(ite_temperature(0xff), None);
+        // 风扇: count 562 -> 1.35e6/1124; 停转 0; 噪声 None
+        assert_eq!(ite_fan_rpm(562), Some(1_350_000.0 / 1124.0));
+        assert_eq!(ite_fan_rpm(0xffff), Some(0.0));
+        assert_eq!(ite_fan_rpm(0x3f), None);
+        assert_eq!(ite_fan_rpm(0), None);
     }
 
     #[test]

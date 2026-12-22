@@ -1,6 +1,6 @@
 # PawnIO.Modules（随包模块）
 
-`AMDFamily17.bin`、`RyzenSMU.bin` 为 PawnIO.Modules 0.2.12 官方签名模块，
+`AMDFamily17.bin`、`RyzenSMU.bin`、`LpcIO.bin` 为 PawnIO.Modules 0.2.12 官方签名模块，
 未经修改，以 `include_bytes!` 嵌入主程序（不落盘），仅调用只读入口。
 
 - 上游：https://github.com/namazso/PawnIO.Modules （tag 0.2.12，
@@ -11,6 +11,7 @@
 - SHA-256：
   - AMDFamily17.bin `dae74615761b78bdf064dfb3e136252ddcc6fc727d88f14738d0e5800d427a91`
   - RyzenSMU.bin `301d9ca397108e09f31bfbd5ac4c9bb4f352a5de68532c32db3ba7ddcde93450`
+  - LpcIO.bin `b3896a1cab0d808fca31fe2ebcae045d59dac690da87b17c858bb8da357eb45e`
 
 分发时须随包保留本说明与 `COPYING`（LGPL-2.1 第 6 条：显著声明 +
 许可证副本 + 对应源码获取方式，上游链接即满足源码提供）。
