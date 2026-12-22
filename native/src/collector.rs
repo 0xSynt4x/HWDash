@@ -6,6 +6,9 @@
 //! SMU PM 表电压；Intel 留骨架）。
 //! 第 4 阶段：主板 SuperIO IT8696E（LpcIO 模块；VCPU 切回 SuperIO
 //! Vcore 口径，SMU 电压为回退）。
+//! 对照修复：GPU 显存温度走 NVAPI 热传感器（NVML field 82 在消费级
+//! Blackwell 上不报）、硬盘温度补 NVMe 健康日志与 ATA SMART 回退、
+//! 内存条温度走 SMBus SPD5118/TSOD（SmbusPIIX4/SmbusI801 模块）。
 //! 产出与 sidecar `/api/hardware` 相同的键名/格式/键序（字符串值），
 //! 未实现的键按 sidecar 缺失口径填 "0"/"--"/""，帧指标键直接缺失（前端显示 --）。
 //! 通过环境变量 HWDASH_RUST_COLLECTOR=1 启用，默认仍走 sidecar。
@@ -228,6 +231,85 @@ pub fn power_topology_gpu_watts(words: &[u32]) -> Option<f64> {
     })
 }
 
+/// NVAPI 热传感器数组（Q8.8，/256 = °C）→ TGPU1MEM 口径，与 sidecar
+/// 优先级一致：Hot Spot 优先，其次 Memory Junction。索引按代际
+/// （LHM 实测事实）：Blackwell 无 Hot Spot（恒 0）、显存结温在 [2]；
+/// RTX 40 显存结温 [7]；更早 [9]；Hot Spot 均在 [1]。
+pub fn thermal_sensors_mem_temp(name: &str, temps: &[i32]) -> Option<f64> {
+    let at = |i: usize| {
+        temps
+            .get(i)
+            .map(|v| *v as f64 / 256.0)
+            .filter(|t| (1.0..250.0).contains(t))
+    };
+    let blackwell = name.contains("RTX 50") || name.contains("RTX PRO Blackwell");
+    if blackwell {
+        return at(2);
+    }
+    let junction = if name.contains("RTX 40") { 7 } else { 9 };
+    at(1).or_else(|| at(junction))
+}
+
+/// NVMe SMART/Health 日志（512B）复合温度：偏移 1 的 u16 Kelvin。
+pub fn nvme_health_temp_c(data: &[u8]) -> Option<f64> {
+    let page = data.get(..512)?;
+    if page.iter().all(|b| *b == 0) || page.iter().all(|b| *b == 0xff) {
+        return None;
+    }
+    let kelvin = u16::from_le_bytes([page[1], page[2]]);
+    if kelvin == 0 || kelvin == u16::MAX {
+        return None;
+    }
+    valid_range(kelvin as f64 - 273.15, 1.0, 120.0)
+}
+
+/// ATA SMART 属性扇区（512B）→ 温度 °C：属性 194（Temperature_Celsius）
+/// 优先，其次 190（Airflow_Temperature_Cel），取 raw 首字节。
+pub fn ata_smart_temp_c(data: &[u8]) -> Option<f64> {
+    let sector = data.get(..512)?;
+    let mut fallback = None;
+    for i in 0..30 {
+        let off = 2 + i * 12;
+        let Some(entry) = sector.get(off..off + 12) else {
+            break;
+        };
+        let raw = entry[5] as f64;
+        if !(1.0..=120.0).contains(&raw) {
+            continue;
+        }
+        match entry[0] {
+            194 => return Some(raw),
+            190 => fallback = fallback.or(Some(raw)),
+            _ => {}
+        }
+    }
+    fallback
+}
+
+/// DDR5 SPD5118 温度：MR49/MR50，11 位有符号、0.25°C 步进
+/// （JESD300-5 事实，参考 Argus/LHM 解码口径）。
+pub fn spd5118_temp_c(lsb: u8, msb: u8) -> Option<f64> {
+    if lsb == 0xff && msb == 0xff {
+        return None;
+    }
+    let word = u16::from_le_bytes([lsb, msb]);
+    if word & 0xe003 != 0 {
+        return None;
+    }
+    let quarters = ((word as i16) << 3) >> 5;
+    valid_range(quarters as f64 * 0.25, -40.0, 150.0)
+}
+
+/// DDR4 TSOD（JC42.4）温度寄存器（大端逻辑值）→ °C，0.0625°C 步进，
+/// 高 3 位为 trip 标志。
+pub fn tsod_temp_c(register: u16) -> Option<f64> {
+    if register == 0xffff {
+        return None;
+    }
+    let raw = ((register as i16) << 3) >> 3;
+    valid_range(raw as f64 * 0.0625, -40.0, 150.0)
+}
+
 // ---------------------------------------------------------------------------
 // CPU 读数与换算（第 3 阶段；寄存器事实参考 AMD OSRR/k10temp/LHM/Argus）
 // ---------------------------------------------------------------------------
@@ -428,6 +510,11 @@ pub struct Collector {
     /// 主板数据源（PawnIO LpcIO/IT8696E，懒加载；失败 30s 后重试）。
     board: Option<win::BoardSource>,
     board_attempt: Option<Instant>,
+    /// 内存条温度数据源（SMBus SPD5118/TSOD，懒加载；失败 30s 后重试）。
+    dimm: Option<win::DimmSource>,
+    dimm_attempt: Option<Instant>,
+    /// 上一轮内存条温度（SMBus 偶发争用时沿用，避免闪烁为空）。
+    dimm_last: Vec<f64>,
     /// PawnIO 状态灯（随 CPU/主板数据源加载结果更新）。
     pawnio: &'static str,
 }
@@ -512,8 +599,15 @@ impl Collector {
         let (used_mb, free_mb) = memory_mb();
         push("SUSEDMEM", fmt_f0(used_mb));
         push("SFREEMEM", fmt_f0(free_mb));
+        let dimm = self.dimm_temps();
         for i in 1..=4 {
-            push(&format!("TDIMM{i}"), String::new());
+            push(
+                &format!("TDIMM{i}"),
+                dimm.get(i - 1)
+                    .filter(|t| **t > 0.0)
+                    .map(|t| fmt_f1(*t))
+                    .unwrap_or_default(),
+            );
         }
 
         // ---- uptime / IP ----
@@ -568,6 +662,27 @@ impl Collector {
             }
         }
         self.board.as_mut().and_then(|b| b.read())
+    }
+
+    fn dimm_temps(&mut self) -> Vec<f64> {
+        if self.dimm.is_none()
+            && self
+                .dimm_attempt
+                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(30))
+        {
+            self.dimm_attempt = Some(Instant::now());
+            self.dimm = win::DimmSource::load();
+            if self.dimm.is_some() {
+                self.pawnio = "installed";
+            }
+        }
+        if let Some(d) = self.dimm.as_mut() {
+            let temps = d.read();
+            if !temps.is_empty() {
+                self.dimm_last = temps;
+            }
+        }
+        self.dimm_last.clone()
     }
 
     fn gpu_reading(&mut self) -> Option<GpuReading> {
@@ -1056,8 +1171,8 @@ mod win {
             let Some(h) = open_device(&format!("\\\\.\\PhysicalDrive{number}")) else {
                 continue;
             };
-            let model = disk_model(h);
-            let temp_c = disk_temperature(h);
+            let (model, bus) = disk_model_bus(h);
+            let temp_c = disk_temperature(h).or_else(|| disk_temperature_fallback(number, bus));
             let (read_bytes, write_bytes) = disk_perf(h);
             unsafe { CloseHandle(h) };
             if model.is_empty() && read_bytes.is_none() {
@@ -1075,27 +1190,130 @@ mod win {
         out
     }
 
-    fn disk_model(handle: isize) -> String {
+    /// 型号 + 总线类型（STORAGE_DEVICE_DESCRIPTOR：ProductIdOffset +16，
+    /// BusType +28；17=NVMe、11=SATA、3=ATA、1=SCSI）。
+    fn disk_model_bus(handle: isize) -> (String, u32) {
         // STORAGE_PROPERTY_QUERY{ PropertyId=0(Device), QueryType=0(Standard) }
         let query = [0u8; 12];
         let mut out = vec![0u8; 1024];
         let Some(n) = ioctl(handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut out) else {
-            return String::new();
+            return (String::new(), 0);
         };
         if n < 36 {
-            return String::new();
+            return (String::new(), 0);
         }
-        // STORAGE_DEVICE_DESCRIPTOR: ProductIdOffset 在 +16。
+        let bus = u32_at(&out, 28);
         let off = u32_at(&out, 16) as usize;
         if off == 0 || off >= n {
-            return String::new();
+            return (String::new(), bus);
         }
         let end = out[off..n]
             .iter()
             .position(|&b| b == 0)
             .map(|p| off + p)
             .unwrap_or(n);
-        String::from_utf8_lossy(&out[off..end]).trim().to_string()
+        (
+            String::from_utf8_lossy(&out[off..end]).trim().to_string(),
+            bus,
+        )
+    }
+
+    /// 温度属性查询被 miniport 拒绝时的回退（实机四块盘全拒，LHM 亦不
+    /// 走属性查询）：NVMe 读 SMART/Health 日志，SATA/ATA 读 SMART 属性。
+    /// 需读写句柄（管理员已有），单独打开不影响只读主句柄。
+    fn disk_temperature_fallback(number: u32, bus: u32) -> Option<f64> {
+        let w = wide(&format!("\\\\.\\PhysicalDrive{number}"));
+        let h = unsafe {
+            CreateFileW(
+                w.as_ptr(),
+                GENERIC_READ | 0x4000_0000, // GENERIC_WRITE
+                FILE_SHARE_ALL,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                0,
+            )
+        };
+        if h == -1 || h == 0 {
+            return None;
+        }
+        let temp = match bus {
+            17 => nvme_health_temperature(h),
+            11 | 3 | 1 => ata_smart_temperature(h, number),
+            _ => None,
+        };
+        unsafe { CloseHandle(h) };
+        temp
+    }
+
+    /// NVMe 协议查询读 Health 日志（log page 02h，512B 复合温度）。
+    /// 先 adapter 作用域（49）后 device 作用域（50），与 Argus 同序；
+    /// 输入/输出共用同一缓冲（协议查询的既定用法）。
+    fn nvme_health_temperature(handle: isize) -> Option<f64> {
+        // STORAGE_PROPERTY_QUERY 头 8B + STORAGE_PROTOCOL_SPECIFIC_DATA 40B
+        // + 数据 512B。协议数据偏移字段相对 AdditionalParameters 起点。
+        for scope in [49u32, 50] {
+            let mut buf = vec![0u8; 8 + 40 + 512];
+            let put = |buf: &mut [u8], off: usize, v: u32| {
+                buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            };
+            put(&mut buf, 0, scope);
+            // QueryType=0 Standard；AdditionalParameters 自 +8 起：
+            put(&mut buf, 8, 3); // ProtocolType = NVMe
+            put(&mut buf, 12, 2); // DataType = LogPage
+            put(&mut buf, 16, 2); // RequestValue = Health log 02h
+            put(&mut buf, 24, 40); // ProtocolDataOffset
+            put(&mut buf, 28, 512); // ProtocolDataLength
+            let mut returned: u32 = 0;
+            let ok = unsafe {
+                DeviceIoControl(
+                    handle,
+                    IOCTL_STORAGE_QUERY_PROPERTY,
+                    buf.as_ptr() as *const core::ffi::c_void,
+                    buf.len() as u32,
+                    buf.as_mut_ptr() as *mut core::ffi::c_void,
+                    buf.len() as u32,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || (returned as usize) < 8 + 40 + 512 {
+                continue;
+            }
+            // 返回描述符：Version/Size 各 4B，协议数据仍在 +8 起，
+            // 数据偏移在协议结构 +16 处（相对 AdditionalParameters）。
+            let data_off = 8 + u32_at(&buf, 8 + 16) as usize;
+            if let Some(temp) = buf
+                .get(data_off..data_off + 512)
+                .and_then(super::nvme_health_temp_c)
+            {
+                return Some(temp);
+            }
+        }
+        None
+    }
+
+    /// ATA SMART 读属性扇区：SMART_RCV_DRIVE_DATA（0x7C088），
+    /// SENDCMDINPARAMS + IDEREGS（命令 B0h / SMART READ DATA D0h，
+    /// 柱面 4Fh/C2h 为 SMART 签名）。
+    fn ata_smart_temperature(handle: isize, number: u32) -> Option<f64> {
+        const SMART_RCV_DRIVE_DATA: u32 = 0x0007_C088;
+        let mut input = [0u8; 36];
+        input[0..4].copy_from_slice(&512u32.to_le_bytes()); // cBufferSize
+        input[4] = 0xD0; // bFeaturesReg: SMART READ DATA
+        input[5] = 1; // bSectorCountReg
+        input[6] = 1; // bSectorNumberReg
+        input[7] = 0x4F; // bCylLowReg
+        input[8] = 0xC2; // bCylHighReg
+        input[9] = 0xA0 | (((number & 1) as u8) << 4); // bDriveHeadReg
+        input[10] = 0xB0; // bCommandReg: SMART
+        input[12] = number as u8; // bDriveNumber
+        let mut out = vec![0u8; 8 + 512];
+        let n = ioctl(handle, SMART_RCV_DRIVE_DATA, &input, &mut out)?;
+        // SENDCMDOUTPARAMS 头 8B 后为 512B 属性扇区。
+        out.get(8..8 + 512)
+            .filter(|_| n >= 8 + 512)
+            .and_then(super::ata_smart_temp_c)
     }
 
     fn disk_temperature(handle: isize) -> Option<f64> {
@@ -1183,6 +1401,8 @@ mod win {
     const AMD_ZEN_BIN: &[u8] = include_bytes!("../resources/pawnio/AMDFamily17.bin");
     const RYZEN_SMU_BIN: &[u8] = include_bytes!("../resources/pawnio/RyzenSMU.bin");
     const LPCIO_BIN: &[u8] = include_bytes!("../resources/pawnio/LpcIO.bin");
+    const SMBUS_PIIX4_BIN: &[u8] = include_bytes!("../resources/pawnio/SmbusPIIX4.bin");
+    const SMBUS_I801_BIN: &[u8] = include_bytes!("../resources/pawnio/SmbusI801.bin");
 
     /// 一个已加载模块的设备句柄（关闭即卸载）。
     struct PawnModule(isize);
@@ -1227,10 +1447,10 @@ mod win {
         }
 
         fn call(&self, function: &[u8], input: &[u64], output: &mut [u64]) -> bool {
-            if function.len() >= 32 || input.len() > 2 || output.len() > 512 {
+            if function.len() >= 32 || input.len() > 16 || output.len() > 512 {
                 return false;
             }
-            let mut request = [0u64; 8];
+            let mut request = vec![0u64; 4 + input.len()];
             let name =
                 unsafe { std::slice::from_raw_parts_mut(request.as_mut_ptr().cast::<u8>(), 32) };
             name[..function.len()].copy_from_slice(function);
@@ -1906,17 +2126,43 @@ mod win {
         }
     }
 
-    /// NVAPI：仅电压（ClientVoltRailsGetStatus 0x465F9BCF）与核心功耗
-    /// （ClientPowerTopologyGetStatus 0x0EDCF624）。加载/调用失败只让
-    /// VGPU1/PGPU1CORE 缺失，不影响 NVML 键。
+    /// ThermalGetSensors 调用：结构 168B（Version/Mask/Reserved[8]/
+    /// Temperatures[32]，Q8.8），version=(2<<16)|168。成功返回温度数组。
+    fn thermal_call(
+        f: unsafe extern "C" fn(Dev, *mut u32) -> i32,
+        handle: Dev,
+        mask: u32,
+    ) -> Option<[i32; 32]> {
+        let mut words = [0u32; 42];
+        words[0] = super::nvapi_version(168, 2);
+        words[1] = mask;
+        if unsafe { f(handle, words.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let mut temps = [0i32; 32];
+        for (i, t) in temps.iter_mut().enumerate() {
+            *t = words[10 + i] as i32;
+        }
+        Some(temps)
+    }
+
+    /// NVAPI：电压（ClientVoltRailsGetStatus 0x465F9BCF）、核心功耗
+    /// （ClientPowerTopologyGetStatus 0x0EDCF624）与热传感器数组
+    /// （ThermalGetSensors 0x65FE3AAD，显存温度主路径——NVML field 82
+    /// 在消费级 Blackwell 上不报，LHM 亦走此接口）。加载/调用失败只让
+    /// 对应键缺失，不影响 NVML 键。
     struct NvApi {
         handle: Dev,
+        name: String,
         volt_rails: Option<unsafe extern "C" fn(Dev, *mut u32) -> i32>,
         power_topology: Option<unsafe extern "C" fn(Dev, *mut u32) -> i32>,
+        thermal_sensors: Option<unsafe extern "C" fn(Dev, *mut u32) -> i32>,
+        /// 热传感器掩码（加载时逐位探测的最大可用掩码，LHM 同法）。
+        thermal_mask: u32,
     }
 
     impl NvApi {
-        fn load(want_bus: u32) -> Option<Self> {
+        fn load(want_bus: u32, name: String) -> Option<Self> {
             let module = load_system32(w!("nvapi64.dll"))?;
             unsafe {
                 let query: unsafe extern "C" fn(u32) -> *mut c_void =
@@ -1951,12 +2197,40 @@ mod win {
                             })
                     })
                     .or_else(|| handles.iter().copied().find(|h| !h.is_null()))?;
+                let thermal_sensors: Option<unsafe extern "C" fn(Dev, *mut u32) -> i32> =
+                    get(0x65FE_3AAD).map(|p| std::mem::transmute(p));
+                // 逐位探测最大可用掩码：单 bit 成功则继续，失败后掩码
+                // 为已成功 bit 的全集（mask-1），与 LHM 探测法一致。
+                let mut thermal_mask = 0u32;
+                if let Some(f) = thermal_sensors {
+                    for bit in 0..32 {
+                        let mask = 1u32 << bit;
+                        if thermal_call(f, handle, mask).is_some() {
+                            thermal_mask = if bit == 31 { u32::MAX } else { mask };
+                        } else {
+                            thermal_mask = mask - 1;
+                            break;
+                        }
+                    }
+                }
                 Some(Self {
                     handle,
+                    name,
                     volt_rails: get(0x465F_9BCF).map(|p| std::mem::transmute(p)),
                     power_topology: get(0x0EDC_F624).map(|p| std::mem::transmute(p)),
+                    thermal_sensors,
+                    thermal_mask,
                 })
             }
+        }
+
+        fn mem_temp_c(&self) -> Option<f64> {
+            let f = self.thermal_sensors?;
+            if self.thermal_mask == 0 {
+                return None;
+            }
+            let temps = thermal_call(f, self.handle, self.thermal_mask)?;
+            super::thermal_sensors_mem_temp(&self.name, &temps)
         }
 
         fn voltage_v(&self) -> Option<f64> {
@@ -1988,7 +2262,7 @@ mod win {
     impl GpuSource {
         pub fn load() -> Option<Self> {
             let nvml = Nvml::load()?;
-            let nvapi = NvApi::load(nvml.bus);
+            let nvapi = NvApi::load(nvml.bus, nvml.name.clone());
             Some(Self { nvml, nvapi })
         }
 
@@ -2023,15 +2297,21 @@ mod win {
                     r.vram_pct = Some(m.used as f64 / m.total as f64 * 100.0);
                 }
             }
-            // 显存温度 field 82（NVML_FI_DEV_MEMORY_TEMP）。
-            if let Some(f) = n.field_values {
-                let mut field = NvmlField {
-                    id: 82,
-                    status: -1,
-                    ..Default::default()
-                };
-                if unsafe { f(n.device, 1, &mut field) } == NVML_OK {
-                    r.mem_temp_c = field.number().filter(|t| (1.0..250.0).contains(t));
+            // 显存温度：NVAPI 热传感器为主路径（见 NvApi），NVML
+            // field 82（NVML_FI_DEV_MEMORY_TEMP）为回退。
+            if let Some(api) = &self.nvapi {
+                r.mem_temp_c = api.mem_temp_c();
+            }
+            if r.mem_temp_c.is_none() {
+                if let Some(f) = n.field_values {
+                    let mut field = NvmlField {
+                        id: 82,
+                        status: -1,
+                        ..Default::default()
+                    };
+                    if unsafe { f(n.device, 1, &mut field) } == NVML_OK {
+                        r.mem_temp_c = field.number().filter(|t| (1.0..250.0).contains(t));
+                    }
                 }
             }
             // PCIe 收发 KB/s（NVML_PcieUtilCounter Rx=0/Tx=1；每次调用
@@ -2053,8 +2333,158 @@ mod win {
             (r.temp_c.is_some() || r.power_w.is_some() || r.util_pct.is_some()).then_some(r)
         }
     }
-}
 
+    // ---- 内存条温度：SMBus SPD5118（DDR5）/ TSOD（DDR4）----
+    //
+    // 只读 JEDEC 温度/身份寄存器，绝不写总线、不切 EEPROM 页、不切
+    // AMD 控制器端口（port_sel 只以 -1 查询且必须为 0 才读，Argus
+    // 同纪律）。地址/寄存器/换算事实参考 Argus 与 LHM；模块为
+    // PawnIO.Modules 官方签名版（LGPL，见 NOTICE.md）。
+
+    pub struct DimmSource {
+        module: PawnModule,
+        intel: bool,
+        /// 已识别传感器 (地址, 是否 SPD5118 hub)，按地址升序 = TDIMM 序。
+        sensors: Vec<(u8, bool)>,
+    }
+
+    impl DimmSource {
+        pub fn load() -> Option<Self> {
+            let (intel, family, _model) = cpu_identity()?;
+            if !(intel && family == 6 || !intel && (0x17..=0x1a).contains(&family)) {
+                return None;
+            }
+            let _pci = BusLock::acquire(r"Global\Access_PCI")?;
+            let module = PawnModule::open(if intel {
+                SMBUS_I801_BIN
+            } else {
+                SMBUS_PIIX4_BIN
+            })?;
+            // ioctl_identity 输出 3 格：[?, 0x0b00(AMD), PCI vendor:device]。
+            let mut identity = [0u64; 3];
+            if !module.call(b"ioctl_identity", &[], &mut identity) {
+                return None;
+            }
+            let pci = identity[2] as u32;
+            let ok = if intel {
+                pci & 0xffff == 0x8086
+            } else {
+                identity[1] == 0x0b00 && pci == 0x790b_1022
+            };
+            if !ok {
+                return None;
+            }
+            let mut source = Self {
+                module,
+                intel,
+                sensors: Vec::new(),
+            };
+            source.scan();
+            (!source.sensors.is_empty()).then_some(source)
+        }
+
+        /// SMBus 读：ioctl_smbus_xfer [地址, 1=读, 命令, 协议 2=byte/3=word]。
+        fn bus_read(&self, address: u8, command: u8, protocol: u64) -> Option<u16> {
+            let mut out = [0u64; 1];
+            if !self.module.call(
+                b"ioctl_smbus_xfer",
+                &[address as u64, 1, command as u64, protocol],
+                &mut out,
+            ) {
+                return None;
+            }
+            let v = u16::try_from(out[0]).ok()?;
+            (protocol == 3 || v <= 255).then_some(v)
+        }
+
+        fn identify_hub(&self, address: u8) -> bool {
+            // SPD5118：MR0/1 设备类型 0x5118（word 读需字节交换），
+            // MR3 厂商 ID 奇偶校验，MR5 能力位、MR2 配置位。
+            let word = |reg| self.bus_read(address, reg, 3).map(u16::swap_bytes);
+            if word(0) != Some(0x5118) {
+                return false;
+            }
+            let Some(raw) = self.bus_read(address, 3, 3) else {
+                return false;
+            };
+            let [bank, id] = raw.to_le_bytes();
+            if bank.count_ones() % 2 != 1 || id.count_ones() % 2 != 1 || matches!(id & 127, 0 | 127)
+            {
+                return false;
+            }
+            matches!(self.bus_read(address, 5, 2), Some(c) if c & 0xfe == 2)
+                && matches!(self.bus_read(address, 2, 2), Some(c) if c & 0xc1 == 0)
+        }
+
+        fn identify_tsod(&self, address: u8) -> bool {
+            // TSE2004 类：能力寄存器高字节 0x22、已知厂商 ID、配置位。
+            let word = |reg| self.bus_read(address, reg, 3).map(u16::swap_bytes);
+            matches!(word(7), Some(v) if v >> 8 == 0x22)
+                && matches!(
+                    word(6),
+                    Some(0x1114 | 0x1c68 | 0x00b3 | 0x0054 | 0x1b09 | 0x1c85 | 0x104a)
+                )
+                && matches!(word(0), Some(v) if v & 0xff62 == 0x62)
+        }
+
+        fn scan(&mut self) {
+            let Some(_lock) = BusLock::acquire(r"Global\Access_SMBUS.HTP.Method") else {
+                return;
+            };
+            if !self.port_ok() {
+                return;
+            }
+            for address in 0x50..=0x57u8 {
+                if self.identify_hub(address) {
+                    self.sensors.push((address, true));
+                }
+            }
+            if self.sensors.is_empty() {
+                for address in 0x18..=0x1fu8 {
+                    if self.identify_tsod(address) {
+                        self.sensors.push((address, false));
+                    }
+                }
+            }
+            self.sensors.sort_unstable();
+        }
+
+        /// AMD 控制器端口查询（-1 只查不切）：不在 0 号端口就不读，
+        /// 绝不切换（会打扰其他监控软件/固件）。
+        fn port_ok(&self) -> bool {
+            self.intel || self.module.read(b"ioctl_piix4_port_sel", &[u64::MAX]) == Some(0)
+        }
+
+        pub fn read(&mut self) -> Vec<f64> {
+            let Some(_lock) = BusLock::acquire(r"Global\Access_SMBUS.HTP.Method") else {
+                return Vec::new();
+            };
+            if !self.port_ok() {
+                return Vec::new();
+            }
+            self.sensors
+                .iter()
+                .filter_map(|&(address, hub)| {
+                    if hub {
+                        // MR26 bit0 = 温度传感器关断；MR49/50 温度 word。
+                        if self.bus_read(address, 0x1a, 2)? & 1 != 0 {
+                            return None;
+                        }
+                        let v = self.bus_read(address, 0x31, 3)?;
+                        let [lo, hi] = v.to_le_bytes();
+                        super::spd5118_temp_c(lo, hi)
+                    } else {
+                        // 配置寄存器保留位/关断位非零不读；温度 reg 5。
+                        if self.bus_read(address, 1, 3)?.swap_bytes() & 0xf920 != 0 {
+                            return None;
+                        }
+                        super::tsod_temp_c(self.bus_read(address, 5, 3)?.swap_bytes())
+                    }
+                })
+                .collect()
+        }
+    }
+}
 #[cfg(not(windows))]
 mod win {
     use super::{DiskRow, NicRow};
@@ -2114,6 +2544,16 @@ mod win {
         }
         pub fn read(&mut self) -> Option<super::BoardReading> {
             None
+        }
+    }
+
+    pub struct DimmSource;
+    impl DimmSource {
+        pub fn load() -> Option<Self> {
+            None
+        }
+        pub fn read(&mut self) -> Vec<f64> {
+            Vec::new()
         }
     }
 }
@@ -2309,6 +2749,46 @@ mod tests {
         // 未知版本绝不套布局
         assert_eq!(smu_core_voltage(0x0062_9999, &t2), None);
         assert_eq!(smu_core_voltage(0x0062_0105, &[]), None);
+    }
+
+    #[test]
+    fn gpu_mem_temp_and_disk_dimm_decoders() {
+        // Blackwell：Hot Spot 恒 0，显存结温 [2]（56°C = 56*256）。
+        let mut temps = [0i32; 32];
+        temps[1] = 44 * 256;
+        temps[2] = 56 * 256;
+        assert_eq!(
+            thermal_sensors_mem_temp("NVIDIA GeForce RTX 5070 Ti", &temps),
+            Some(56.0)
+        );
+        // RTX 40：Hot Spot [1] 优先于显存结温 [7]。
+        temps[7] = 70 * 256;
+        assert_eq!(
+            thermal_sensors_mem_temp("NVIDIA GeForce RTX 4070", &temps),
+            Some(44.0)
+        );
+        assert_eq!(thermal_sensors_mem_temp("RTX 5070 Ti", &[0; 32]), None);
+
+        // NVMe 健康日志：42°C = 315.15K，u16 小端在偏移 1。
+        let mut log = vec![0u8; 512];
+        log[1..3].copy_from_slice(&315u16.to_le_bytes());
+        assert_eq!(nvme_health_temp_c(&log).map(|t| t.round()), Some(42.0));
+        assert_eq!(nvme_health_temp_c(&[0u8; 512]), None);
+
+        // ATA SMART：属性 194 raw=36。
+        let mut sector = vec![0u8; 512];
+        sector[2] = 194;
+        sector[2 + 5] = 36;
+        assert_eq!(ata_smart_temp_c(&sector), Some(36.0));
+        assert_eq!(ata_smart_temp_c(&[0u8; 512]), None);
+
+        // SPD5118：36.75°C = 147 个 0.25 步进，word = 147<<2。
+        let word = (147u16) << 2;
+        let [lo, hi] = word.to_le_bytes();
+        assert_eq!(spd5118_temp_c(lo, hi), Some(36.75));
+        assert_eq!(spd5118_temp_c(0xff, 0xff), None);
+        // TSOD：42.5°C = 680 个 0.0625 步进。
+        assert_eq!(tsod_temp_c(680), Some(42.5));
     }
 
     #[test]
