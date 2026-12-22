@@ -60,3 +60,5 @@
   sidecar 加 GC 堆上限后提交 102MB→56MB，工作集约 111MB。
 - sidecar 裁剪发布（PublishTrimmed，含根程序集保留 LHM 版）实机验证
   不可行：LHM 数据全失/连不上，放弃裁剪，维持自包含未裁剪 + GC 限制。
+- 框架依赖 sidecar 实机（2026-12-23）：主程序内存 16.3MB、sidecar 52.4MB、
+  PresentMon 5.9MB，GPU 0%。整包 zip 2.8MB。
