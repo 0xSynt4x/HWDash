@@ -4,6 +4,9 @@ import { defineConfig } from 'vite';
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  css: {
+    postcss: { plugins: [] },
+  },
   // Tauri 推荐:固定开发端口
   clearScreen: false,
   server: {

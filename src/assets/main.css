@@ -40,6 +40,11 @@
   container: dashboard / size;
 }
 
+.dashboard-drag-region {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 .detachable-card {
   touch-action: none;
 }

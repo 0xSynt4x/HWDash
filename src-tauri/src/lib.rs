@@ -22,7 +22,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 /// Sidecar 连接配置
-const SIDECAR_PORT: u16 = 7453;
 const SIDECAR_URL: &str = "http://localhost:7453/api/hardware";
 
 /// 天气结果缓存

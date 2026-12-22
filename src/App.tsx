@@ -617,7 +617,10 @@ export default function App() {
           {isVertical ? (
             // ============ 纵向布局 ============
             <div className="dashboard-card-area dashboard-layout-vertical flex flex-col gap-2 w-full h-full pt-2">
-              <div className="flex flex-row items-center justify-between pb-2 border-b border-[var(--border-color)]/50 mt-1 px-1">
+              <div
+                data-tauri-drag-region
+                className="dashboard-drag-region flex flex-row items-center justify-between pb-2 border-b border-[var(--border-color)]/50 mt-1 px-1 cursor-move"
+              >
                 <div className="flex items-center gap-3">
                   <div className="flex flex-col items-start leading-none gap-1">
                     <AnimatedWeather
@@ -692,7 +695,10 @@ export default function App() {
             <div className="dashboard-card-area flex flex-col gap-3 w-full h-full pt-2 pb-1">
               <div className="grid grid-cols-[250px_1fr] gap-4 min-h-0 shrink overflow-y-auto" onWheel={(event) => event.stopPropagation()}>
                 <div className="flex flex-col justify-between h-full pb-0">
-                  <div className="flex flex-row items-center justify-between pb-2 border-b border-[var(--border-color)]/40 px-1 mt-1">
+                  <div
+                    data-tauri-drag-region
+                    className="dashboard-drag-region flex flex-row items-center justify-between pb-2 border-b border-[var(--border-color)]/40 px-1 mt-1 cursor-move"
+                  >
                     <div className="flex items-center gap-3">
                       <div className="flex flex-col items-start leading-none gap-1">
                         <AnimatedWeather 

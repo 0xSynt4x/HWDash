@@ -31,39 +31,35 @@ export const FrameMetricsWidget: React.FC<FrameMetricsWidgetProps> = ({ getStr }
     <Panel card="frames" className="!mb-0">
       <div className="grid grid-cols-4 font-mono leading-tight">
         <div className="flex flex-col items-center">
-          <span className="text-[10px] uppercase tracking-wider text-[var(--text-secondary)] opacity-80">
+          <span className="text-[0.5625rem] uppercase tracking-wider text-[var(--accent)]">
             FrameTime
           </span>
           <span className="font-digital text-[13px] text-[var(--chart-fps)]">
             {fmt(raw.frametime)}
-            <span className="text-[9px] opacity-60 ml-0.5">ms</span>
           </span>
         </div>
         <div className="flex flex-col items-center">
-          <span className="text-[10px] uppercase tracking-wider text-[var(--text-secondary)] opacity-80">
+          <span className="text-[0.5625rem] uppercase tracking-wider text-[var(--accent)]">
             GPU Busy
           </span>
           <span className="font-digital text-[13px] text-[var(--chart-gpu)]">
             {fmt(raw.gpubusy)}
-            <span className="text-[9px] opacity-60 ml-0.5">ms</span>
           </span>
         </div>
         <div className="flex flex-col items-center">
-          <span className="text-[10px] uppercase tracking-wider text-[var(--text-secondary)] opacity-80">
+          <span className="text-[0.5625rem] uppercase tracking-wider text-[var(--accent)]">
             GPU Lat
           </span>
           <span className="font-digital text-[13px] text-[var(--chart-gpu)]">
             {fmt(raw.gpulatency)}
-            <span className="text-[9px] opacity-60 ml-0.5">ms</span>
           </span>
         </div>
         <div className="flex flex-col items-center">
-          <span className="text-[10px] uppercase tracking-wider text-[var(--text-secondary)] opacity-80">
+          <span className="text-[0.5625rem] uppercase tracking-wider text-[var(--accent)]">
             CPU Busy
           </span>
           <span className="font-digital text-[13px] text-[var(--chart-cpu)]">
             {fmt(raw.cpubusy)}
-            <span className="text-[9px] opacity-60 ml-0.5">ms</span>
           </span>
         </div>
       </div>
