@@ -53,7 +53,8 @@
 - 设备丢失（`D2DERR_RECREATE_TARGET`/`DXGI_ERROR_DEVICE_REMOVED`）重建
   设备/交换链/设备相关资源；无 GPU 回退 WARP。
 - 设置窗口自绘控件；文本字段用原生 EDIT（输入法），与 DComp 层叠在 spike 验证。
-- 窗口过程 `catch_unwind`（debug）/ `panic=abort`（release），panic 写日志文件，
+- 窗口过程 `catch_unwind`，panic 写日志文件；release 保持 `panic=unwind`
+  （abort 会让后台线程 panic 杀整进程，2026-12-23 实机验证后改），
   不穿过 FFI。
 
 ## 构建

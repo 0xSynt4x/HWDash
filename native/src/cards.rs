@@ -331,6 +331,17 @@ fn disk_indices(state: &AppState) -> Vec<u32> {
         .collect()
 }
 
+/// 存储段列数判定（高度计算与绘制共用，窄卡单列时行数翻倍，
+/// 高度必须按同一列数算，否则窄卡丢盘）。
+/// 入参为存储段内宽（卡片内宽，system/storage 均为 rect.w-12）。
+fn storage_cols(inner_w: f32) -> usize {
+    if inner_w < 190.0 {
+        1
+    } else {
+        2
+    }
+}
+
 fn storage_height(disk_rows: usize) -> f32 {
     // header 20 + 每行 18 + 上下 padding 8
     28.0 + disk_rows.max(1) as f32 * 18.0
@@ -380,7 +391,10 @@ fn vertical_rects(state: &AppState, w: f32, h: f32) -> Vec<(CardKind, RectF)> {
     for (kind, natural) in [
         (CardKind::Cpu, CPU_GPU_H),
         (CardKind::Gpu, CPU_GPU_H),
-        (CardKind::System, system_height(disk_rows(state, 2))),
+        (
+            CardKind::System,
+            system_height(disk_rows(state, storage_cols(cw - 12.0))),
+        ),
         (CardKind::Frames, FRAMES_H),
     ] {
         if !state.is_detached(kind) {
@@ -429,7 +443,10 @@ fn horizontal_rects(state: &AppState, w: f32, h: f32) -> Vec<(CardKind, RectF)> 
     let mut left: Vec<(CardKind, f32)> = Vec::new();
     for (kind, natural) in [
         (CardKind::Memory, MEMORY_H),
-        (CardKind::Storage, storage_height(disk_rows(state, 2))),
+        (
+            CardKind::Storage,
+            storage_height(disk_rows(state, storage_cols(left_w - 12.0))),
+        ),
         (CardKind::Network, NETWORK_H),
     ] {
         if state.is_detached(kind) || (kind == CardKind::Storage && no_disks) {
@@ -531,12 +548,18 @@ impl<'a> Ctx<'a> {
             extras: extras_for(settings),
         }
     }
-    /// 显示字符串：键缺失/空串一律 "--"，让传感器缺失可见，不再用
-    /// 调用方的 "0" fallback 冒充真实零值。键存在且值为 "0" 时仍显示
-    /// 0——与真实零不可区分是 sidecar 契约限制（缺失传感器也报 "0"
-    /// 的键无法在此分辨）。fallback 参数保留仅为兼容现有调用点。
-    fn disp(&self, key: &str, _fallback: &str) -> String {
-        self.state.hardware.display(key, "--")
+    /// 显示字符串：键缺失/空串时，fallback 为哨兵值（"0"/"--"）一律
+    /// 显示 "--"，让传感器缺失可见，不用 "0" 冒充真实零值；fallback
+    /// 为真兜底文案（如 SUPTIME 的 "00:00:00"、盘符的 ""）时原样使用。
+    /// 键存在且值为 "0" 时仍显示 0——与真实零不可区分是 sidecar
+    /// 契约限制（缺失传感器也报 "0" 的键无法在此分辨）。
+    fn disp(&self, key: &str, fallback: &str) -> String {
+        let missing = if matches!(fallback, "0" | "--") {
+            "--"
+        } else {
+            fallback
+        };
+        self.state.hardware.display(key, missing)
     }
     fn num(&self, key: &str) -> Option<f64> {
         self.state.hardware.f64(key).filter(|v| v.is_finite())
@@ -820,6 +843,19 @@ pub fn draw_main(renderer: &mut Renderer, state: &AppState, size: (f32, f32)) {
     renderer.pop_clip();
 }
 
+/// 标题栏横向分配：(天气图标宽, 天气文本宽, 时钟宽)。
+/// 窄宽（纵向最小 240 → 内容宽 208）时先保时钟区、天气区缩短截断，
+/// 两区矩形永不重叠（旧固定 90/110/130 在 208 宽下必然重叠）。
+fn header_layout(width: f32) -> (f32, f32, f32) {
+    let width = width.max(0.0);
+    // 右侧状态灯预留 16，天气与时钟之间留 8 间隙。
+    let clock_w = (width * 0.44).clamp(84.0, 130.0).min(width);
+    let weather_w = (width - clock_w - 16.0 - 8.0).max(0.0);
+    let icon_w = (weather_w * 0.38).clamp(0.0, 40.0);
+    let text_w = (weather_w - icon_w - 2.0).max(0.0);
+    (icon_w, text_w, clock_w)
+}
+
 /// 标题栏：左天气图标+温度+城市，右时钟 HH:MM 与日期 YYYY/MM DD（§7）。
 /// 横向布局标题栏在左列内，宽度取左列宽；纵向占满内容宽。
 fn draw_header(r: &mut Renderer, ctx: &Ctx, canvas_w: f32) {
@@ -859,16 +895,17 @@ fn draw_header(r: &mut Renderer, ctx: &Ctx, canvas_w: f32) {
             false,
         ),
     };
+    let (icon_w, weather_text_w, clock_w) = header_layout(width);
     text(
         r,
-        RectF::new(x, y, 40.0, 40.0),
+        RectF::new(x, y, icon_w, 40.0),
         &icon,
-        style(30.0, ctx.theme.accent, FontFamily::Ui),
+        style((icon_w * 0.75).max(12.0), ctx.theme.accent, FontFamily::Ui),
     );
-    let tx = x + 42.0;
+    let tx = x + icon_w + 2.0;
     text(
         r,
-        RectF::new(tx, y + 2.0, 90.0, 22.0),
+        RectF::new(tx, y + 2.0, weather_text_w, 22.0),
         &temp,
         style(18.0, ctx.theme.muted, FontFamily::Mono),
     );
@@ -879,7 +916,7 @@ fn draw_header(r: &mut Renderer, ctx: &Ctx, canvas_w: f32) {
     };
     text(
         r,
-        RectF::new(tx, y + 26.0, 110.0, 16.0),
+        RectF::new(tx, y + 26.0, weather_text_w, 16.0),
         &city_label,
         style(11.0, ctx.theme.muted.with_alpha(0.8), FontFamily::Ui),
     );
@@ -889,7 +926,7 @@ fn draw_header(r: &mut Renderer, ctx: &Ctx, canvas_w: f32) {
     let clock_right = right_edge - 16.0;
     text(
         r,
-        RectF::new(clock_right - 130.0, y, 130.0, 36.0),
+        RectF::new(clock_right - clock_w, y, clock_w, 36.0),
         &fmt_clock(hour, minute),
         style(34.0, ctx.theme.text, FontFamily::Digital)
             .bold()
@@ -897,7 +934,7 @@ fn draw_header(r: &mut Renderer, ctx: &Ctx, canvas_w: f32) {
     );
     text(
         r,
-        RectF::new(clock_right - 130.0, y + 38.0, 130.0, 16.0),
+        RectF::new(clock_right - clock_w, y + 38.0, clock_w, 16.0),
         &fmt_date(year, month, day),
         style(13.0, ctx.theme.muted, FontFamily::Mono).align(TextAlign::Right),
     );
@@ -948,7 +985,13 @@ fn draw_card_ctx(r: &mut Renderer, ctx: &Ctx, kind: CardKind, rect: RectF) {
     }
 }
 
-/// CPU/GPU 共用骨架的行区：5 行 StatRow，按可用高度均分（13–19px）。
+/// processor_rows 行高：可用高/5 封顶 19，不设下限——矮卡压行高
+/// 也不丢行（旧 clamp 下限 12 会让末行被 break 掉）。
+fn processor_row_h(avail: f32) -> f32 {
+    (avail.max(0.0) / 5.0).min(19.0)
+}
+
+/// CPU/GPU 共用骨架的行区：5 行 StatRow，按可用高度均分（封顶 19px）。
 fn processor_rows(
     r: &mut Renderer,
     ctx: &Ctx,
@@ -958,12 +1001,9 @@ fn processor_rows(
 ) {
     let inner = rect.inset(6.0, 0.0);
     let avail = (rect.bottom() - 4.0 - top_y).max(0.0);
-    let row_h = (avail / 5.0).clamp(12.0, 19.0);
+    let row_h = processor_row_h(avail);
     for (i, (label, value, unit, color)) in rows.iter().enumerate() {
         let y = top_y + i as f32 * row_h;
-        if y + row_h > rect.bottom() - 2.0 {
-            break;
-        }
         stat_row(
             r, ctx, inner.x, y, inner.w, row_h, label, value, unit, *color,
         );
@@ -1428,16 +1468,14 @@ fn storage_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32, max_h: f
         );
         return 18.0;
     }
-    let cols = if w < 190.0 { 1 } else { 2 };
+    let cols = storage_cols(w);
     let rows = disks.len().div_ceil(cols);
-    let row_h = (max_h / rows as f32).clamp(14.0, 18.0);
+    // 行高只封顶不设下限：矮卡等比压行高，绝不 break 丢盘。
+    let row_h = (max_h / rows as f32).min(18.0).max(0.0);
     let col_w = (w - 8.0) / cols as f32;
     for (idx, i) in disks.iter().enumerate() {
         let cx = x + 4.0 + (idx % cols) as f32 * col_w;
         let cy = y + (idx / cols) as f32 * row_h;
-        if cy + row_h > y + max_h + 1.0 {
-            break;
-        }
         let letter = ctx.disp(&format!("SDISK{i}LETTER"), "");
         text(
             r,
@@ -2104,6 +2142,48 @@ mod tests {
         // 空串/缺失一律 "--"，不用调用方 "0" fallback。
         assert_eq!(ctx.disp("TGPU1", "0"), "--");
         assert_eq!(ctx.disp("NOPE", "0"), "--");
+        // 真 fallback 通道：SUPTIME 缺失显示 00:00:00、无盘符显示空白。
+        assert_eq!(ctx.disp("SUPTIME", "00:00:00"), "00:00:00");
+        assert_eq!(ctx.disp("SDISK1LETTER", ""), "");
+    }
+
+    #[test]
+    fn header_layout_narrow_no_overlap() {
+        // 纵向最小宽 240 -> 内容宽 208；横向左列 250；常规 248。
+        for width in [208.0, 248.0, 250.0, 400.0] {
+            let (icon_w, text_w, clock_w) = header_layout(width);
+            let weather_right = icon_w + 2.0 + text_w;
+            let clock_left = width - 16.0 - clock_w;
+            assert!(
+                weather_right <= clock_left,
+                "width={width} weather_right={weather_right} clock_left={clock_left}"
+            );
+            assert!(clock_w >= 84.0 && text_w > 30.0, "width={width}");
+        }
+    }
+
+    #[test]
+    fn processor_rows_short_card_keeps_all_rows() {
+        // 可用高只有 40（矮卡）：5 行各 8px 全部画完，不丢末行。
+        assert_eq!(processor_row_h(40.0), 8.0);
+        assert!(processor_row_h(40.0) * 5.0 <= 40.0);
+        assert_eq!(processor_row_h(200.0), 19.0);
+        assert_eq!(processor_row_h(0.0), 0.0);
+    }
+
+    #[test]
+    fn storage_cols_shared_by_height_and_draw() {
+        assert_eq!(storage_cols(189.0), 1);
+        assert_eq!(storage_cols(190.0), 2);
+        // 窄卡（内宽 168）4 盘单列 4 行，高度按 4 行算不丢盘；
+        // 宽卡双列 2 行。
+        let mut s = state("vertical", &[]);
+        s.hardware.values = (1..=4)
+            .map(|i| (format!("SDISK{i}NAME"), format!("Disk{i}")))
+            .collect();
+        assert_eq!(disk_rows(&s, storage_cols(168.0)), 4);
+        assert_eq!(disk_rows(&s, storage_cols(236.0)), 2);
+        assert!(storage_height(4) > storage_height(2));
     }
 
     #[test]

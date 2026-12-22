@@ -72,7 +72,7 @@ const ZOOM_STEP: f64 = 0.05;
 const STRENGTH_MAX: f64 = 12.0;
 const STRENGTH_STEP: f64 = 0.5;
 const NIC_MIN: i32 = -1;
-const NIC_MAX: i32 = 7;
+const NIC_MAX: i32 = 31;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Control {
@@ -173,6 +173,14 @@ impl SettingsUi {
     /// 打开设置时的原始设置（取消时 app 用它恢复预览）。
     pub fn base(&self) -> &Settings {
         &self.base
+    }
+
+    /// app 写盘成功后调用：把当前草稿确认为新 base。
+    /// Save 动作本身不提前同步 base——写盘失败时 base 仍是打开时的
+    /// 原始设置，app 保留窗口后用户取消即可按 base 恢复预览。
+    pub fn mark_saved(&mut self) {
+        self.base = self.draft.clone();
+        self.status = Some("已保存。".to_string());
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -643,11 +651,20 @@ impl SettingsUi {
                 SettingsAction::Preview(self.draft.clone())
             }
             Control::NicMinus => {
-                self.draft.nic_index = (self.draft.nic_index - 1).clamp(NIC_MIN, NIC_MAX);
+                // 网卡编号从 1 起：-1（自动）与 1 之间跳过不存在的 0。
+                self.draft.nic_index = if self.draft.nic_index <= 1 {
+                    NIC_MIN
+                } else {
+                    (self.draft.nic_index - 1).clamp(NIC_MIN, NIC_MAX)
+                };
                 self.preview_if_changed(before)
             }
             Control::NicPlus => {
-                self.draft.nic_index = (self.draft.nic_index + 1).clamp(NIC_MIN, NIC_MAX);
+                self.draft.nic_index = if self.draft.nic_index < 1 {
+                    1
+                } else {
+                    (self.draft.nic_index + 1).clamp(NIC_MIN, NIC_MAX)
+                };
                 self.preview_if_changed(before)
             }
             Control::PaletteToggle => {
@@ -670,10 +687,8 @@ impl SettingsUi {
                 SettingsAction::None
             }
             Control::Cancel => SettingsAction::Cancel,
-            Control::Save => {
-                self.base = self.draft.clone();
-                SettingsAction::Save(self.draft.clone())
-            }
+            // 不提前 base=draft：等 app 写盘成功后调 mark_saved()。
+            Control::Save => SettingsAction::Save(self.draft.clone()),
         }
     }
 }
@@ -683,7 +698,7 @@ fn sanitize(mut s: Settings) -> Settings {
     if !s.zoom.is_finite() {
         s.zoom = 1.0;
     }
-    s.zoom = round2(s.zoom.clamp(ZOOM_MIN, ZOOM_MAX));
+    s.zoom = s.zoom.clamp(ZOOM_MIN, ZOOM_MAX); // 只钳范围，不舍入改精度
     s.nic_index = s.nic_index.clamp(NIC_MIN, NIC_MAX);
     let defaults = CardPaletteSettings::default();
     if !s.card_palette.strength.is_finite() {
@@ -1351,14 +1366,23 @@ mod tests {
         assert_eq!(ui.draft().nic_index, -1);
         assert_eq!(click(&mut ui, l.nic_minus), SettingsAction::None);
         assert_eq!(ui.draft().nic_index, -1);
-        for expected in 0..=7 {
+        // 步进跳过不存在的 0：-1 -> 1 -> 2 ... -> 31 封顶。
+        for expected in 1..=31 {
             click(&mut ui, l.nic_plus);
             assert_eq!(ui.draft().nic_index, expected);
         }
         assert_eq!(click(&mut ui, l.nic_plus), SettingsAction::None);
-        assert_eq!(ui.draft().nic_index, 7);
+        assert_eq!(ui.draft().nic_index, 31);
         click(&mut ui, l.nic_minus);
-        assert_eq!(ui.draft().nic_index, 6);
+        assert_eq!(ui.draft().nic_index, 30);
+        // 1 再减直接回 -1（自动），不经过 0。
+        ui.draft.nic_index = 1;
+        click(&mut ui, l.nic_minus);
+        assert_eq!(ui.draft().nic_index, -1);
+        // 已选的大编号（右键菜单选的）打开设置不被 sanitize 钳掉。
+        let mut s = Settings::default();
+        s.nic_index = 12;
+        assert_eq!(SettingsUi::new(&s).draft().nic_index, 12);
     }
 
     #[test]
@@ -1427,6 +1451,11 @@ mod tests {
         ui.on_drag(5.0, 5.0);
         ui.on_drag(l.save_btn.x + 4.0, l.save_btn.y + 4.0);
         assert!(matches!(ui.on_release(), SettingsAction::Save(_)));
+        // Save 不提前同步 base：写盘结果未知前仍 dirty，
+        // 失败后取消可按原 base 恢复预览；成功后 app 调 mark_saved。
+        assert!(ui.is_dirty());
+        assert_eq!(ui.base().cpu_name, Settings::default().cpu_name);
+        ui.mark_saved();
         assert!(!ui.is_dirty());
         // 按下取消、拖开松手：不取消。
         assert_eq!(click(&mut ui, l.cancel_btn), SettingsAction::None);
@@ -1450,7 +1479,9 @@ mod tests {
             SettingsAction::Save(s) => assert_eq!(s.cpu_name, "X"),
             other => panic!("expected Save, got {other:?}"),
         }
-        assert!(!ui.is_dirty(), "保存后 base 同步");
+        assert!(ui.is_dirty(), "Save 后未 mark_saved 前 base 不变");
+        ui.mark_saved();
+        assert!(!ui.is_dirty(), "mark_saved 后 base 同步");
         // Tab 循环一整圈回到保存；中途 Enter 激活主题按钮。
         let start = ui.focus;
         for _ in 0..FOCUS_ORDER.len() {
@@ -1546,10 +1577,14 @@ mod tests {
         s.card_palette.colors.gpu = "#aabbcc".to_string();
         let ui = SettingsUi::new(&s);
         assert_eq!(ui.draft().zoom, 3.0);
-        assert_eq!(ui.draft().nic_index, 7);
+        assert_eq!(ui.draft().nic_index, 31);
         assert_eq!(ui.draft().card_palette.strength, 4.0);
         assert_eq!(ui.draft().card_palette.colors.cpu, "#3058FF");
         assert_eq!(ui.draft().card_palette.colors.gpu, "#AABBCC");
         assert!(!ui.is_dirty());
+        // sanitize 只钳 zoom 范围，不舍入改精度。
+        let mut s2 = Settings::default();
+        s2.zoom = 1.234567;
+        assert_eq!(SettingsUi::new(&s2).draft().zoom, 1.234567);
     }
 }

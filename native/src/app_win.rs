@@ -129,6 +129,44 @@ extern "system" {
     fn GlobalLock(mem: HANDLE) -> *mut c_void;
     fn GlobalUnlock(mem: HANDLE) -> i32;
     fn GlobalFree(mem: HANDLE) -> HANDLE;
+    fn OpenInputDesktop(flags: u32, inherit: i32, desired_access: u32) -> HANDLE;
+    fn CloseDesktop(desktop: HANDLE) -> i32;
+    fn GetUserObjectInformationW(
+        object: HANDLE,
+        index: i32,
+        info: *mut c_void,
+        length: u32,
+        needed: *mut u32,
+    ) -> i32;
+}
+
+/// 启动时会话是否已锁屏：输入桌面不是 "Default"（锁屏在 Winlogon 桌面）
+/// 或打不开输入桌面都按锁屏处理；查询本身失败则默认未锁（靠后续
+/// WM_WTSSESSION_CHANGE 纠正），避免误暂停轮询。
+fn session_locked_at_startup() -> bool {
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
+    const UOI_NAME: i32 = 2;
+    unsafe {
+        let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desktop.is_invalid() {
+            return true;
+        }
+        let mut buf = [0u16; 64];
+        let mut needed = 0u32;
+        let ok = GetUserObjectInformationW(
+            desktop,
+            UOI_NAME,
+            buf.as_mut_ptr() as *mut c_void,
+            (buf.len() * 2) as u32,
+            &mut needed,
+        );
+        CloseDesktop(desktop);
+        if ok == 0 {
+            return false;
+        }
+        let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        !String::from_utf16_lossy(&buf[..end]).eq_ignore_ascii_case("Default")
+    }
 }
 const NOTIFY_FOR_THIS_SESSION: u32 = 0;
 const EN_CHANGE: u32 = 0x0300;
@@ -180,9 +218,25 @@ fn is_critical_msg(msg: u32) -> bool {
             | WM_DPICHANGED
             | WM_QUERYENDSESSION
             | WM_ENDSESSION
+            | WM_DESTROY
     ) || msg == window::WM_APP_TRAY
         || (msg != 0 && msg == ACTIVATE_MSG.load(Ordering::SeqCst))
         || (msg != 0 && msg == TASKBAR_CREATED_MSG.load(Ordering::SeqCst))
+}
+
+/// 队列上限：模态期间轮询消息已同类合并，正常远达不到；超限优先丢
+/// 最旧的轮询类消息（回收 Box），保 WM_CLOSE/WM_DESTROY 等关键消息。
+const PENDING_CAP: usize = 64;
+
+fn is_coalescible_msg(msg: u32) -> bool {
+    matches!(msg, WM_APP_HARDWARE | WM_APP_WEATHER | WM_APP_SIDECAR)
+}
+
+/// 回收一条暂存消息持有的 Box（轮询类消息 lParam 为 Box<AppMsg>）。
+fn recycle_pending(pm: PendingMsg) {
+    if is_coalescible_msg(pm.msg) && pm.lparam != 0 {
+        drop(unsafe { Box::from_raw(pm.lparam as *mut AppMsg) });
+    }
 }
 
 fn queue_pending(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
@@ -191,15 +245,44 @@ fn queue_pending(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
     } else {
         None
     };
+    let new = PendingMsg {
+        hwnd: hwnd_isize(hwnd),
+        msg,
+        wparam: wparam.0,
+        lparam: lparam.0,
+        dpi_rect,
+    };
+    let mut dropped: Vec<PendingMsg> = Vec::new();
     PENDING.with(|q| {
-        q.borrow_mut().push_back(PendingMsg {
-            hwnd: hwnd_isize(hwnd),
-            msg,
-            wparam: wparam.0,
-            lparam: lparam.0,
-            dpi_rect,
-        })
+        let mut q = q.borrow_mut();
+        // 同类合并：轮询结果只留最新，旧 Box 回收（模态久开不积压过期帧）。
+        if is_coalescible_msg(msg) {
+            let mut i = 0;
+            while i < q.len() {
+                if q[i].msg == msg {
+                    dropped.push(q.remove(i).unwrap());
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if q.len() >= PENDING_CAP {
+            // 超限：先丢最旧的轮询类；没有可丢的且新消息本身是轮询类
+            // 则丢新消息；否则丢最旧一条（极端情况保新不保旧）。
+            if let Some(pos) = q.iter().position(|pm| is_coalescible_msg(pm.msg)) {
+                dropped.push(q.remove(pos).unwrap());
+            } else if is_coalescible_msg(msg) {
+                dropped.push(new);
+                return;
+            } else if let Some(old) = q.pop_front() {
+                dropped.push(old);
+            }
+        }
+        q.push_back(new);
     });
+    for pm in dropped {
+        recycle_pending(pm);
+    }
 }
 
 /// 重放暂存消息（借用已释放时调用；DRAINING 防递归，逐条弹出保证 Box 只回收一次）。
@@ -211,6 +294,14 @@ fn drain_pending() {
     if app_busy() {
         return;
     }
+    // RAII 复位 DRAINING：重放中 panic 也不会把标志卡在 true
+    // （否则 pending 队列从此再不重放）。
+    struct DrainGuard;
+    impl Drop for DrainGuard {
+        fn drop(&mut self) {
+            DRAINING.with(|d| *d.borrow_mut() = false);
+        }
+    }
     let already = DRAINING.with(|d| {
         let mut d = d.borrow_mut();
         let was = *d;
@@ -218,6 +309,22 @@ fn drain_pending() {
         was
     });
     if already {
+        return;
+    }
+    let _guard = DrainGuard;
+    // 退出清理已开始：暂存消息只回收 Box、不再重放（避免 shutdown 后
+    // 又处理硬件/关闭消息把流程搅乱）。
+    let shutting_down = APP.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|app| app.shutting_down))
+            .unwrap_or(false)
+    });
+    if shutting_down {
+        let msgs: Vec<PendingMsg> = PENDING.with(|q| q.borrow_mut().drain(..).collect());
+        for pm in msgs {
+            recycle_pending(pm);
+        }
         return;
     }
     loop {
@@ -238,16 +345,13 @@ fn drain_pending() {
             }
         }
     }
-    DRAINING.with(|d| *d.borrow_mut() = false);
 }
 
 /// 退出时丢弃未重放消息，回收其中 Box 防泄漏。
 fn discard_pending() {
     let msgs: Vec<PendingMsg> = PENDING.with(|q| q.borrow_mut().drain(..).collect());
     for pm in msgs {
-        if matches!(pm.msg, WM_APP_HARDWARE | WM_APP_WEATHER | WM_APP_SIDECAR) && pm.lparam != 0 {
-            drop(unsafe { Box::from_raw(pm.lparam as *mut AppMsg) });
-        }
+        recycle_pending(pm);
     }
 }
 
@@ -326,6 +430,21 @@ fn rect_w(rc: &RECT) -> i32 {
 }
 fn rect_h(rc: &RECT) -> i32 {
     rc.bottom - rc.top
+}
+
+/// 读 EDIT 文本：先 GetWindowTextLengthW 按实际长度分配
+/// （固定 512 缓冲会截断长文本、回填比对永远不等）。
+fn read_edit_text(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if copied <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..copied as usize])
 }
 
 fn cursor_pos() -> POINT {
@@ -468,6 +587,8 @@ struct DragState {
     active: bool,
     /// 本次拖动中刚从主窗分离（Esc 时直接收回主面板）。
     detached_in_drag: bool,
+    /// 按下时缓存的显示器列表（拖动中吸附用，避免每帧枚举显示器）。
+    monitors: Vec<window::MonitorInfo>,
 }
 
 struct App {
@@ -486,6 +607,13 @@ struct App {
     locked: bool,
     /// 退出清理防重入（主窗 WM_DESTROY 与菜单/托盘退出共用路径）。
     shutting_down: bool,
+    /// WM_ENDSESSION 快速清理已跑过（独立于 shutting_down：之后真正的
+    /// shutdown 仍须走完销毁窗口 + PostQuit，不能被防重入挡掉）。
+    end_session_done: bool,
+    /// 滚轮 delta 累积余数（精密触控板小步 delta 按 120 折算一步）。
+    wheel_remainder: i32,
+    /// paint 失败日志限频：(错误键, 上次记录时刻)，同类 10 秒一条。
+    last_paint_fail: Option<(String, Instant)>,
     quit_posted: bool,
     /// 主窗已完成首次显示（定时器兜底只补这一次，不与用户隐藏打架）。
     main_shown_once: bool,
@@ -690,8 +818,11 @@ fn startup() -> Result<(), String> {
         poll_thread: None,
         tray: None,
         drag: None,
-        locked: false,
+        locked: session_locked_at_startup(),
         shutting_down: false,
+        end_session_done: false,
+        wheel_remainder: 0,
+        last_paint_fail: None,
         quit_posted: false,
         main_shown_once: false,
         pending_activate: false,
@@ -714,9 +845,25 @@ fn startup() -> Result<(), String> {
         MAIN_BASE_VERTICAL
     };
     let scale_guess = monitors.first().map(|m| m.scale).unwrap_or(1.0);
-    let size = logical_to_physical(base, zoom, scale_guess);
-    let pos = config::read_window_state()
-        .and_then(|ws| window::resolve_main_position(&ws, &monitors))
+    let saved_window = config::read_window_state();
+    // 尺寸恢复：存档有物理宽高则用它（clamp 到合理范围与工作区），
+    // 旧存档无尺寸（0）回布局基准 × zoom × DPI。
+    let saved_size = saved_window.as_ref().and_then(|ws| {
+        if ws.width > 0 && ws.height > 0 {
+            let max_w = monitors.iter().map(|m| m.work.2).max().unwrap_or(4000);
+            let max_h = monitors.iter().map(|m| m.work.3).max().unwrap_or(4000);
+            Some((
+                (ws.width as i32).clamp(50, max_w.max(50)),
+                (ws.height as i32).clamp(50, max_h.max(50)),
+            ))
+        } else {
+            None
+        }
+    });
+    let size = saved_size.unwrap_or_else(|| logical_to_physical(base, zoom, scale_guess));
+    let pos = saved_window
+        .as_ref()
+        .and_then(|ws| window::resolve_main_position(ws, &monitors))
         .unwrap_or_else(|| {
             monitors
                 .first()
@@ -736,8 +883,13 @@ fn startup() -> Result<(), String> {
         WinKind::Main,
     )?;
     app.main_hwnd = main_hwnd;
-    // 按实际 DPI 校正尺寸（跨屏恢复时 scale_guess 可能不准）。
-    let actual = logical_to_physical(base, zoom, dpi_scale(main_hwnd));
+    // 按实际 DPI 校正尺寸（跨屏恢复时 scale_guess 可能不准）；
+    // 存档物理尺寸已是实测值，不再按 DPI 重算覆盖用户尺寸。
+    let actual = if saved_size.is_some() {
+        size
+    } else {
+        logical_to_physical(base, zoom, dpi_scale(main_hwnd))
+    };
     if actual != size {
         set_window_pos(
             main_hwnd,
@@ -770,11 +922,12 @@ fn startup() -> Result<(), String> {
         app.sidecar.start();
         app.sidecar.set_notify_hwnd(hwnd_isize(app.main_hwnd));
         let poll = Arc::clone(&app.poll);
-        app.poll_thread = Some(spawn_poller(hwnd_isize(app.main_hwnd), poll));
+        app.poll_thread = spawn_poller(hwnd_isize(app.main_hwnd), poll);
         app.sync_weather_target();
 
-        // 恢复独立卡片窗口（失败的记录保留，下次启动再试；旧版是删除，
-        // 原生版保守保留，TODO(实机) 对照验收清单再定）。
+        // 恢复独立卡片窗口：失败的移出 detached 回主面板（不能让卡片
+        // 既不在主面板又没有独立窗口）；持久化记录保留，下次启动再试，
+        // 手动分离时也会复用其位置/尺寸。
         let detached: Vec<CardKind> = app
             .state
             .detached
@@ -784,6 +937,8 @@ fn startup() -> Result<(), String> {
         for kind in detached {
             if let Err(e) = app.open_card_window(kind, None) {
                 log_line(&format!("restore card {} failed: {e}", kind.id()));
+                app.state.detached.retain(|id| id != kind.id());
+                invalidate(app.main_hwnd);
             }
         }
         app.sync_attached_cards(false);
@@ -794,7 +949,9 @@ fn startup() -> Result<(), String> {
             Err(e) => log_line(&format!("tray init failed: {e}")),
         }
         unsafe {
-            SetTimer(Some(app.main_hwnd), TIMER_ID, TIMER_INTERVAL_MS, None);
+            if SetTimer(Some(app.main_hwnd), TIMER_ID, TIMER_INTERVAL_MS, None) == 0 {
+                log_line(&format!("SetTimer failed: {:?}", GetLastError()));
+            }
             if WTSRegisterSessionNotification(app.main_hwnd, NOTIFY_FOR_THIS_SESSION) == 0 {
                 log_line(&format!(
                     "WTSRegisterSessionNotification failed: {:?}",
@@ -871,7 +1028,17 @@ impl App {
                     self.drop_renderer(kind);
                 }
                 Err(e) => {
-                    log_line(&format!("paint {kind:?} failed: {e}"));
+                    // 限频：同类失败 10 秒只记一条（设备丢失重建失败时
+                    // 每帧刷日志会把 log 文件打爆）。
+                    let key = format!("{kind:?}:{e}");
+                    let now = Instant::now();
+                    let due = self.last_paint_fail.as_ref().map_or(true, |(k, at)| {
+                        *k != key || now.duration_since(*at).as_secs() >= 10
+                    });
+                    if due {
+                        log_line(&format!("paint {kind:?} failed: {e}"));
+                        self.last_paint_fail = Some((key, now));
+                    }
                     return;
                 }
             }
@@ -1057,7 +1224,8 @@ impl App {
 
     /// 分离：把主窗内卡片变成独立窗口（在光标处建窗），返回卡片窗句柄。
     fn detach_card(&mut self, kind: CardKind, card_rect_logical: RectF) -> Option<HWND> {
-        if !self.state.is_detached(kind) {
+        let was_detached = self.state.is_detached(kind);
+        if !was_detached {
             self.state.detached.push(kind.id().to_string());
         }
         // 卡片在主窗内的物理矩形 -> 独立窗口初始矩形（保持视觉位置/尺寸）。
@@ -1079,6 +1247,8 @@ impl App {
             right: left + size.0,
             bottom: top + size.1,
         };
+        // 建窗失败要恢复原记录（既有 widget 记录不能因一次失败被删）。
+        let prev_entry = self.widget_states.get(kind.id()).cloned();
         let entry = self
             .widget_states
             .entry(kind.id().to_string())
@@ -1096,8 +1266,17 @@ impl App {
             }
             Err(e) => {
                 log_line(&format!("detach {} failed: {e}", kind.id()));
-                self.state.detached.retain(|id| id != kind.id());
-                self.widget_states.remove(kind.id());
+                if !was_detached {
+                    self.state.detached.retain(|id| id != kind.id());
+                }
+                match prev_entry {
+                    Some(prev) => {
+                        self.widget_states.insert(kind.id().to_string(), prev);
+                    }
+                    None => {
+                        self.widget_states.remove(kind.id());
+                    }
+                }
                 None
             }
         }
@@ -1248,12 +1427,8 @@ impl App {
         if self.main_hwnd.is_invalid() {
             return;
         }
-        // 最小化时用 rcNormalPosition，不写 -32000。
-        let rc = normal_rect(self.main_hwnd);
-        let (name, ox, oy) = monitor_name_offset((rc.left, rc.top), (rect_w(&rc), rect_h(&rc)));
-        // 只记脏，实际写盘走 flush_saves（节流）；最终值以 flush 时窗口
-        // 实际位置为准，故这里不缓存 WindowState 本体。
-        let _ = (name, ox, oy);
+        // 只记脏，实际写盘走 flush_saves（节流）并以当时窗口实际
+        // 位置/尺寸为准；这里不做会被丢弃的显示器枚举计算（拖动每帧调用）。
         self.main_state_dirty = true;
     }
 
@@ -1281,6 +1456,21 @@ impl App {
         entry.monitor_name = name;
         entry.offset_x = ox;
         entry.offset_y = oy;
+        // 贴附卡片手动缩放/移位后同步重算贴附比例，否则下一次
+        // sync_attached_cards 会按旧比例把手动调整还原掉。
+        if entry.attached_to_main
+            && !self.main_hwnd.is_invalid()
+            && !unsafe { IsIconic(self.main_hwnd) }.as_bool()
+        {
+            let main_rc = normal_rect(self.main_hwnd);
+            let (mw, mh) = (rect_w(&main_rc).max(1), rect_h(&main_rc).max(1));
+            entry.attached_offset_y = rc.top - main_rc.top;
+            entry.attached_offset_y_ratio =
+                Some(f64::from(entry.attached_offset_y) / f64::from(mh));
+            entry.attached_width_ratio = Some(f64::from(rect_w(&rc)) / f64::from(mw));
+            entry.attached_height_ratio = Some(f64::from(rect_h(&rc)) / f64::from(mh));
+            entry.attached_main_height = Some(mh as u32);
+        }
         self.widget_state_dirty = true;
     }
 
@@ -1294,6 +1484,8 @@ impl App {
             let ws = WindowState {
                 x: rc.left,
                 y: rc.top,
+                width: rect_w(&rc).max(1) as u32,
+                height: rect_h(&rc).max(1) as u32,
                 monitor_name: name,
                 offset_x: ox,
                 offset_y: oy,
@@ -1388,17 +1580,21 @@ impl App {
 
     /// 显示主窗（托盘/激活/菜单共用）：完全屏外先拉回。
     fn show_main(&mut self) {
-        self.ensure_partially_visible(self.main_hwnd);
+        // 先恢复最小化/显示，再弱限位（最小化时矩形是 -32000，
+        // ensure_partially_visible 会直接跳过、拉不回屏外窗口）。
         show_and_focus(self.main_hwnd);
+        self.ensure_partially_visible(self.main_hwnd);
         self.recompute_pause();
     }
 
     /// WM_ENDSESSION 快速清理：落盘 + 停轮询 + sidecar shutdown（不销毁窗口）。
     fn end_session(&mut self) {
-        if self.shutting_down {
+        if self.shutting_down || self.end_session_done {
             return;
         }
-        self.shutting_down = true;
+        // 独立标志：不占 shutting_down，之后 shutdown() 仍能走完
+        // 销毁窗口 + PostQuit（否则进程赖着不退）。
+        self.end_session_done = true;
         let kinds: Vec<CardKind> = self.cards.iter().map(|c| c.kind).collect();
         for kind in kinds {
             self.record_card_state(kind);
@@ -1434,21 +1630,22 @@ impl App {
         }
         self.tray = None;
 
-        // 保存最终状态（记录全部卡片与主窗后强制落盘）。
-        let kinds: Vec<CardKind> = self.cards.iter().map(|c| c.kind).collect();
-        for kind in kinds {
-            self.record_card_state(kind);
-        }
-        self.record_main_state();
-        self.flush_saves(true);
+        if !self.end_session_done {
+            // 保存最终状态（记录全部卡片与主窗后强制落盘）。
+            let kinds: Vec<CardKind> = self.cards.iter().map(|c| c.kind).collect();
+            for kind in kinds {
+                self.record_card_state(kind);
+            }
+            self.record_main_state();
+            self.flush_saves(true);
 
-        self.poll.stop();
-        if let Some(handle) = self.poll_thread.take() {
-            // 轮询线程最坏卡在一次 HTTP 请求里；不无限等，detach 由进程退出回收。
-            // TODO(实机): 确认 ureq 超时上限后决定是否 join。
-            drop(handle);
+            self.poll.stop();
+            if let Some(handle) = self.poll_thread.take() {
+                // 轮询线程最坏卡在一次 HTTP 请求里；不无限等，detach 由进程退出回收。
+                drop(handle);
+            }
+            self.sidecar.shutdown();
         }
-        self.sidecar.shutdown();
 
         if !self.main_hwnd.is_invalid() {
             unsafe {
@@ -1577,10 +1774,12 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
         WM_ERASEBKGND => Some(LRESULT(1)), // DComp 透明：禁止 GDI 擦背景闪烁
         WM_NCCALCSIZE => {
             // 无边框：客户区 = 窗口区（WS_THICKFRAME 的边框不占客户区）。
-            if wparam.0 != 0 {
-                Some(LRESULT(0))
-            } else {
+            // wparam TRUE/FALSE 都返回 0（FALSE 时 lParam 是 RECT，
+            // 返回 0 表示客户区即该矩形）；设置窗有标题栏走默认处理。
+            if kind == WinKind::Settings {
                 None
+            } else {
+                Some(LRESULT(0))
             }
         }
         WM_NCHITTEST => Some(LRESULT(hit_test(kind, hwnd, lparam))),
@@ -1788,6 +1987,20 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
                 if app.drag.is_some() {
                     app.finish_drag(false);
                 }
+                // 设置窗滑杆拖动中丢捕获：清 mouse_down 并走 on_release
+                // 结算（mouse_down 已被正常抬起清掉时不重复触发）。
+                if kind == WinKind::Settings {
+                    let action = match app.settings_win.as_mut() {
+                        Some(sw) if sw.mouse_down => {
+                            sw.mouse_down = false;
+                            Some(sw.ui.on_release())
+                        }
+                        _ => None,
+                    };
+                    if let Some(action) = action {
+                        app.handle_settings_action(action);
+                    }
+                }
             });
             Some(LRESULT(0))
         }
@@ -1890,24 +2103,29 @@ fn hit_test(kind: WinKind, hwnd: HWND, lparam: LPARAM) -> isize {
 
 impl App {
     fn on_app_msg(&mut self, msg: AppMsg) {
+        let is_hdd_refresh = matches!(msg, AppMsg::HddRefresh(_));
         match msg {
             AppMsg::Hardware(result) | AppMsg::HddRefresh(result) => match result {
                 Ok(snapshot) => {
-                    // 历史曲线量程（cards.rs 约定）：CPU 功耗 W / GPU 功耗 W / 内存占用 %。
-                    let cpu = snapshot.f64_or("PCPUPKG", 0.0) as f32;
-                    let gpu = snapshot.f64_or("PGPU1", 0.0) as f32;
-                    let used = snapshot.f64_or("SUSEDMEM", 0.0);
-                    let free = snapshot.f64_or("SFREEMEM", 0.0);
-                    let mem = if used + free > 0.0 {
-                        (used / (used + free) * 100.0) as f32
-                    } else {
-                        0.0
-                    };
-                    self.state.history.push(
-                        cpu.clamp(0.0, 500.0),
-                        gpu.clamp(0.0, 600.0),
-                        mem.clamp(0.0, 100.0),
-                    );
+                    // 历史样本只由常规轮询产生；HDD 手动刷新是额外快照，
+                    // push 会在曲线上插入不等距样本。
+                    if !is_hdd_refresh {
+                        // 历史曲线量程（cards.rs 约定）：CPU 功耗 W / GPU 功耗 W / 内存占用 %。
+                        let cpu = snapshot.f64_or("PCPUPKG", 0.0) as f32;
+                        let gpu = snapshot.f64_or("PGPU1", 0.0) as f32;
+                        let used = snapshot.f64_or("SUSEDMEM", 0.0);
+                        let free = snapshot.f64_or("SFREEMEM", 0.0);
+                        let mem = if used + free > 0.0 {
+                            (used / (used + free) * 100.0) as f32
+                        } else {
+                            0.0
+                        };
+                        self.state.history.push(
+                            cpu.clamp(0.0, 500.0),
+                            gpu.clamp(0.0, 600.0),
+                            mem.clamp(0.0, 100.0),
+                        );
+                    }
                     // 网卡自动选择（只做一次）：未选且存在 SNIC1NAME 时选 0 落盘。
                     if !self.nic_auto_done {
                         if self.state.settings.nic_index >= 0 {
@@ -1974,7 +2192,7 @@ impl App {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出"));
         }
-        let cmd = self.track_menu(menu);
+        let cmd = self.track_menu(menu, self.main_hwnd);
         log_line(&format!("[HWDash] tray menu returned cmd={cmd}"));
         unsafe {
             let _ = DestroyMenu(menu);
@@ -1985,7 +2203,7 @@ impl App {
     }
 
     /// 主窗/卡片窗右键菜单：设置、布局、主题、网卡、显示/隐藏、退出。
-    fn show_context_menu(&mut self, _hwnd: HWND) {
+    fn show_context_menu(&mut self, hwnd: HWND) {
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return;
         };
@@ -2014,6 +2232,9 @@ impl App {
             }
 
             // 网卡子菜单：从硬件数据 SNIC{i}NAME 动态生成 + 自动。
+            // 勾选与 cards::effective_nic 对齐：nic_index>=0 但所选不存在
+            // （含自动选择落盘的 0）时实际显示第一个可用网卡（通常 1 号），
+            // 菜单就勾那一个，而不是谁都不勾。
             if let Ok(sub) = CreatePopupMenu() {
                 let auto_flags = if settings.nic_index < 0 {
                     MF_STRING | MF_CHECKED
@@ -2021,8 +2242,18 @@ impl App {
                     MF_STRING
                 };
                 let _ = AppendMenuW(sub, auto_flags, CMD_NIC_BASE, w!("自动"));
-                for (index, name) in self.available_nics() {
-                    let flags = if settings.nic_index == index {
+                let nics = self.available_nics();
+                let effective = if settings.nic_index >= 0 {
+                    if nics.iter().any(|(i, _)| *i == settings.nic_index) {
+                        Some(settings.nic_index)
+                    } else {
+                        nics.first().map(|(i, _)| *i)
+                    }
+                } else {
+                    None
+                };
+                for (index, name) in nics {
+                    let flags = if effective == Some(index) {
                         MF_STRING | MF_CHECKED
                     } else {
                         MF_STRING
@@ -2053,7 +2284,7 @@ impl App {
             let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_VISIBLE, toggle_label);
             let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出"));
         }
-        let cmd = self.track_menu(menu);
+        let cmd = self.track_menu(menu, hwnd);
         unsafe {
             let _ = DestroyMenu(menu);
         }
@@ -2065,11 +2296,36 @@ impl App {
     /// 在光标处弹出菜单并返回选中命令 id（0 = 未选）。
     /// 注意：TrackPopupMenu 模态期间 APP 被借用，WM_PAINT 等重入消息会被
     /// with_app 跳过，菜单关闭后统一重绘。
-    fn track_menu(&mut self, menu: HMENU) -> usize {
+    fn track_menu(&mut self, menu: HMENU, preferred_owner: HWND) -> usize {
+        // 菜单 owner 必须是可见窗口：隐藏窗口作 owner 时菜单可能不
+        // 自动关闭/点选不返回（托盘菜单主窗隐藏时最常见）。优先用调用方
+        // 窗口（卡片菜单传卡片 hwnd），其次可见主窗/可见卡片；全都隐藏
+        // 时临时 SW_SHOWNOACTIVATE 主窗作 owner，菜单后恢复隐藏——面板
+        // 只在菜单打开期间露面（不抢焦点），命令随后照常执行
+        // （显示窗口会再 show、退出走 shutdown 隐藏）。
+        let visible = |hwnd: HWND| {
+            !hwnd.is_invalid()
+                && unsafe { IsWindowVisible(hwnd) }.as_bool()
+                && !unsafe { IsIconic(hwnd) }.as_bool()
+        };
+        let mut restore_hidden = false;
+        let owner = if visible(preferred_owner) {
+            preferred_owner
+        } else if visible(self.main_hwnd) {
+            self.main_hwnd
+        } else if let Some(card) = self.cards.iter().find(|c| visible(c.hwnd)) {
+            card.hwnd
+        } else {
+            restore_hidden = true;
+            unsafe {
+                let _ = ShowWindow(self.main_hwnd, SW_SHOWNOACTIVATE);
+            }
+            self.main_hwnd
+        };
         let pt = cursor_pos();
         unsafe {
-            // 托盘菜单规范：弹出前把主窗设前台，否则菜单不自动关闭。
-            let _ = SetForegroundWindow(self.main_hwnd);
+            // 托盘菜单规范：弹出前把 owner 设前台，否则菜单不自动关闭。
+            let _ = SetForegroundWindow(owner);
         }
         let cmd = unsafe {
             TrackPopupMenu(
@@ -2078,12 +2334,18 @@ impl App {
                 pt.x,
                 pt.y,
                 None,
-                self.main_hwnd,
+                owner,
                 None,
             )
         };
         // 托盘菜单规范：TrackPopupMenu 后投 WM_NULL 促使菜单真正关闭。
-        let _ = unsafe { PostMessageW(Some(self.main_hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
+        let _ = unsafe { PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0)) };
+        if restore_hidden {
+            unsafe {
+                let _ = ShowWindow(self.main_hwnd, SW_HIDE);
+            }
+            self.recompute_pause();
+        }
         // 菜单关闭后补一帧（模态期间重绘被跳过；关键消息已入 pending 队列，
         // 在最外层 with_app 释放借用后重放）。
         self.invalidate_monitors();
@@ -2161,7 +2423,10 @@ impl App {
     /// 尺寸：仅 layout 变化才重置基准尺寸；zoom 变化按当前画布换算。
     fn apply_settings(&mut self, incoming: Settings, base: Settings) -> bool {
         let prev_layout = self.state.settings.layout.clone();
-        let prev_zoom = self.main_zoom();
+        // prev 必须按落盘前实际 settings 的 zoom 算：main_zoom() 走
+        // effective（草稿预览）值，预览已改 zoom 时 prev_canvas 会算错，
+        // 保存后窗口尺寸跳变。
+        let prev_zoom = self.state.settings.zoom_clamped();
         let prev_canvas = if self.main_hwnd.is_invalid() {
             None
         } else {
@@ -2181,11 +2446,14 @@ impl App {
         self.sync_weather_target();
         if layout_changed {
             self.resize_main_to_layout();
-        } else if (self.main_zoom() - prev_zoom).abs() > f32::EPSILON {
+        } else if (self.state.settings.zoom_clamped() - prev_zoom).abs() > f32::EPSILON {
             if let Some(canvas) = prev_canvas {
                 if !self.main_hwnd.is_invalid() && !unsafe { IsIconic(self.main_hwnd) }.as_bool() {
-                    let size =
-                        logical_to_physical(canvas, self.main_zoom(), dpi_scale(self.main_hwnd));
+                    let size = logical_to_physical(
+                        canvas,
+                        self.state.settings.zoom_clamped(),
+                        dpi_scale(self.main_hwnd),
+                    );
                     let rc = normal_rect(self.main_hwnd);
                     let pos = window::clamp_to_work((rc.left, rc.top), size, &window::monitors());
                     set_window_pos(
@@ -2207,8 +2475,8 @@ impl App {
 
     /// 按当前布局基准 × zoom × DPI 重设主窗尺寸（位置不变并限位到工作区）。
     fn resize_main_to_layout(&mut self) {
-        if self.main_hwnd.is_invalid() {
-            return;
+        if self.main_hwnd.is_invalid() || unsafe { IsIconic(self.main_hwnd) }.as_bool() {
+            return; // 最小化时不重设尺寸（恢复时按 rcNormalPosition 保持）
         }
         let horizontal = self.state.settings.is_horizontal();
         let base = if horizontal {
@@ -2287,6 +2555,7 @@ impl App {
                     grab_dy: pt.y - rc.top,
                     active: false,
                     detached_in_drag: false,
+                    monitors: window::monitors(),
                 });
                 unsafe {
                     SetCapture(hwnd);
@@ -2387,16 +2656,20 @@ impl App {
         let snapped = if is_main || attached {
             desired
         } else {
-            let mut candidates: Vec<(i32, i32, i32, i32)> =
-                window::monitors().iter().map(|m| m.rect).collect();
+            // 显示器只给内侧候选（工作区），卡片四候选，并加入主窗矩形。
+            let monitors: Vec<(i32, i32, i32, i32)> =
+                drag.monitors.iter().map(|m| m.work).collect();
+            let mut cards: Vec<(i32, i32, i32, i32)> = Vec::new();
+            let mr = window_rect(self.main_hwnd);
+            cards.push((mr.left, mr.top, rect_w(&mr), rect_h(&mr)));
             for card in &self.cards {
                 if card.hwnd != target_hwnd {
                     let r = window_rect(card.hwnd);
-                    candidates.push((r.left, r.top, rect_w(&r), rect_h(&r)));
+                    cards.push((r.left, r.top, rect_w(&r), rect_h(&r)));
                 }
             }
             let threshold = (SNAP_THRESHOLD_LOGICAL * dpi_scale(target_hwnd)).round() as i32;
-            window::snap_position(desired, size, &candidates, threshold)
+            window::snap_position_typed(desired, size, &monitors, &cards, threshold)
         };
         set_window_pos(
             target_hwnd,
@@ -2414,6 +2687,25 @@ impl App {
         }
     }
 
+    /// 只释放属于本应用窗口（主窗/卡片/设置/EDIT）的鼠标捕获：
+    /// 捕获已被系统转给别的窗口时不能替别人 ReleaseCapture。
+    fn release_own_capture(&self) {
+        let capture = unsafe { GetCapture() };
+        if capture.is_invalid() {
+            return;
+        }
+        let own = capture == self.main_hwnd
+            || self.cards.iter().any(|c| c.hwnd == capture)
+            || self.settings_win.as_ref().map_or(false, |sw| {
+                sw.hwnd == capture || sw.edits.iter().any(|e| e.hwnd == capture)
+            });
+        if own {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
     fn on_lbutton_up(&mut self, kind: WinKind, _hwnd: HWND) {
         if kind == WinKind::Settings {
             // Save/Cancel 在抬起时才执行（拖开松手放弃），动作必须处理。
@@ -2423,9 +2715,7 @@ impl App {
             } else {
                 SettingsAction::None
             };
-            unsafe {
-                let _ = ReleaseCapture();
-            }
+            self.release_own_capture();
             self.handle_settings_action(action);
             return;
         }
@@ -2439,11 +2729,7 @@ impl App {
         let Some(drag) = self.drag.take() else {
             return;
         };
-        unsafe {
-            if !GetCapture().is_invalid() {
-                let _ = ReleaseCapture();
-            }
-        }
+        self.release_own_capture();
         if !drag.active {
             return; // 普通点击，无事发生
         }
@@ -2527,7 +2813,15 @@ impl App {
         if delta == 0 {
             return;
         }
-        let step = if delta > 0 { 0.05 } else { -0.05 };
+        // delta 累积按 120（一格）折算步进：精密触控板的小 delta
+        // 不再一格跳满步，普通滚轮一格正好一步。
+        self.wheel_remainder += delta;
+        let steps = self.wheel_remainder / 120;
+        if steps == 0 {
+            return;
+        }
+        self.wheel_remainder -= steps * 120;
+        let step = 0.05 * steps as f32;
         match kind {
             WinKind::Main => {
                 // 主窗 zoom 0.3–3.0 步进 0.05，按画布尺寸×新 zoom 调窗口。
@@ -2648,13 +2942,7 @@ impl App {
         let Some(field) = field else {
             return;
         };
-        let mut buf = [0u16; 512];
-        let len = unsafe { GetWindowTextW(edit_hwnd, &mut buf) };
-        let text = if len > 0 {
-            String::from_utf16_lossy(&buf[..len as usize])
-        } else {
-            String::new()
-        };
+        let text = read_edit_text(edit_hwnd);
         let action = self
             .settings_win
             .as_mut()
@@ -2882,13 +3170,7 @@ impl App {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             if edit_hwnd != focus {
-                let mut buf = [0u16; 512];
-                let len = unsafe { GetWindowTextW(edit_hwnd, &mut buf) };
-                let current = if len > 0 {
-                    String::from_utf16_lossy(&buf[..len as usize])
-                } else {
-                    String::new()
-                };
+                let current = read_edit_text(edit_hwnd);
                 if current != *value {
                     if let Some(sw) = self.settings_win.as_mut() {
                         sw.suppress_edit = true;
@@ -2914,6 +3196,9 @@ impl App {
             .map(|sw| sw.ui.base().clone())
             .unwrap_or_else(|| self.last_saved_settings.clone());
         if self.apply_settings(draft.clone(), base) {
+            if let Some(sw) = self.settings_win.as_mut() {
+                sw.ui.mark_saved();
+            }
             self.state.draft = None;
             self.close_settings(true);
         } else {

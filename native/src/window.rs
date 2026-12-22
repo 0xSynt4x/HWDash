@@ -114,41 +114,63 @@ fn nearest_snap(value: i64, candidates: impl Iterator<Item = i64>, threshold: i6
     best.map_or(value, |(_, cand)| cand)
 }
 
-/// 吸附：pos 为窗口左上角物理坐标，size 为窗口物理尺寸，
-/// candidates 为候选矩形（显示器全矩形 + 其他卡片窗），threshold 物理像素。
+/// 吸附：pos 为窗口左上角物理坐标，size 为窗口物理尺寸，threshold 物理像素。
 /// 返回吸附后的左上角（与旧版规则一致：见 analysis-rust §3.4）。
+/// x/y 两轴独立判定，距离 ≤ threshold 吸到最近候选。
 ///
-/// x/y 两轴独立判定，距离 ≤ threshold 吸到最近候选。每个候选矩形给出
-/// 四个 x 候选（左-宽、左、右-宽、右）与四个 y 候选（上-高、上、下-高、下）：
-/// 对其他卡片窗这正是旧版规则（贴边/对齐）；对显示器全矩形，旧版只有
-/// 左/右-宽（上/下-高）两个，多出的外侧候选仅在窗口已探出屏外
-/// threshold 之内时才会触发。因签名把两类矩形合并传入，无法区分，
-/// 取四候选以保卡片贴边行为。
-pub fn snap_position(
+/// 显示器候选只给内侧（左/右-宽、上/下-高）：窗口探出屏外时不吸到
+/// 显示器外侧贴边（旧版行为）。卡片候选给四候选（左-宽、左、右-宽、右 /
+/// 上-高、上、下-高、下），即贴边与对齐。
+pub fn snap_position_typed(
     pos: (i32, i32),
     size: (i32, i32),
-    candidates: &[(i32, i32, i32, i32)],
+    monitors: &[(i32, i32, i32, i32)],
+    cards: &[(i32, i32, i32, i32)],
     threshold: i32,
 ) -> (i32, i32) {
     let threshold = i64::from(threshold.max(0));
     let (w, h) = (i64::from(size.0), i64::from(size.1));
     let x = nearest_snap(
         i64::from(pos.0),
-        candidates.iter().flat_map(|&(cx, _, cw, _)| {
-            let (cx, cw) = (i64::from(cx), i64::from(cw));
-            [cx - w, cx, cx + cw - w, cx + cw]
-        }),
+        monitors
+            .iter()
+            .flat_map(|&(cx, _, cw, _)| {
+                let (cx, cw) = (i64::from(cx), i64::from(cw));
+                [cx, cx + cw - w]
+            })
+            .chain(cards.iter().flat_map(|&(cx, _, cw, _)| {
+                let (cx, cw) = (i64::from(cx), i64::from(cw));
+                [cx - w, cx, cx + cw - w, cx + cw]
+            })),
         threshold,
     );
     let y = nearest_snap(
         i64::from(pos.1),
-        candidates.iter().flat_map(|&(_, cy, _, ch)| {
-            let (cy, ch) = (i64::from(cy), i64::from(ch));
-            [cy - h, cy, cy + ch - h, cy + ch]
-        }),
+        monitors
+            .iter()
+            .flat_map(|&(_, cy, _, ch)| {
+                let (cy, ch) = (i64::from(cy), i64::from(ch));
+                [cy, cy + ch - h]
+            })
+            .chain(cards.iter().flat_map(|&(_, cy, _, ch)| {
+                let (cy, ch) = (i64::from(cy), i64::from(ch));
+                [cy - h, cy, cy + ch - h, cy + ch]
+            })),
         threshold,
     );
     (x as i32, y as i32)
+}
+
+/// 兼容旧签名：全部候选按卡片四候选处理。
+/// 调用方应改用 snap_position_typed 把显示器与卡片分开传，
+/// 否则显示器外侧候选仍会触发。
+pub fn snap_position(
+    pos: (i32, i32),
+    size: (i32, i32),
+    candidates: &[(i32, i32, i32, i32)],
+    threshold: i32,
+) -> (i32, i32) {
+    snap_position_typed(pos, size, &[], candidates, threshold)
 }
 
 /// 矩形相交面积（无相交为 0）。坐标 (x, y, w, h)，内部用 i64 防溢出。
@@ -217,7 +239,10 @@ pub fn resolve_main_position(state: &WindowState, monitors: &[MonitorInfo]) -> O
     }
     if let Some(name) = &state.monitor_name {
         if let Some(m) = monitors.iter().find(|m| &m.name == name) {
-            return Some((m.rect.0 + state.offset_x, m.rect.1 + state.offset_y));
+            return Some((
+                m.rect.0.saturating_add(state.offset_x),
+                m.rect.1.saturating_add(state.offset_y),
+            ));
         }
     }
     let inside = monitors.iter().any(|m| {
@@ -239,7 +264,10 @@ pub fn resolve_widget_position(
     let first = monitors.first()?;
     if let Some(name) = &state.monitor_name {
         if let Some(m) = monitors.iter().find(|m| &m.name == name) {
-            return Some((m.rect.0 + state.offset_x, m.rect.1 + state.offset_y));
+            return Some((
+                m.rect.0.saturating_add(state.offset_x),
+                m.rect.1.saturating_add(state.offset_y),
+            ));
         }
     }
     let rect = (
@@ -251,7 +279,10 @@ pub fn resolve_widget_position(
     if monitors.iter().any(|m| overlap_area(rect, m.rect) > 0) {
         return Some((state.x, state.y));
     }
-    Some((first.rect.0 + 32, first.rect.1 + 32))
+    Some((
+        first.rect.0.saturating_add(32),
+        first.rect.1.saturating_add(32),
+    ))
 }
 
 /// 托盘图标（Windows）。菜单：显示窗口 / 退出；左键松开显示主窗；
@@ -426,6 +457,30 @@ mod tests {
     }
 
     #[test]
+    fn snap_typed_monitor_inner_only_card_four() {
+        let monitor = [(0, 0, 1920, 1080)];
+        // 窗口探出左屏外、距显示器外侧候选（-300）仅 8：不吸（内侧 only）。
+        assert_eq!(
+            snap_position_typed((-308, 500), (300, 400), &monitor, &[], 18),
+            (-308, 500)
+        );
+        // 同一矩形作为卡片候选：四候选含外侧贴边，吸到 -300。
+        assert_eq!(
+            snap_position_typed((-308, 500), (300, 400), &[], &monitor, 18),
+            (-300, 500)
+        );
+        // 显示器内侧照常吸：左缘与右-宽。
+        assert_eq!(
+            snap_position_typed((10, 8), (300, 400), &monitor, &[], 18),
+            (0, 0)
+        );
+        assert_eq!(
+            snap_position_typed((1610, 672), (300, 400), &monitor, &[], 18),
+            (1620, 680)
+        );
+    }
+
+    #[test]
     fn clamp_inside_and_offscreen() {
         let screens = screens();
         assert_eq!(clamp_to_work((100, 100), (300, 400), &screens), (100, 100));
@@ -469,6 +524,8 @@ mod tests {
         let state = WindowState {
             x: -1800,
             y: 100,
+            width: 0,
+            height: 0,
             monitor_name: Some(r"\\.\DISPLAY2".to_string()),
             offset_x: 120,
             offset_y: 100,
@@ -482,6 +539,8 @@ mod tests {
         let mut state = WindowState {
             x: -100,
             y: 50,
+            width: 0,
+            height: 0,
             monitor_name: Some(r"\\.\DISPLAY9".to_string()), // 已拔掉
             offset_x: 0,
             offset_y: 0,
@@ -540,6 +599,8 @@ mod tests {
         let state = WindowState {
             x: 0,
             y: 0,
+            width: 0,
+            height: 0,
             monitor_name: Some(r"\\.\DISPLAY1".to_string()),
             offset_x: 10,
             offset_y: 20,

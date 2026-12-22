@@ -310,11 +310,33 @@ mod imp {
                 comp.CreateTargetForHwnd(hwnd, false)
                     .map_err(|e| e.to_string())?
             };
-            let visual = unsafe { comp.CreateVisual().map_err(|e| e.to_string())? };
-            unsafe {
-                visual.SetContent(&swapchain).map_err(|e| e.to_string())?;
-                comp_target.SetRoot(&visual).map_err(|e| e.to_string())?;
-                comp.Commit().map_err(|e| e.to_string())?;
+            let visual = match unsafe { comp.CreateVisual() } {
+                Ok(visual) => visual,
+                Err(e) => {
+                    // 回退 WARP 前显式释放已建的 DComp target，
+                    // 否则同一 hwnd 再 CreateTargetForHwnd 可能失败。
+                    drop(comp_target);
+                    drop(comp);
+                    return Err(e.to_string());
+                }
+            };
+            let setup = unsafe {
+                visual
+                    .SetContent(&swapchain)
+                    .and_then(|()| comp_target.SetRoot(&visual))
+                    .and_then(|()| comp.Commit())
+            };
+            if let Err(e) = setup {
+                // 已挂根时先摘根并提交，再按 visual -> target -> device
+                // 顺序显式 drop，确保 WARP 整链重建时 hwnd 无残留 target。
+                unsafe {
+                    let _ = comp_target.SetRoot(None::<&IDCompositionVisual>);
+                    let _ = comp.Commit();
+                }
+                drop(visual);
+                drop(comp_target);
+                drop(comp);
+                return Err(e.to_string());
             }
 
             Ok(Self {
@@ -512,6 +534,11 @@ mod imp {
             let key = (q(color.r) << 24) | (q(color.g) << 16) | (q(color.b) << 8) | q(color.a);
             if let Some(b) = self.brushes.get(&key) {
                 return Some(b.clone());
+            }
+            // 缓存上限：颜色组合（主题/alpha 渐变）长期运行可能无限增长，
+            // 超 256 清空重建（当前帧画刷随即重新创建，成本可忽略）。
+            if self.brushes.len() > 256 {
+                self.brushes.clear();
             }
             // 画刷颜色用直通 alpha，Direct2D 内部做预乘。
             let brush = unsafe { self.ctx.CreateSolidColorBrush(&color_f(color), None) }.ok()?;

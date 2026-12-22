@@ -36,6 +36,7 @@ VIAddVersionKey "LegalCopyright" "0xSynt4x"
 !insertmacro MUI_LANGUAGE "English"
 
 Section "Install"
+  SetShellVarContext all
   SetOutPath "$INSTDIR"
   ; 升级前结束旧进程，避免 exe 被占用（配置已由应用节流落盘）
   nsExec::ExecToLog 'taskkill /IM HWDash.exe /F'
@@ -65,6 +66,7 @@ Section "Install"
 SectionEnd
 
 Section "Uninstall"
+  SetShellVarContext all
   nsExec::ExecToLog 'taskkill /IM HWDash.exe /F'
   nsExec::ExecToLog 'taskkill /IM hwdash-native.exe /F'
   nsExec::ExecToLog 'taskkill /IM hwdash-sidecar.exe /F'

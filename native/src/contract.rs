@@ -302,6 +302,11 @@ impl CardPaletteColors {
 pub struct WindowState {
     pub x: i32,
     pub y: i32,
+    /// 主窗物理宽高（原生版新增；旧存档无此字段回 0 = 用布局基准尺寸）。
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
     #[serde(default)]
     pub monitor_name: Option<String>,
     #[serde(default)]

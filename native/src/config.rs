@@ -10,12 +10,52 @@
 //! 三份文件都在 exe 同目录（便携模式，不写 AppData）。进程内用一把
 //! `FILE_LOCK` 串行化三份文件的读写；跨进程靠单实例保证（见 contracts.md）。
 
-use crate::contract::{Settings, WidgetStates, WindowState};
+use crate::contract::{Settings, WidgetState, WidgetStates, WindowState};
+use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+
+/// 配置文件大小上限：正常三份 JSON 都只有几 KB，超限视为损坏
+/// （备份后回默认），防止异常大文件把读盘/解析内存打爆。
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// settings 未知字段暂存（按路径）：contract::Settings 没有 flatten extra
+/// 字段（本线不能改 contract），读盘时把未知键按文件路径暂存，
+/// write_settings 时合并回写，升级/降级不丢新版字段。
+/// 三方合并只管已知字段，未知字段以磁盘当前值为准（write 内部重读刷新）。
+static SETTINGS_EXTRA_FIELDS: Mutex<
+    Option<HashMap<PathBuf, serde_json::Map<String, serde_json::Value>>>,
+> = Mutex::new(None);
+/// widget 记录未知字段暂存（按路径 → 卡片 id → 未知键），同上。
+static WIDGET_EXTRA_FIELDS: Mutex<
+    Option<HashMap<PathBuf, HashMap<String, serde_json::Map<String, serde_json::Value>>>>,
+> = Mutex::new(None);
+
+fn store_extra<T: Clone>(
+    store: &Mutex<Option<HashMap<PathBuf, T>>>,
+    path: &Path,
+    extra: T,
+    is_empty: bool,
+) {
+    if let Ok(mut guard) = store.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        if is_empty {
+            map.remove(path);
+        } else {
+            map.insert(path.to_path_buf(), extra);
+        }
+    }
+}
+
+fn load_extra<T: Clone>(store: &Mutex<Option<HashMap<PathBuf, T>>>, path: &Path) -> Option<T> {
+    store
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().and_then(|map| map.get(path).cloned()))
+}
 
 /// settings.json 存在但读不出来（权限/锁定等非 NotFound 错误）时置位：
 /// 此时内存里只有默认值，后续 write_settings 拒绝覆盖原文件，
@@ -181,6 +221,78 @@ fn backup_corrupt_file(path: &Path, original_bytes: &[u8]) {
     );
 }
 
+/// 带大小上限读配置文件。超限返回 TooLarge（调用方按损坏处理：
+/// 备份原件后回默认），不把超大文件整份读进内存。
+enum ConfigRead {
+    Bytes(Vec<u8>),
+    NotFound,
+    Unreadable(std::io::Error),
+    TooLarge(u64),
+}
+
+fn read_config_capped(path: &Path) -> ConfigRead {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() > MAX_CONFIG_BYTES => {
+            return ConfigRead::TooLarge(meta.len());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ConfigRead::NotFound,
+        Err(e) => return ConfigRead::Unreadable(e),
+    }
+    match fs::File::open(path) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            // take 上限+1：metadata 与读之间文件被换大也兜得住。
+            match file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes) {
+                Ok(_) if bytes.len() as u64 > MAX_CONFIG_BYTES => {
+                    ConfigRead::TooLarge(bytes.len() as u64)
+                }
+                Ok(_) => ConfigRead::Bytes(bytes),
+                Err(e) => ConfigRead::Unreadable(e),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfigRead::NotFound,
+        Err(e) => ConfigRead::Unreadable(e),
+    }
+}
+
+/// 超限文件的备份：流式 copy 到 .bak 候选名，不整份读进内存。
+fn backup_oversized_file(path: &Path) {
+    let Some(file_name) = path.file_name() else {
+        return;
+    };
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    for suffix in [".bak".to_string(), format!(".bak.{stamp}")] {
+        let mut name = file_name.to_os_string();
+        name.push(&suffix);
+        let candidate = parent.join(name);
+        if candidate.exists() {
+            continue;
+        }
+        match fs::copy(path, &candidate) {
+            Ok(_) => {
+                eprintln!(
+                    "[HWDash] Oversized file {} backed up to {}.",
+                    path.display(),
+                    candidate.display()
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!(
+                    "[HWDash] Failed to back up oversized {}: {e}",
+                    path.display()
+                );
+                return;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // settings.json
 // ---------------------------------------------------------------------------
@@ -195,15 +307,70 @@ fn read_settings_at(path: &Path) -> Settings {
     read_settings_at_flagged(path, &SETTINGS_UNREADABLE)
 }
 
+/// 逐字段容错解析 settings：单字段类型错误只回退该字段默认值，
+/// 其余字段照常生效，不再整份回默认。顶层不是 JSON 对象才算整份损坏。
+/// 未知字段单独返回，调用方暂存后在写盘时合并回写。
+fn parse_settings_tolerant(
+    bytes: &[u8],
+) -> Result<(Settings, serde_json::Map<String, serde_json::Value>), String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(strip_utf8_bom(bytes)).map_err(|e| e.to_string())?;
+    let serde_json::Value::Object(mut object) = value else {
+        return Err("settings.json top level is not a JSON object".to_string());
+    };
+    let mut settings = Settings::default();
+    macro_rules! field {
+        ($name:literal, $target:expr) => {
+            if let Some(raw) = object.remove($name) {
+                match serde_json::from_value(raw) {
+                    Ok(parsed) => $target = parsed,
+                    Err(e) => eprintln!(
+                        "[HWDash] settings.json field `{}` is invalid ({e}); using default.",
+                        $name
+                    ),
+                }
+            }
+        };
+    }
+    field!("theme", settings.theme);
+    field!("layout", settings.layout);
+    field!("zoom", settings.zoom);
+    field!("cpu_name", settings.cpu_name);
+    field!("gpu_name", settings.gpu_name);
+    field!("network_name", settings.network_name);
+    field!("nic_index", settings.nic_index);
+    field!("latitude", settings.latitude);
+    field!("longitude", settings.longitude);
+    field!("location_name", settings.location_name);
+    field!("weather_province", settings.weather_province);
+    field!("weather_city", settings.weather_city);
+    // card_palette 自身已是容错解析（From<Value>），任意类型都不会 Err。
+    field!("card_palette", settings.card_palette);
+    Ok((settings, object))
+}
+
 fn read_settings_at_flagged(path: &Path, unreadable: &AtomicBool) -> Settings {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    let bytes = match read_config_capped(path) {
+        ConfigRead::Bytes(bytes) => bytes,
+        ConfigRead::NotFound => {
             // 文件确实不存在：回默认、不建文件（与旧版一致），写盘不受限。
             unreadable.store(false, Ordering::SeqCst);
+            store_extra(&SETTINGS_EXTRA_FIELDS, path, Default::default(), true);
             return Settings::default();
         }
-        Err(e) => {
+        ConfigRead::TooLarge(len) => {
+            // 超限按损坏处理：备份原件后回默认，允许后续写盘覆盖。
+            unreadable.store(false, Ordering::SeqCst);
+            eprintln!(
+                "[HWDash] settings.json at {} is {len} bytes (limit {MAX_CONFIG_BYTES}); \
+                 treating as corrupt.",
+                path.display()
+            );
+            backup_oversized_file(path);
+            store_extra(&SETTINGS_EXTRA_FIELDS, path, Default::default(), true);
+            return Settings::default();
+        }
+        ConfigRead::Unreadable(e) => {
             // 权限/锁定等读错误：文件在但读不到，内存里只有默认值。
             // 标记不可读，后续 write_settings 拒绝覆盖，保住真实配置。
             unreadable.store(true, Ordering::SeqCst);
@@ -218,14 +385,19 @@ fn read_settings_at_flagged(path: &Path, unreadable: &AtomicBool) -> Settings {
     // 读到了字节（哪怕内容损坏）：不再是不可读状态，允许写盘
     // （损坏走备份后回默认、写合并结果的既有路径）。
     unreadable.store(false, Ordering::SeqCst);
-    match serde_json::from_slice::<Settings>(strip_utf8_bom(&bytes)) {
-        Ok(settings) => settings,
+    match parse_settings_tolerant(&bytes) {
+        Ok((settings, extra)) => {
+            let empty = extra.is_empty();
+            store_extra(&SETTINGS_EXTRA_FIELDS, path, extra, empty);
+            settings
+        }
         Err(e) => {
             eprintln!(
                 "[HWDash] settings.json parse error at {}: {e}. Falling back to defaults.",
                 path.display()
             );
             backup_corrupt_file(path, &bytes);
+            store_extra(&SETTINGS_EXTRA_FIELDS, path, Default::default(), true);
             Settings::default()
         }
     }
@@ -264,7 +436,17 @@ fn write_settings_at_flagged(
     }
     let mut merged = merge_settings(&disk, incoming, base);
     clamp_settings_f64(&mut merged);
-    atomic_write_json(path, &merged)?;
+    // 未知字段回写：以磁盘当前未知键为准（上方重读已刷新暂存），
+    // 已知字段不被未知键覆盖。
+    let mut value = serde_json::to_value(&merged).map_err(|e| e.to_string())?;
+    if let (Some(extra), serde_json::Value::Object(object)) =
+        (load_extra(&SETTINGS_EXTRA_FIELDS, path), &mut value)
+    {
+        for (key, val) in extra {
+            object.entry(key).or_insert(val);
+        }
+    }
+    atomic_write_json_locked(path, &value)?;
     Ok(merged)
 }
 
@@ -336,7 +518,17 @@ pub fn read_window_state() -> Option<WindowState> {
 }
 
 fn read_window_state_at(path: &Path) -> Option<WindowState> {
-    let bytes = fs::read(path).ok()?;
+    let bytes = match read_config_capped(path) {
+        ConfigRead::Bytes(bytes) => bytes,
+        ConfigRead::TooLarge(len) => {
+            eprintln!(
+                "[HWDash] window-state.json at {} is {len} bytes (limit {MAX_CONFIG_BYTES}); ignoring.",
+                path.display()
+            );
+            return None;
+        }
+        _ => return None,
+    };
     match serde_json::from_slice::<WindowState>(strip_utf8_bom(&bytes)) {
         Ok(state) => Some(state),
         Err(e) => {
@@ -355,7 +547,7 @@ pub fn write_window_state(state: &WindowState) -> Result<(), String> {
 }
 
 fn write_window_state_at(path: &Path, state: &WindowState) -> Result<(), String> {
-    atomic_write_json(path, state)
+    atomic_write_json_locked(path, state)
 }
 
 // ---------------------------------------------------------------------------
@@ -372,14 +564,66 @@ fn read_widget_states_at(path: &Path) -> WidgetStates {
     read_widget_states_at_flagged(path, &WIDGET_STATES_UNREADABLE)
 }
 
+/// 单条记录读后清洗：zoom 钳制、ratio 非有限置 None（有限值钳到
+/// [0, 2]）、width/height 钳到合理像素范围，防损坏/手改存档把
+/// 窗口恢复到不可见尺寸或让绘制算出 NaN。
+fn sanitize_widget_state(state: &mut WidgetState) {
+    state.zoom = if state.zoom.is_finite() {
+        state.zoom.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
+    for ratio in [
+        &mut state.attached_width_ratio,
+        &mut state.attached_height_ratio,
+        &mut state.attached_offset_y_ratio,
+    ] {
+        *ratio = ratio.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 2.0));
+    }
+    state.width = state.width.clamp(50, 8192);
+    state.height = state.height.clamp(50, 8192);
+    if let Some(h) = state.attached_main_height {
+        state.attached_main_height = Some(h.clamp(50, 8192));
+    }
+}
+
+const WIDGET_KNOWN_FIELDS: &[&str] = &[
+    "x",
+    "y",
+    "width",
+    "height",
+    "monitor_name",
+    "offset_x",
+    "offset_y",
+    "zoom",
+    "attached_to_main",
+    "attached_offset_y",
+    "attached_width_ratio",
+    "attached_height_ratio",
+    "attached_main_height",
+    "attached_offset_y_ratio",
+];
+
 fn read_widget_states_at_flagged(path: &Path, unreadable: &AtomicBool) -> WidgetStates {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    let bytes = match read_config_capped(path) {
+        ConfigRead::Bytes(bytes) => bytes,
+        ConfigRead::NotFound => {
             unreadable.store(false, Ordering::SeqCst);
+            store_extra(&WIDGET_EXTRA_FIELDS, path, Default::default(), true);
             return WidgetStates::new();
         }
-        Err(e) => {
+        ConfigRead::TooLarge(len) => {
+            unreadable.store(false, Ordering::SeqCst);
+            eprintln!(
+                "[HWDash] Widget window state at {} is {len} bytes (limit {MAX_CONFIG_BYTES}); \
+                 treating as corrupt.",
+                path.display()
+            );
+            backup_oversized_file(path);
+            store_extra(&WIDGET_EXTRA_FIELDS, path, Default::default(), true);
+            return WidgetStates::new();
+        }
+        ConfigRead::Unreadable(e) => {
             // 与 settings 同理：文件在但读不到，标记不可读，
             // 后续 write_widget_states 拒绝用空表覆盖真实记录。
             unreadable.store(true, Ordering::SeqCst);
@@ -392,14 +636,53 @@ fn read_widget_states_at_flagged(path: &Path, unreadable: &AtomicBool) -> Widget
         }
     };
     unreadable.store(false, Ordering::SeqCst);
-    match serde_json::from_slice::<WidgetStates>(strip_utf8_bom(&bytes)) {
-        Ok(states) => states,
+    // 逐条容错：单条坏记录只丢该条，不整表回空；顶层不是对象才整份损坏。
+    let parsed = serde_json::from_slice::<serde_json::Value>(strip_utf8_bom(&bytes))
+        .map_err(|e| e.to_string())
+        .and_then(|value| match value {
+            serde_json::Value::Object(object) => Ok(object),
+            _ => Err("widget window state top level is not a JSON object".to_string()),
+        });
+    match parsed {
+        Ok(object) => {
+            let mut states = WidgetStates::new();
+            let mut extras: HashMap<String, serde_json::Map<String, serde_json::Value>> =
+                HashMap::new();
+            for (id, raw) in object {
+                if let serde_json::Value::Object(entry) = &raw {
+                    let extra: serde_json::Map<String, serde_json::Value> = entry
+                        .iter()
+                        .filter(|(k, _)| !WIDGET_KNOWN_FIELDS.contains(&k.as_str()))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    if !extra.is_empty() {
+                        extras.insert(id.clone(), extra);
+                    }
+                }
+                match serde_json::from_value::<WidgetState>(raw) {
+                    Ok(mut state) => {
+                        sanitize_widget_state(&mut state);
+                        states.insert(id, state);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[HWDash] Widget window state entry `{id}` is invalid ({e}); dropping it."
+                        );
+                        extras.remove(&id);
+                    }
+                }
+            }
+            let empty = extras.is_empty();
+            store_extra(&WIDGET_EXTRA_FIELDS, path, extras, empty);
+            states
+        }
         Err(e) => {
             eprintln!(
                 "[HWDash] Widget window state could not be read at {}: {e}",
                 path.display()
             );
             backup_corrupt_file(path, &bytes);
+            store_extra(&WIDGET_EXTRA_FIELDS, path, Default::default(), true);
             WidgetStates::new()
         }
     }
@@ -427,13 +710,22 @@ fn write_widget_states_at_flagged(
     }
     let mut clamped = states.clone();
     for state in clamped.values_mut() {
-        state.zoom = if state.zoom.is_finite() {
-            state.zoom.clamp(0.5, 2.0)
-        } else {
-            1.0
-        };
+        sanitize_widget_state(state);
     }
-    atomic_write_json(path, &clamped)
+    // 未知字段回写（读盘时暂存的、仍存在的卡片记录）。
+    let mut value = serde_json::to_value(&clamped).map_err(|e| e.to_string())?;
+    if let (Some(extras), serde_json::Value::Object(object)) =
+        (load_extra(&WIDGET_EXTRA_FIELDS, path), &mut value)
+    {
+        for (id, extra) in extras {
+            if let Some(serde_json::Value::Object(entry)) = object.get_mut(&id) {
+                for (key, val) in extra {
+                    entry.entry(key).or_insert(val);
+                }
+            }
+        }
+    }
+    atomic_write_json_locked(path, &value)
 }
 
 // ---------------------------------------------------------------------------
@@ -442,12 +734,24 @@ fn write_widget_states_at_flagged(
 
 /// 临时文件 + 原子替换写 JSON（Windows 用 MoveFileExW REPLACE_EXISTING）。
 ///
-/// 临时名 = 原名 + `.tmp.{pid}`（如 `settings.json.tmp.1234`，与旧版一致），
-/// 与目标同目录，保证替换不跨卷。写完 flush + `sync_all` 后再替换；
-/// Windows 用 `MoveFileExW(MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)`
-/// 一步替换（旧版先删后 rename，中间崩溃会丢文件），非 Windows 用 rename。
+/// 临时名 = 原名 + `.tmp.{pid}.{随机后缀}`，与目标同目录保证替换不跨卷；
+/// `create_new` 独占创建，撞名换后缀重试，两个写者不会共用同一临时文件。
+/// 写完 flush + `sync_all` 后再替换；Windows 用
+/// `MoveFileExW(MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)` 一步替换
+/// （旧版先删后 rename，中间崩溃会丢文件），非 Windows 用 rename。
 /// 任一步失败都清理临时文件并返回 `Err(String)`。
-pub fn atomic_write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
+///
+/// 本函数自带 FILE_LOCK；已持锁的内部调用方走 atomic_write_json_locked，
+/// 避免不可重入 Mutex 自死锁。
+#[allow(dead_code)] // 供未来非持锁调用方；当前内部走 _locked 版
+pub(crate) fn atomic_write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let _guard = lock_files();
+    atomic_write_json_locked(path, value)
+}
+
+/// atomic_write_json 的无锁版：调用方必须已持 FILE_LOCK
+/// （或单线程测试直调 write_*_at 时与既有行为一致）。
+fn atomic_write_json_locked<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let json = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
 
     if let Some(parent) = path.parent() {
@@ -460,20 +764,43 @@ pub fn atomic_write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<
     let file_name = path
         .file_name()
         .ok_or_else(|| format!("Invalid file path: {}", path.display()))?;
-    let mut tmp_name = file_name.to_os_string();
-    tmp_name.push(format!(".tmp.{}", std::process::id()));
-    let tmp = path.with_file_name(tmp_name);
 
-    let write_tmp = |tmp: &Path| -> Result<(), String> {
-        let mut file = fs::File::create(tmp)
-            .map_err(|e| format!("Failed to create {}: {e}", tmp.display()))?;
-        file.write_all(json.as_bytes())
-            .and_then(|_| file.flush())
-            .and_then(|_| file.sync_all())
-            .map_err(|e| format!("Failed to write {}: {e}", tmp.display()))
-        // file 在此 drop，句柄关闭后再做替换（Windows 上必需）。
-    };
-    if let Err(e) = write_tmp(&tmp) {
+    // 独占创建临时文件：后缀 = pid + 纳秒时间戳 + 进程内计数，
+    // 撞名（残留/并发）换后缀重试，不覆盖别人的临时文件。
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut tmp_and_file = None;
+    for _ in 0..100 {
+        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut tmp_name = file_name.to_os_string();
+        tmp_name.push(format!(".tmp.{}.{stamp:x}.{n}", std::process::id()));
+        let tmp = path.with_file_name(tmp_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => {
+                tmp_and_file = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed to create {}: {e}", tmp.display())),
+        }
+    }
+    let (tmp, mut file) =
+        tmp_and_file.ok_or_else(|| "Failed to create a unique temp file".to_string())?;
+
+    let write_result = file
+        .write_all(json.as_bytes())
+        .and_then(|_| file.flush())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("Failed to write {}: {e}", tmp.display()));
+    drop(file); // 句柄关闭后再做替换（Windows 上必需）。
+    if let Err(e) = write_result {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -908,22 +1235,73 @@ mod tests {
     }
 
     #[test]
-    fn write_after_corrupt_settings_backs_up_then_writes_merged() {
-        let dir = TempDir::new("write-after-corrupt");
+    fn write_after_bad_field_type_falls_back_field_only() {
+        // 单字段类型错误只回退该字段：zoom 回默认、其余合并照常，
+        // 不整份损坏、不产生备份。
+        let dir = TempDir::new("write-after-bad-field");
         let path = dir.join("settings.json");
-        fs::write(&path, "{\"zoom\": \"big\"}").unwrap();
+        fs::write(&path, "{\"zoom\": \"big\", \"theme\": \"tesla\"}").unwrap();
 
         let base = Settings::default();
         let mut incoming = base.clone();
-        incoming.theme = "light".to_string();
+        incoming.gpu_name = "Custom GPU".to_string();
         let merged = write_settings_at(&path, &incoming, &base).unwrap();
-        assert_eq!(merged.theme, "light");
+        assert_eq!(merged.zoom, Settings::default().zoom);
+        assert_eq!(merged.theme, "tesla");
+        assert_eq!(merged.gpu_name, "Custom GPU");
         assert_eq!(read_settings_at(&path), merged);
-        // 损坏原件已备份，没有被静默吞掉。
+        assert!(!dir.join("settings.json.bak").exists());
+    }
+
+    #[test]
+    fn settings_bad_fields_fall_back_individually_and_unknown_fields_survive() {
+        let dir = TempDir::new("settings-field-tolerant");
+        let path = dir.join("settings.json");
+        fs::write(
+            &path,
+            r#"{
+                "theme": 42,
+                "layout": "horizontal",
+                "zoom": "big",
+                "nic_index": "auto",
+                "weather_city": "深圳",
+                "future_feature": {"enabled": true, "level": 3}
+            }"#,
+        )
+        .unwrap();
+        let loaded = read_settings_at(&path);
+        let defaults = Settings::default();
+        assert_eq!(loaded.theme, defaults.theme);
+        assert_eq!(loaded.layout, "horizontal");
+        assert_eq!(loaded.zoom, defaults.zoom);
+        assert_eq!(loaded.nic_index, defaults.nic_index);
+        assert_eq!(loaded.weather_city, "深圳");
+        assert!(!dir.join("settings.json.bak").exists());
+
+        // 写盘后未知字段仍在（升级/降级不丢新版字段）。
+        let mut incoming = loaded.clone();
+        incoming.theme = "light".to_string();
+        write_settings_at(&path, &incoming, &loaded).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["theme"], json!("light"));
+        assert_eq!(raw["future_feature"], json!({"enabled": true, "level": 3}));
+    }
+
+    #[test]
+    fn oversized_config_backed_up_and_defaults_returned() {
+        let dir = TempDir::new("oversized-settings");
+        let path = dir.join("settings.json");
+        let big = vec![b'x'; (MAX_CONFIG_BYTES + 1) as usize];
+        fs::write(&path, &big).unwrap();
+        assert_eq!(read_settings_at(&path), Settings::default());
+        // 原件备份保留，写盘可覆盖超限文件。
         assert_eq!(
-            fs::read_to_string(dir.join("settings.json.bak")).unwrap(),
-            "{\"zoom\": \"big\"}"
+            fs::metadata(dir.join("settings.json.bak")).unwrap().len(),
+            MAX_CONFIG_BYTES + 1
         );
+        write_settings_at(&path, &Settings::default(), &Settings::default()).unwrap();
+        assert_eq!(read_settings_at(&path), Settings::default());
     }
 
     // --- window-state ----------------------------------------------------
@@ -938,6 +1316,8 @@ mod tests {
         let state = WindowState {
             x: -1920,
             y: 120,
+            width: 560,
+            height: 1920,
             monitor_name: Some(r"\\.\DISPLAY2".to_string()),
             offset_x: 40,
             offset_y: 120,
@@ -952,6 +1332,8 @@ mod tests {
             Some(WindowState {
                 x: 10,
                 y: -5,
+                width: 0,
+                height: 0,
                 monitor_name: None,
                 offset_x: 0,
                 offset_y: 0,
@@ -1031,11 +1413,34 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_widget_states_backed_up_and_return_empty() {
+    fn corrupt_widget_entry_dropped_siblings_kept() {
+        let dir = TempDir::new("widget-corrupt-entry");
+        let path = dir.join("widget-window-state.json");
+        // cpu 缺必填字段只丢 cpu，gpu 照常读出，不整表回空、不备份。
+        fs::write(
+            &path,
+            r#"{"cpu": {"x": 1},
+                "gpu": {"x": 1, "y": 2, "width": 300, "height": 200, "future": "keep"}}"#,
+        )
+        .unwrap();
+        let loaded = read_widget_states_at(&path);
+        assert!(!loaded.contains_key("cpu"));
+        assert_eq!(loaded["gpu"].width, 300);
+        assert!(!dir.join("widget-window-state.json.bak").exists());
+
+        // 记录内未知字段写盘回写保留。
+        write_widget_states_at(&path, &loaded).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["gpu"]["future"], json!("keep"));
+        assert!(raw.get("cpu").is_none());
+    }
+
+    #[test]
+    fn non_object_widget_states_backed_up_and_return_empty() {
         let dir = TempDir::new("widget-corrupt");
         let path = dir.join("widget-window-state.json");
-        // 单条记录缺必填字段 → 整表解析失败（与旧版一致）。
-        let corrupt = r#"{"cpu": {"x": 1}}"#;
+        let corrupt = r#"[1, 2, 3]"#;
         fs::write(&path, corrupt).unwrap();
 
         assert!(read_widget_states_at(&path).is_empty());
@@ -1044,6 +1449,40 @@ mod tests {
             fs::read_to_string(dir.join("widget-window-state.json.bak")).unwrap(),
             corrupt
         );
+    }
+
+    #[test]
+    fn widget_state_sanitized_on_read() {
+        let dir = TempDir::new("widget-sanitize");
+        let path = dir.join("widget-window-state.json");
+        fs::write(
+            &path,
+            r#"{"cpu": {"x": 0, "y": 0, "width": 10, "height": 99999,
+                        "zoom": 99.0, "attached_width_ratio": 5.0,
+                        "attached_height_ratio": -1.0,
+                        "attached_offset_y_ratio": 0.5,
+                        "attached_main_height": 10}}"#,
+        )
+        .unwrap();
+        let loaded = read_widget_states_at(&path);
+        let cpu = &loaded["cpu"];
+        assert_eq!(cpu.zoom, 2.0);
+        assert_eq!(cpu.width, 50);
+        assert_eq!(cpu.height, 8192);
+        assert_eq!(cpu.attached_width_ratio, Some(2.0));
+        assert_eq!(cpu.attached_height_ratio, Some(0.0));
+        assert_eq!(cpu.attached_offset_y_ratio, Some(0.5));
+        assert_eq!(cpu.attached_main_height, Some(50));
+
+        // 非有限 ratio（JSON 写不进 NaN，用 sanitize 直测）。
+        let mut state = WidgetState::new(0, 0, 100, 100);
+        state.attached_width_ratio = Some(f64::NAN);
+        state.attached_height_ratio = Some(f64::INFINITY);
+        state.zoom = f64::NAN;
+        sanitize_widget_state(&mut state);
+        assert_eq!(state.attached_width_ratio, None);
+        assert_eq!(state.attached_height_ratio, None);
+        assert_eq!(state.zoom, 1.0);
     }
 
     // --- BOM / 不可读拒绝覆盖 / f64 钳制 / 备份去重 -----------------------

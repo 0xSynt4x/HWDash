@@ -16,8 +16,8 @@ use crate::contract::{
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const SIDECAR_BASE: &str = "http://localhost:7453";
@@ -111,7 +111,16 @@ fn sidecar_err_log_path() -> Option<PathBuf> {
 /// 写一条主进程诊断日志。旧版只 eprintln!（release 无控制台、实际看不到）；
 /// 原生版同时落盘到 sidecar stderr 转存文件，超 2MiB 先清空。
 /// 落盘失败只退回 eprintln，绝不影响主流程。
+/// 日志串行化锁：多线程（守护/轮询/天气/stderr 转存）并发写同一文件时
+/// 整行不交错，2MiB 截断与追加也不互相踩。
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_log() -> MutexGuard<'static, ()> {
+    LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn log_line(msg: &str) {
+    let _guard = lock_log();
     eprintln!("{msg}");
     let Some(path) = sidecar_err_log_path() else {
         return;
@@ -226,6 +235,10 @@ pub fn find_sidecar_exe() -> Option<PathBuf> {
 struct SidecarShared {
     /// 停机标记：守护线程每一步都查（修旧版退出竞态：kill 后守护把 sidecar 拉回来）。
     stop: AtomicBool,
+    /// 守护代号：每次 start/shutdown 自增。shutdown join 超时 detach 的旧守护
+    /// 即使之后再次 start（stop 被清零）也会因代号不符退出，不会复活抢
+    /// child 槽/误杀新实例/把 running 状态翻回去。
+    generation: AtomicU64,
     /// READY 后为 true，死亡/启动失败/shutdown 后为 false。
     running: AtomicBool,
     /// 状态变化通知目标窗口（0 = 未设置）。
@@ -237,6 +250,7 @@ impl SidecarShared {
     fn new() -> Self {
         Self {
             stop: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             running: AtomicBool::new(false),
             notify_hwnd: AtomicIsize::new(0),
             child: Mutex::new(None),
@@ -247,13 +261,29 @@ impl SidecarShared {
         self.child.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// 该代守护是否应停：全局停机或代号已被 start/shutdown 推进。
+    fn is_stopped(&self, generation: u64) -> bool {
+        self.stop.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst) != generation
+    }
+
     /// 更新运行状态；变化时通知窗口线程（若已设置 hwnd）。
+    /// stop 置位后不再投递：shutdown 后窗口可能已销毁，
+    /// 不能往旧 HWND 发 Box 指针。
     fn set_running(&self, running: bool) {
-        if self.running.swap(running, Ordering::SeqCst) != running {
+        if self.running.swap(running, Ordering::SeqCst) != running
+            && !self.stop.load(Ordering::SeqCst)
+        {
             let hwnd = self.notify_hwnd.load(Ordering::SeqCst);
             if hwnd != 0 {
                 post_msg(hwnd, WM_APP_SIDECAR, AppMsg::SidecarRunning(running));
             }
+        }
+    }
+
+    /// 代号守卫版 set_running：旧代守护不得翻新代的运行状态。
+    fn set_running_gen(&self, generation: u64, running: bool) {
+        if self.generation.load(Ordering::SeqCst) == generation {
+            self.set_running(running);
         }
     }
 
@@ -267,6 +297,13 @@ impl SidecarShared {
         self.kill_child_inner(false);
     }
 
+    /// 只杀本代子进程：旧代守护醒来时槽里可能是新代 sidecar，绝不能误杀。
+    fn kill_child_gen(&self, generation: u64) {
+        if self.generation.load(Ordering::SeqCst) == generation {
+            self.kill_child_inner(true);
+        }
+    }
+
     fn kill_child_inner(&self, log: bool) {
         let child = self.lock_child().take();
         if let Some(mut child) = child {
@@ -277,11 +314,11 @@ impl SidecarShared {
         }
     }
 
-    /// 可中断睡眠：停机标记置位后尽快返回 true。
-    fn sleep_interruptible(&self, dur: Duration) -> bool {
+    /// 可中断睡眠：停机/代号变化后尽快返回 true。
+    fn sleep_interruptible(&self, generation: u64, dur: Duration) -> bool {
         let deadline = Instant::now() + dur;
         loop {
-            if self.stop.load(Ordering::SeqCst) {
+            if self.is_stopped(generation) {
                 return true;
             }
             let now = Instant::now();
@@ -310,22 +347,31 @@ impl SidecarManager {
     /// 避免 start 已先于 set_notify_hwnd 时窗口错过初始 true。
     pub fn set_notify_hwnd(&mut self, hwnd: isize) {
         self.shared.notify_hwnd.store(hwnd, Ordering::SeqCst);
-        if hwnd != 0 {
+        if hwnd != 0 && !self.shared.stop.load(Ordering::SeqCst) {
             let running = self.shared.running.load(Ordering::SeqCst);
             post_msg(hwnd, WM_APP_SIDECAR, AppMsg::SidecarRunning(running));
         }
     }
 
+    /// 清除状态通知目标：窗口销毁前调用（与 PollControl::clear_hwnd 对称），
+    /// 之后 set_running 不再往旧 HWND 投递。
+    pub fn clear_notify_hwnd(&mut self) {
+        self.shared.notify_hwnd.store(0, Ordering::SeqCst);
+    }
+
     /// 后台启动并守护 sidecar（不阻塞调用方；最坏启动耗时约 33s，见 analysis-rust §1.4）。
-    /// 重复 start 无操作；shutdown 后可再次 start。
+    /// 重复 start 无操作；shutdown 后可再次 start（代号推进，旧守护不复活）。
     pub fn start(&mut self) {
         if self.guardian.is_some() {
             return;
         }
         self.shared.stop.store(false, Ordering::SeqCst);
         SIDECAR_RESTART_REQUESTED.store(false, Ordering::SeqCst);
+        let generation = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let shared = Arc::clone(&self.shared);
-        self.guardian = Some(std::thread::spawn(move || guardian_loop(&shared)));
+        self.guardian = Some(std::thread::spawn(move || {
+            guardian_loop(&shared, generation)
+        }));
     }
 
     /// 完整清理：置停机 → logman 停 ETW 会话 → 强杀 sidecar →
@@ -334,6 +380,10 @@ impl SidecarManager {
     pub fn shutdown(&mut self) {
         let t0 = Instant::now();
         log_line("[HWDash] sidecar shutdown begin");
+        // 先清通知目标并推进代号：join 超时 detach 的旧守护此后
+        // 既不投递、也不会在再次 start 时复活。
+        self.clear_notify_hwnd();
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
         self.shared.stop.store(true, Ordering::SeqCst);
         SIDECAR_RESTART_REQUESTED.store(false, Ordering::SeqCst);
         // 🔴 先停 ETW 再杀进程：child.kill() 是 TerminateProcess 强杀，
@@ -403,20 +453,20 @@ fn sidecar_backoff(consecutive_failures: u32) -> Duration {
 
 /// 守护线程主循环：统一负责首次启动与死亡重启（旧版是 setup 启动线程 + watchdog
 /// 两条线靠 SIDECAR_STARTING 标记防并发；原生版合并为一条线，天然无并发启动）。
-fn guardian_loop(shared: &SidecarShared) {
+fn guardian_loop(shared: &SidecarShared, generation: u64) {
     let mut consecutive_failures = 0u32;
     let mut first_start = true;
 
     loop {
-        if shared.stop.load(Ordering::SeqCst) {
+        if shared.is_stopped(generation) {
             break;
         }
         // 重启退避（首次启动与首次死亡重启均为 0s，与旧版一致）。
-        if shared.sleep_interruptible(sidecar_backoff(consecutive_failures)) {
+        if shared.sleep_interruptible(generation, sidecar_backoff(consecutive_failures)) {
             break;
         }
 
-        match ensure_sidecar(shared) {
+        match ensure_sidecar(shared, generation) {
             Ok(pid) => {
                 if first_start {
                     log_line(&format!("[HWDash] Sidecar ready (PID: {pid})"));
@@ -431,14 +481,14 @@ fn guardian_loop(shared: &SidecarShared) {
                 // 清掉启动期间积压的假死重启请求：那是冲着上一个实例去的，
                 // 不能误杀刚起来的新实例。
                 SIDECAR_RESTART_REQUESTED.store(false, Ordering::SeqCst);
-                shared.set_running(true);
+                shared.set_running_gen(generation, true);
 
                 // 运行期每 2s 轮询存活，并消费轮询线程的假死重启请求
                 // （硬件请求连续失败达阈值时置位，见 poller_loop）。
-                match monitor_until_exit(shared, ready_at) {
+                match monitor_until_exit(shared, generation, ready_at) {
                     MonitorOutcome::Stopped => break,
                     MonitorOutcome::Exited(desc) => {
-                        shared.set_running(false);
+                        shared.set_running_gen(generation, false);
                         if ready_at.elapsed() >= SIDECAR_MIN_HEALTHY_UPTIME {
                             // 健康运行过：退避清零，立即重启（旧版行为）。
                             consecutive_failures = 0;
@@ -451,23 +501,23 @@ fn guardian_loop(shared: &SidecarShared) {
                 }
             }
             Err(e) => {
-                if shared.stop.load(Ordering::SeqCst) {
+                if shared.is_stopped(generation) {
                     break;
                 }
-                shared.set_running(false);
+                shared.set_running_gen(generation, false);
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 // 旧版日志 attempt 数字是计数+1（与实际轮次差一），原生版按实际失败轮次打。
                 log_line(&format!(
                     "[HWDash] sidecar restart failed (attempt {consecutive_failures}): {e}"
                 ));
                 // 旧版 watchdog 失败后先睡 2s 轮询间隔、再睡退避表；此处等价保留。
-                if shared.sleep_interruptible(WATCHDOG_POLL) {
+                if shared.sleep_interruptible(generation, WATCHDOG_POLL) {
                     break;
                 }
             }
         }
     }
-    shared.set_running(false);
+    shared.set_running_gen(generation, false);
 }
 
 enum MonitorOutcome {
@@ -476,9 +526,13 @@ enum MonitorOutcome {
 }
 
 /// 每 2s try_wait 探测子进程，直到退出、停机或收到假死重启请求。
-fn monitor_until_exit(shared: &SidecarShared, ready_at: Instant) -> MonitorOutcome {
+fn monitor_until_exit(
+    shared: &SidecarShared,
+    generation: u64,
+    ready_at: Instant,
+) -> MonitorOutcome {
     loop {
-        if shared.sleep_interruptible(WATCHDOG_POLL) {
+        if shared.sleep_interruptible(generation, WATCHDOG_POLL) {
             return MonitorOutcome::Stopped;
         }
         // 假死重启请求：轮询线程连续硬件请求失败达阈值时置位。
@@ -487,9 +541,9 @@ fn monitor_until_exit(shared: &SidecarShared, ready_at: Instant) -> MonitorOutco
                 // 新实例刚 READY：请求多半是冲着上一个实例的在途失败，
                 // 给新实例宽限期，忽略本次（真假死会在下一轮阈值再报）。
                 log_line("[HWDash] ignoring sidecar restart request during startup grace period");
-            } else if !shared.stop.load(Ordering::SeqCst) {
+            } else if !shared.is_stopped(generation) {
                 log_line("[HWDash] sidecar unresponsive to hardware polling; restarting it");
-                shared.kill_child();
+                shared.kill_child_gen(generation);
                 return MonitorOutcome::Exited(
                     "restart requested: hardware polling unresponsive".to_string(),
                 );
@@ -525,7 +579,7 @@ fn monitor_until_exit(shared: &SidecarShared, ready_at: Instant) -> MonitorOutco
             kill_and_wait(&mut child);
         }
         if let Some(desc) = outcome {
-            if shared.stop.load(Ordering::SeqCst) {
+            if shared.is_stopped(generation) {
                 return MonitorOutcome::Stopped;
             }
             return MonitorOutcome::Exited(desc);
@@ -534,7 +588,7 @@ fn monitor_until_exit(shared: &SidecarShared, ready_at: Instant) -> MonitorOutco
 }
 
 /// 启动 sidecar 并确认 READY，失败重试 3 次、间隔 1.5s（旧版 ensure_sidecar_inner）。
-fn ensure_sidecar(shared: &SidecarShared) -> Result<u32, String> {
+fn ensure_sidecar(shared: &SidecarShared, generation: u64) -> Result<u32, String> {
     let exe = find_sidecar_exe().ok_or_else(|| {
         "Sidecar executable not found. Build hwmon-sidecar first with: cd hwmon-sidecar && dotnet publish -c Release -o ../src-tauri/binaries/"
             .to_string()
@@ -542,13 +596,13 @@ fn ensure_sidecar(shared: &SidecarShared) -> Result<u32, String> {
 
     let mut last_err = String::new();
     for attempt in 1..=SIDECAR_MAX_ATTEMPTS {
-        if shared.stop.load(Ordering::SeqCst) {
+        if shared.is_stopped(generation) {
             return Err("sidecar start aborted: shutting down".to_string());
         }
-        match spawn_sidecar_once(shared, &exe, attempt) {
+        match spawn_sidecar_once(shared, generation, &exe, attempt) {
             Ok(pid) => {
-                if shared.stop.load(Ordering::SeqCst) {
-                    shared.kill_child();
+                if shared.is_stopped(generation) {
+                    shared.kill_child_gen(generation);
                     return Err("sidecar start aborted: shutting down".to_string());
                 }
                 return Ok(pid);
@@ -558,7 +612,8 @@ fn ensure_sidecar(shared: &SidecarShared) -> Result<u32, String> {
                     "[HWDash] Sidecar start attempt {attempt}/{SIDECAR_MAX_ATTEMPTS} failed: {e}"
                 ));
                 last_err = e;
-                if attempt < SIDECAR_MAX_ATTEMPTS && shared.sleep_interruptible(SIDECAR_RETRY_DELAY)
+                if attempt < SIDECAR_MAX_ATTEMPTS
+                    && shared.sleep_interruptible(generation, SIDECAR_RETRY_DELAY)
                 {
                     return Err("sidecar start aborted: shutting down".to_string());
                 }
@@ -575,25 +630,68 @@ fn ensure_sidecar(shared: &SidecarShared) -> Result<u32, String> {
 /// 不能用 BufRead::lines()：一行非 UTF-8 就返回 Err，排空线程随之退出，
 /// 管道写满后 sidecar 会被卡死。lossy 转换让坏行变成替换字符继续读，
 /// READY 整行判定（trim 后等于 "READY"）不受影响。
+/// 单行上限：超长行截断到此长度交付，其余丢弃到下一换行。
+/// sidecar 异常刷屏时不让排空线程攒出无界内存。
+const MAX_PIPE_LINE_BYTES: usize = 64 * 1024;
+
 fn for_each_line_lossy<R: std::io::Read>(reader: R, mut on_line: impl FnMut(&str)) {
     let mut reader = std::io::BufReader::new(reader);
-    let mut buf: Vec<u8> = Vec::new();
+    let mut line: Vec<u8> = Vec::new();
+    // 当前行已超上限：后续字节只找换行、不再入 line。
+    let mut overflow = false;
     loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) => break, // EOF：进程结束
-            Ok(_) => {
-                let text = String::from_utf8_lossy(&buf);
-                let line = text.trim_end_matches(|c| c == '\n' || c == '\r');
-                on_line(line);
-            }
+        let chunk = match reader.fill_buf() {
+            Ok([]) => break, // EOF
+            Ok(chunk) => chunk,
             Err(_) => break,
+        };
+        // 先把本轮要消费的字节数与交付内容算好，再 consume（fill_buf 借用期间
+        // 不能调 consume/on_line 改 reader）。
+        let consumed: usize;
+        let mut deliver: Option<Vec<u8>> = None;
+        match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => {
+                if !overflow {
+                    let take = (MAX_PIPE_LINE_BYTES - line.len()).min(pos);
+                    line.extend_from_slice(&chunk[..take]);
+                }
+                consumed = pos + 1;
+                deliver = Some(std::mem::take(&mut line));
+                overflow = false;
+            }
+            None => {
+                if !overflow {
+                    let room = MAX_PIPE_LINE_BYTES - line.len();
+                    if chunk.len() > room {
+                        line.extend_from_slice(&chunk[..room]);
+                        overflow = true;
+                    } else {
+                        line.extend_from_slice(chunk);
+                    }
+                }
+                consumed = chunk.len();
+            }
         }
+        reader.consume(consumed);
+        if let Some(bytes) = deliver {
+            let text = String::from_utf8_lossy(&bytes);
+            on_line(text.trim_end_matches('\r'));
+        }
+    }
+    // EOF 时残留的无换行尾行照常交付（与旧行为一致）。
+    if !line.is_empty() {
+        let text = String::from_utf8_lossy(&line);
+        on_line(text.trim_end_matches('\r'));
     }
 }
 
 /// 单次启动尝试：拉起进程 → 后台线程转存 stderr / 读 stdout 等 READY 整行（10s 超时）。
-fn spawn_sidecar_once(shared: &SidecarShared, exe: &Path, attempt: u32) -> Result<u32, String> {
+fn spawn_sidecar_once(
+    shared: &SidecarShared,
+    generation: u64,
+    exe: &Path,
+    attempt: u32,
+) -> Result<u32, String> {
     log_line(&format!(
         "[HWDash] Starting sidecar (attempt {attempt}): {}",
         exe.display()
@@ -632,6 +730,12 @@ fn spawn_sidecar_once(shared: &SidecarShared, exe: &Path, attempt: u32) -> Resul
         }
     };
 
+    // 代号已变（shutdown 后又 start）：本代子进程还没入槽，直接杀掉，
+    // 绝不替换/误杀新代槽里的 sidecar。
+    if shared.is_stopped(generation) {
+        kill_and_wait(&mut child);
+        return Err("sidecar start aborted: shutting down".to_string());
+    }
     // 子进程句柄立即入共享区：shutdown 可在 READY 等待期间强杀它。
     {
         let old = shared.lock_child().replace(child);
@@ -640,8 +744,8 @@ fn spawn_sidecar_once(shared: &SidecarShared, exe: &Path, attempt: u32) -> Resul
             kill_and_wait(&mut old);
         }
     }
-    if shared.stop.load(Ordering::SeqCst) {
-        shared.kill_child();
+    if shared.is_stopped(generation) {
+        shared.kill_child_gen(generation);
         return Err("sidecar start aborted: shutting down".to_string());
     }
 
@@ -667,8 +771,8 @@ fn spawn_sidecar_once(shared: &SidecarShared, exe: &Path, attempt: u32) -> Resul
     match rx.recv_timeout(SIDECAR_READY_TIMEOUT) {
         Ok(true) => Ok(pid),
         Ok(false) | Err(_) => {
-            if shared.stop.load(Ordering::SeqCst) {
-                shared.kill_child();
+            if shared.is_stopped(generation) {
+                shared.kill_child_gen(generation);
                 return Err("sidecar start aborted: shutting down".to_string());
             }
             // 提前退出（端口被占等）或超时：两种情况都杀掉重来（旧版行为）。
@@ -676,7 +780,9 @@ fn spawn_sidecar_once(shared: &SidecarShared, exe: &Path, attempt: u32) -> Resul
                 let mut guard = shared.lock_child();
                 guard.as_mut().and_then(|c| c.try_wait().ok().flatten())
             };
-            shared.kill_child_quiet();
+            if shared.generation.load(Ordering::SeqCst) == generation {
+                shared.kill_child_quiet();
+            }
             Err(match status {
                 Some(s) => format!(
                     "sidecar exited early ({s}), port may still be held by a previous instance"
@@ -703,6 +809,8 @@ fn spawn_stderr_logger(stderr: std::process::ChildStderr) {
         });
         // 按字节读：非 UTF-8 行不终止排空（见 for_each_line_lossy）。
         for_each_line_lossy(stderr, |line| {
+            // 与 log_line 共用串行化锁：截断/追加整行原子，不与主进程日志交错。
+            let _guard = lock_log();
             if out.is_none() {
                 // 落不了盘（拿不到 exe 路径/打开失败）就打本进程 stderr，总比全丢好。
                 eprintln!("[sidecar] {line}");
@@ -1121,6 +1229,19 @@ impl Default for PollControl {
     }
 }
 
+/// 记一次轮询失败（硬件/HDD 共用）：达假死阈值通知守护重启 sidecar，
+/// 之后每再连续失败同样次数再通知一次，给新实例留恢复窗口。
+fn note_poll_failure(consecutive_failures: &mut u32) {
+    *consecutive_failures = consecutive_failures.saturating_add(1);
+    if *consecutive_failures % SIDECAR_HANG_FAILURE_THRESHOLD == 0 {
+        log_line(&format!(
+            "[HWDash] polling failed {} times in a row; requesting sidecar restart",
+            *consecutive_failures
+        ));
+        request_sidecar_restart();
+    }
+}
+
 /// 硬件轮询失败退避：连续失败 1→1s、2→2s、3→4s、…、上限 30s。
 fn poll_failure_backoff(consecutive_failures: u32) -> Duration {
     if consecutive_failures == 0 {
@@ -1146,17 +1267,28 @@ fn poll_failure_backoff(consecutive_failures: u32) -> Duration {
 /// 硬件线程内优先级：HDD 刷新 > 硬件轮询。HDD 结果经 WM_APP_HARDWARE
 /// 通道发 AppMsg::HddRefresh（契约只定义了 HARDWARE/WEATHER/SIDECAR
 /// 三个消息号，窗口线程按变体区分）。
-pub fn spawn_poller(hwnd: isize, control: Arc<PollControl>) -> std::thread::JoinHandle<()> {
+/// 线程创建失败不 panic：天气线程失败降级为无天气，轮询线程失败返回
+/// None（调用方 poll_thread 本就是 Option，直接赋值即可），面板其余
+/// 功能（窗口/托盘/设置）照常，日志留痕。
+pub fn spawn_poller(hwnd: isize, control: Arc<PollControl>) -> Option<std::thread::JoinHandle<()>> {
     control.hwnd.store(hwnd, Ordering::SeqCst);
     let weather_control = Arc::clone(&control);
-    std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("hwdash-weather".to_string())
         .spawn(move || weather_loop(&weather_control))
-        .expect("spawn weather thread");
-    std::thread::Builder::new()
+    {
+        log_line(&format!("[HWDash] failed to spawn weather thread: {e}"));
+    }
+    match std::thread::Builder::new()
         .name("hwdash-poller".to_string())
         .spawn(move || poller_loop(&control))
-        .expect("spawn poller thread")
+    {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            log_line(&format!("[HWDash] failed to spawn poller thread: {e}"));
+            None
+        }
+    }
 }
 
 fn poller_loop(control: &PollControl) {
@@ -1197,6 +1329,9 @@ fn poller_loop(control: &PollControl) {
             if result.is_ok() {
                 // 返回的是全量快照：等同一次成功轮询，重置退避。
                 consecutive_failures = 0;
+            } else {
+                // HDD 刷新失败同样是 sidecar 不健康的信号，计入假死检测。
+                note_poll_failure(&mut consecutive_failures);
             }
             control.post(WM_APP_HARDWARE, AppMsg::HddRefresh(result));
             // 无论成败，常规轮询至少等一个节奏，避免紧跟一次重复请求。
@@ -1216,16 +1351,7 @@ fn poller_loop(control: &PollControl) {
                     next_hardware_due = started + POLL_INTERVAL;
                 }
                 Err(_) => {
-                    consecutive_failures = consecutive_failures.saturating_add(1);
-                    // 连续失败达阈值判定 sidecar 假死（进程在、接口不回）：
-                    // 通知守护线程重启；之后每再连续失败同样次数再通知一次，
-                    // 给重启后的新实例留出恢复窗口、不形成重启风暴。
-                    if consecutive_failures % SIDECAR_HANG_FAILURE_THRESHOLD == 0 {
-                        log_line(&format!(
-                            "[HWDash] hardware polling failed {consecutive_failures} times in a row; requesting sidecar restart"
-                        ));
-                        request_sidecar_restart();
-                    }
+                    note_poll_failure(&mut consecutive_failures);
                     next_hardware_due = Instant::now() + poll_failure_backoff(consecutive_failures);
                 }
             }
@@ -1531,6 +1657,64 @@ mod tests {
         assert!(lines[0].starts_with("garbage "));
         assert_eq!(lines[1].trim(), "READY");
         assert_eq!(lines[3], "last-no-newline");
+    }
+
+    #[test]
+    fn line_drain_truncates_overlong_lines_and_recovers() {
+        // 超长行截断到 64KB 交付、余部丢弃，下一行（READY）不受影响。
+        let mut data = vec![b'x'; MAX_PIPE_LINE_BYTES + 5000];
+        data.extend_from_slice(b"\nREADY\n");
+        let mut lines: Vec<String> = Vec::new();
+        for_each_line_lossy(std::io::Cursor::new(data), |line| {
+            lines.push(line.to_string());
+        });
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), MAX_PIPE_LINE_BYTES);
+        assert_eq!(lines[1], "READY");
+
+        // 无换行的超长尾行同样截断交付。
+        let data = vec![b'y'; MAX_PIPE_LINE_BYTES * 2];
+        let mut lines: Vec<String> = Vec::new();
+        for_each_line_lossy(std::io::Cursor::new(data), |line| {
+            lines.push(line.to_string());
+        });
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].len(), MAX_PIPE_LINE_BYTES);
+    }
+
+    #[test]
+    fn sidecar_generation_invalidates_detached_guardian() {
+        let shared = SidecarShared::new();
+        let gen1 = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(!shared.is_stopped(gen1));
+        // shutdown 推进代号 + stop；再次 start 清 stop 并再推进代号后，
+        // 旧代守护仍判定停机，不会复活。
+        shared.generation.fetch_add(1, Ordering::SeqCst);
+        shared.stop.store(true, Ordering::SeqCst);
+        assert!(shared.is_stopped(gen1));
+        shared.stop.store(false, Ordering::SeqCst);
+        let gen2 = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(shared.is_stopped(gen1));
+        assert!(!shared.is_stopped(gen2));
+        // 旧代 set_running 不翻新代状态。
+        shared.set_running_gen(gen1, true);
+        assert!(!shared.running.load(Ordering::SeqCst));
+        shared.set_running_gen(gen2, true);
+        assert!(shared.running.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn sidecar_clear_notify_hwnd_and_stop_suppresses_notify() {
+        let mut manager = SidecarManager::new();
+        manager.set_notify_hwnd(12345);
+        assert_eq!(manager.shared.notify_hwnd.load(Ordering::SeqCst), 12345);
+        manager.clear_notify_hwnd();
+        assert_eq!(manager.shared.notify_hwnd.load(Ordering::SeqCst), 0);
+        // stop 后 set_running 只改状态、不投递（非 Windows 下投递本为 no-op，
+        // 此处锁状态语义；投递抑制由 set_running 内的 stop 检查保证）。
+        manager.shared.stop.store(true, Ordering::SeqCst);
+        manager.shared.set_running(true);
+        assert!(manager.is_running());
     }
 
     #[test]
