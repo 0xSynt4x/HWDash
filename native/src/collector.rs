@@ -10,7 +10,8 @@
 //! Blackwell 上不报）、硬盘温度补 NVMe 健康日志与 ATA SMART 回退、
 //! 内存条温度走 SMBus SPD5118/TSOD（SmbusPIIX4/SmbusI801 模块）。
 //! 产出与 sidecar `/api/hardware` 相同的键名/格式/键序（字符串值），
-//! 未实现的键按 sidecar 缺失口径填 "0"/"--"/""，帧指标键直接缺失（前端显示 --）。
+//! 未实现的键按 sidecar 缺失口径填 "0"/"--"/""。
+//! 最后阶段：帧指标走 ETW 自研采集（frames.rs，替代 PresentMon）。
 //! 通过环境变量 HWDASH_RUST_COLLECTOR=1 启用，默认仍走 sidecar。
 //!
 //! 规范：不写磁盘（报错由上层写 hwdash-error.log 一行）；只读采集。
@@ -541,6 +542,8 @@ pub struct Collector {
     dimm_last: Vec<f64>,
     /// PawnIO 状态灯（随 CPU/主板数据源加载结果更新）。
     pawnio: &'static str,
+    /// 帧指标 ETW 数据源（替代 PresentMon，懒启动；Drop 停会话）。
+    frames: Option<crate::frames::FrameSource>,
 }
 
 impl Collector {
@@ -638,8 +641,18 @@ impl Collector {
         push("SUPTIME", format_uptime(uptime_secs()));
         push("SPRIIPADDR", primary_ip());
 
-        // 帧指标键（SRTSSFPS/SFRAMETIME/SGPUBUSY/SGPULATENCY/SCPUBUSY）
-        // 本阶段缺失，前端按缺失显示 --。
+        // ---- 帧指标（ETW 替代 PresentMon；无帧回落 "0"，sidecar 口径）----
+        if self.frames.is_none() {
+            self.frames = Some(crate::frames::FrameSource::new(parallel_enabled()));
+        }
+        let frame_values = self
+            .frames
+            .as_mut()
+            .map(|f| f.query())
+            .unwrap_or_else(crate::frames::FrameValues::zero);
+        for (k, val) in frame_values.pairs() {
+            push(k, val);
+        }
 
         // ---- 硬盘 / 网卡（动态键）----
         let disks = self.disks();
@@ -2978,7 +2991,7 @@ mod tests {
         let mut c = Collector::new();
         let snap = c.collect();
         let keys: Vec<&str> = snap.values.iter().map(|(k, _)| k.as_str()).collect();
-        // 固定键序与 sidecar MapSensors 一致（帧键缺失、动态键在状态键之前）。
+        // 固定键序与 sidecar MapSensors 一致（帧键在 IP 后、动态键在状态键之前）。
         assert_eq!(
             &keys[..6],
             [
@@ -2993,8 +3006,12 @@ mod tests {
         assert!(keys.contains(&"SUSEDMEM"));
         assert!(keys.contains(&"SUPTIME"));
         assert!(keys.contains(&"SPRIIPADDR"));
-        assert!(!keys.contains(&"SRTSSFPS"));
-        assert!(!keys.contains(&"SFRAMETIME"));
+        // 帧键由 ETW 产出（非 Windows stub 回落 "0"，sidecar 无帧口径）。
+        assert_eq!(snap.get("SRTSSFPS"), Some("0"));
+        assert_eq!(snap.get("SFRAMETIME"), Some("0"));
+        assert_eq!(snap.get("SGPUBUSY"), Some("0"));
+        assert_eq!(snap.get("SGPULATENCY"), Some("0"));
+        assert_eq!(snap.get("SCPUBUSY"), Some("0"));
         assert_eq!(keys[keys.len() - 2], "__admin");
         assert_eq!(keys[keys.len() - 1], "__pawnio_status");
         // 缺失口径

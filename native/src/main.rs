@@ -9,6 +9,7 @@ mod collector;
 mod config;
 mod contract;
 mod data;
+mod frames;
 mod render;
 mod settings_ui;
 mod window;
