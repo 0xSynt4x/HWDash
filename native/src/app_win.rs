@@ -85,7 +85,7 @@ const CORNER_RADIUS_LOGICAL: f32 = 8.0;
 /// 卡片拖动分离阈值（analysis-frontend §3.2）。
 const DRAG_THRESHOLD_PX: i32 = 8;
 /// 吸附阈值（逻辑像素，乘 DPI scale 后用；analysis-rust §3.4 为 18×scale）。
-const SNAP_THRESHOLD_LOGICAL: f32 = 18.0;
+const SNAP_THRESHOLD_LOGICAL: f32 = 24.0;
 
 const TIMER_ID: usize = 1;
 const TIMER_INTERVAL_MS: u32 = 1000;
@@ -2684,8 +2684,49 @@ impl App {
                 .map_or(false, |ws| ws.attached_to_main),
             _ => false,
         };
-        let snapped = if is_main || attached {
+        let snapped = if is_main {
             desired
+        } else if attached {
+            // 贴附卡片在抽屉内拖动：x 强吸附到抽屉内边距位，y 吸附到
+            // 其他贴附卡片上下沿（留 8 间隙）与抽屉上下内边。
+            let scale = dpi_scale(target_hwnd) * self.main_zoom();
+            let thr = (28.0 * scale).round() as i32;
+            let mr = window_rect(self.main_hwnd);
+            let inset = (8.0 * scale).round() as i32;
+            let gap = (8.0 * scale).round() as i32;
+            let mut x = desired.0;
+            let home_x = mr.left + inset;
+            if (x - home_x).abs() <= thr {
+                x = home_x;
+            }
+            let mut y_cands = vec![mr.top + inset, mr.bottom - inset - size.1];
+            for card in &self.cards {
+                if card.hwnd == target_hwnd {
+                    continue;
+                }
+                let other_attached = self
+                    .widget_states
+                    .get(card.kind.id())
+                    .map_or(false, |ws| ws.attached_to_main);
+                if other_attached {
+                    let r = window_rect(card.hwnd);
+                    y_cands.push(r.bottom + gap);
+                    y_cands.push(r.top - gap - size.1);
+                    y_cands.push(r.top);
+                }
+            }
+            let mut y = desired.1;
+            let mut best: Option<(i32, i32)> = None;
+            for cand in y_cands {
+                let dist = (y - cand).abs();
+                if dist <= thr && best.map_or(true, |(bd, _)| dist < bd) {
+                    best = Some((dist, cand));
+                }
+            }
+            if let Some((_, cand)) = best {
+                y = cand;
+            }
+            (x, y)
         } else {
             // 显示器只给内侧候选（工作区），卡片四候选，并加入主窗矩形。
             let monitors: Vec<(i32, i32, i32, i32)> =
