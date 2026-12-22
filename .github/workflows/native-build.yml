@@ -1,13 +1,14 @@
 name: Native build
 
 # HWDash（native/，Rust 单 exe）的 Windows 构建与打包。
-# 无 sidecar / .NET / PresentMon；PawnIO 模块已嵌入 exe，NOTICE/COPYING 随包分发。
+# 无 sidecar / .NET / PresentMon；PawnIO 模块已嵌入 exe，官方安装器随包分发（下载+哈希校验）。
 # 产物发布到 native-preview 预发布，下载链接固定不变，每次推送覆盖更新。
 on:
   push:
     branches: [main]
     paths:
       - "native/**"
+      - "scripts/**"
       - ".github/workflows/native-build.yml"
   workflow_dispatch:
 
@@ -52,6 +53,7 @@ jobs:
           Copy-Item native/target/x86_64-pc-windows-msvc/release/hwdash-native.exe native/dist-native/HWDash.exe
           Copy-Item native/resources/pawnio/NOTICE.md native/dist-native/pawnio/
           Copy-Item native/resources/pawnio/COPYING native/dist-native/pawnio/
+          ./scripts/fetch-pawnio.ps1 -OutDir native/dist-native/pawnio
           Get-ChildItem native/dist-native -Recurse -File | Format-Table FullName, Length
 
       - name: Version
