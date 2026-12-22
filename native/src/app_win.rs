@@ -1320,7 +1320,9 @@ impl App {
                 // 不保留分离时的缩放宽度（实机反馈）。
                 let pad_px = (32.0 * dpi_scale(self.main_hwnd) * self.main_zoom()).round() as i32;
                 w = (mw - pad_px).max(50);
-                if let Some(r) = ws.attached_height_ratio.filter(|r| *r > 0.0) {
+                if let Some(natural) = cards::card_natural_height(kind) {
+                    h = (natural * dpi_scale(self.main_hwnd) * self.main_zoom()).round() as i32;
+                } else if let Some(r) = ws.attached_height_ratio.filter(|r| *r > 0.0) {
                     h = ((mh as f64 * r).round() as i32).max(50);
                 }
             }
@@ -1818,7 +1820,7 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
             if let WinKind::Card(card_kind) = kind {
                 with_app(|app| {
                     let (mw, mh) = logical_to_physical(
-                        (180.0, 110.0),
+                        cards::card_min_size(card_kind),
                         app.card_zoom(card_kind),
                         dpi_scale(hwnd),
                     );

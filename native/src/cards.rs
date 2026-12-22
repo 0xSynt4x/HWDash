@@ -318,6 +318,30 @@ const NETWORK_H: f32 = 66.0;
 const HISTORY_MIN_V: f32 = 88.0;
 const HISTORY_MIN_H: f32 = 76.0;
 
+/// 独立卡片最小尺寸（逻辑像素）：按各卡自然高度，不一刀切 110
+/// （帧指标卡自然高只有 52，110 会留大片空白）。
+pub fn card_min_size(kind: CardKind) -> (f32, f32) {
+    match kind {
+        CardKind::Cpu | CardKind::Gpu => (200.0, 140.0),
+        CardKind::System => (200.0, 120.0),
+        CardKind::Memory => (180.0, MEMORY_H),
+        CardKind::Network => (180.0, NETWORK_H),
+        CardKind::Storage => (180.0, 80.0),
+        CardKind::Frames => (240.0, FRAMES_H),
+        CardKind::History => (200.0, HISTORY_MIN_V),
+    }
+}
+
+/// 固定自然高度的卡（贴附抽屉时高度按此，不保留分离缩放高）。
+pub fn card_natural_height(kind: CardKind) -> Option<f32> {
+    match kind {
+        CardKind::Memory => Some(MEMORY_H),
+        CardKind::Network => Some(NETWORK_H),
+        CardKind::Frames => Some(FRAMES_H),
+        _ => None,
+    }
+}
+
 /// 已发现硬盘编号（SDISK{i}NAME 非空，i=1..8）。
 fn disk_indices(state: &AppState) -> Vec<u32> {
     (1..=8)
