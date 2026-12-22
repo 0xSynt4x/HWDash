@@ -14,7 +14,7 @@ Write-Host "Building hwdash-sidecar ($config)..."
 $outputPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot $Output))
 New-Item -ItemType Directory -Force -Path $outputPath | Out-Null
 
-dotnet publish -c $config -r win-x64 --self-contained true `
+dotnet publish -c $config -r win-x64 --self-contained false `
     -o $outputPath `
     -p:PublishSingleFile=true `
     -p:IncludeNativeLibrariesForSelfExtract=false `

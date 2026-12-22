@@ -39,10 +39,10 @@ HWDash 是基于 Tauri、React 和 Vite 的 Windows 硬件监控面板。应用�
 安装版运行要求：
 
 1. Windows 10/11 x64
-2. Microsoft Edge WebView2 Runtime
+2. .NET 8 Runtime（x64）：sidecar 为框架依赖发布，机器必须预装
 3. PawnIO 可选驱动。缺少时应用会提示，部分 CPU 和主板传感器可能无法读取
 
-sidecar 已包含 .NET 运行时，安装版不要求另装 .NET 8 Runtime。
+原生版前端不再需要 Microsoft Edge WebView2 Runtime。
 
 从源代码构建还需要 Node.js 18+、Rust 工具链、Windows C++ Build Tools 和 .NET 8 SDK。
 

@@ -42,7 +42,7 @@
 
 - `src-tauri/binaries/hwdash-sidecar.exe`
 - `hwdash-sidecar-x86_64-pc-windows-msvc.exe`（Tauri externalBin 命名）
-- sidecar 是自包含单文件，可在没有 .NET 8 Runtime 的电脑上运行。检查更新时核对 sidecar exe 的 SHA-256。
+- sidecar 是框架依赖单文件，目标机必须预装 .NET 8 Runtime（x64）。检查更新时核对 sidecar exe 的 SHA-256。
 
 **验证 sidecar 改动** —— 用技能 `hwdash-sidecar-verify`：独立端口起测试实例，**不动生产文件、不抢生产端口**。
 

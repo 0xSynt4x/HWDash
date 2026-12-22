@@ -38,7 +38,7 @@
 - [ ] 24 小时长跑内存/句柄；驱动重置后界面自动恢复
 - [ ] perMachine 干净安装 + 原目录覆盖升级（旧 Tauri 版安装目录识别
       靠默认路径相同，未证实注册表键一致；升级前 taskkill 强杀旧进程）
-- [ ] 无 .NET 8 Runtime 机器上自包含 sidecar 启动采集
+- [ ] 预装 .NET 8 Runtime 机器上框架依赖 sidecar 启动采集（2026-12-23 用户决定：.NET 8 Runtime 为运行要求，写明于 README 首页；sidecar 改框架依赖发布瘦身）
 
 ## 已知简化（实机后按需补）
 
