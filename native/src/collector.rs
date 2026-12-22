@@ -1239,7 +1239,8 @@ mod win {
         }
         let temp = match bus {
             17 => nvme_health_temperature(h),
-            11 | 3 | 1 => ata_smart_temperature(h, number),
+            // 11=SATA、3=ATA、1=SCSI、8=RAID（后两者靠 SAT 兜底）。
+            11 | 3 | 1 | 8 => ata_smart_temperature(h, number),
             _ => None,
         };
         unsafe { CloseHandle(h) };
@@ -1293,27 +1294,150 @@ mod win {
         None
     }
 
-    /// ATA SMART 读属性扇区：SMART_RCV_DRIVE_DATA（0x7C088），
-    /// SENDCMDINPARAMS + IDEREGS（命令 B0h / SMART READ DATA D0h，
-    /// 柱面 4Fh/C2h 为 SMART 签名）。
+    /// 输入/输出共用同一缓冲的 IOCTL（pass-through 类既定用法）。
+    fn ioctl_inout(handle: isize, code: u32, buf: &mut [u8], input_len: usize) -> Option<usize> {
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                code,
+                buf.as_ptr() as *const core::ffi::c_void,
+                input_len as u32,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                buf.len() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && (returned as usize) <= buf.len() {
+            Some(returned as usize)
+        } else {
+            None
+        }
+    }
+
+    /// ATA SMART 属性扇区温度，多路径回退。SMART READ DATA 任务文件：
+    /// Features D0h、Count 1、LBA Mid/High 4Fh/C2h（SMART 签名）、命令 B0h。
+    /// 实机（AMD SATA）SMART_RCV_DRIVE_DATA 单独一条读不到，LHM/Argus
+    /// 均走 ATA pass-through，故顺序：PREDICT_FAILURE（Windows 标准，
+    /// Argus 首选）→ ATA_PASS_THROUGH_EX（LHM 同款）→ SMART_RCV_DRIVE_DATA
+    /// → SAT 16/12（SCSI pass-through 兜底，RAID/USB 桥）。
     fn ata_smart_temperature(handle: isize, number: u32) -> Option<f64> {
-        const SMART_RCV_DRIVE_DATA: u32 = 0x0007_C088;
-        let mut input = [0u8; 36];
-        input[0..4].copy_from_slice(&512u32.to_le_bytes()); // cBufferSize
-        input[4] = 0xD0; // bFeaturesReg: SMART READ DATA
-        input[5] = 1; // bSectorCountReg
-        input[6] = 1; // bSectorNumberReg
-        input[7] = 0x4F; // bCylLowReg
-        input[8] = 0xC2; // bCylHighReg
-        input[9] = 0xA0 | (((number & 1) as u8) << 4); // bDriveHeadReg
-        input[10] = 0xB0; // bCommandReg: SMART
-        input[12] = number as u8; // bDriveNumber
-        let mut out = vec![0u8; 8 + 512];
-        let n = ioctl(handle, SMART_RCV_DRIVE_DATA, &input, &mut out)?;
-        // SENDCMDOUTPARAMS 头 8B 后为 512B 属性扇区。
-        out.get(8..8 + 512)
-            .filter(|_| n >= 8 + 512)
+        let task: [u8; 8] = [0xD0, 1, 0, 0x4F, 0xC2, 0, 0xB0, 0];
+        predict_failure_temp(handle)
+            .or_else(|| ata_pass_through_temp(handle, &task))
+            .or_else(|| smart_rcv_temp(handle, number))
+            .or_else(|| sat_temp(handle, &task, true))
+            .or_else(|| sat_temp(handle, &task, false))
+    }
+
+    /// IOCTL_STORAGE_PREDICT_FAILURE（0x2D1100）：STORAGE_PREDICT_FAILURE
+    /// { PredictFailure u32, VendorSpecific[512] }，ATA 盘后段即 SMART
+    /// 属性扇区。
+    fn predict_failure_temp(handle: isize) -> Option<f64> {
+        let mut out = vec![0u8; 4 + 512];
+        let n = ioctl(handle, 0x002D_1100, &[], &mut out)?;
+        out.get(4..4 + 512)
+            .filter(|_| n >= 4 + 512)
             .and_then(super::ata_smart_temp_c)
+    }
+
+    /// IOCTL_ATA_PASS_THROUGH（0x4D02C）+ ATA_PASS_THROUGH_EX（48B）：
+    /// Length u16、AtaFlags u16（DRDY_REQUIRED|DATA_IN=3）、Path/Target/
+    /// Lun/Reserved、DataTransferLength u32@8、TimeOutValue u32@12、
+    /// ReservedAsUlong@16、DataBufferOffset usize@24、PreviousTaskFile@32、
+    /// CurrentTaskFile@40。数据放 64B 对齐偏移处。
+    fn ata_pass_through_temp(handle: isize, task: &[u8; 8]) -> Option<f64> {
+        const PAYLOAD: usize = 64;
+        let mut buf = vec![0u8; PAYLOAD + 512];
+        buf[0..2].copy_from_slice(&48u16.to_le_bytes());
+        buf[2..4].copy_from_slice(&3u16.to_le_bytes());
+        buf[8..12].copy_from_slice(&512u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&2u32.to_le_bytes()); // 超时 2s
+        buf[24..32].copy_from_slice(&(PAYLOAD as u64).to_le_bytes());
+        buf[40..48].copy_from_slice(task);
+        let n = ioctl_inout(handle, 0x0004_D02C, &mut buf, 48)?;
+        // CurrentTaskFile[6] 为状态寄存器，DF/ERR（0x21）置位即失败。
+        if n < PAYLOAD + 512 || buf[46] & 0x21 != 0 {
+            return None;
+        }
+        super::ata_smart_temp_c(&buf[PAYLOAD..PAYLOAD + 512])
+    }
+
+    /// SMART_RCV_DRIVE_DATA（0x7C088）：SENDCMDINPARAMS 头 32B
+    /// （cBufferSize + IDEREGS + bDriveNumber + 保留），输入缓冲须含
+    /// 512B 数据区且与输出共用同一缓冲——旧实现只传 36B 输入、
+    /// 输出另开缓冲，部分 miniport（AMD SATA）直接拒绝。
+    /// bDriveNumber 语义各驱动不一，物理盘号与 0 各试一次。
+    fn smart_rcv_temp(handle: isize, number: u32) -> Option<f64> {
+        for drive in [number as u8, 0] {
+            let mut buf = vec![0u8; 32 + 512];
+            buf[0..4].copy_from_slice(&512u32.to_le_bytes()); // cBufferSize
+            buf[4] = 0xD0; // bFeaturesReg: SMART READ DATA
+            buf[5] = 1; // bSectorCountReg
+            buf[6] = 1; // bSectorNumberReg
+            buf[7] = 0x4F; // bCylLowReg
+            buf[8] = 0xC2; // bCylHighReg
+            buf[9] = 0xA0 | ((drive & 1) << 4); // bDriveHeadReg
+            buf[10] = 0xB0; // bCommandReg: SMART
+            buf[12] = drive; // bDriveNumber
+            let total = buf.len();
+            let Some(n) = ioctl_inout(handle, 0x0007_C088, &mut buf, total) else {
+                continue;
+            };
+            // SENDCMDOUTPARAMS 头 8B 后为 512B 属性扇区。
+            if let Some(temp) = buf
+                .get(8..8 + 512)
+                .filter(|_| n >= 8 + 512)
+                .and_then(super::ata_smart_temp_c)
+            {
+                return Some(temp);
+            }
+        }
+        None
+    }
+
+    /// SAT：IOCTL_SCSI_PASS_THROUGH（0x4D004）+ ATA PASS-THROUGH CDB
+    /// （16B=0x85 / 12B=0xA1）。SCSI_PASS_THROUGH 头 56B：Length u16、
+    /// ScsiStatus@2、Path/Target/Lun、CdbLength@6、SenseInfoLength@7、
+    /// DataIn@8（1=IN）、DataTransferLength u32@12、TimeOutValue u32@16、
+    /// DataBufferOffset usize@24、SenseInfoOffset u32@32、Cdb[16]@36。
+    /// sense 区紧跟头，数据 128B 对齐偏移。协议 4（PIO Data-In）、
+    /// T_DIR/BYTE_BLOCK/T_LENGTH=COUNT（0x0E），不设 CK_COND（设了
+    /// 成功命令也以 CHECK CONDITION 结束、数据易丢，smartmontools 同）。
+    fn sat_temp(handle: isize, task: &[u8; 8], wide16: bool) -> Option<f64> {
+        const SENSE_AT: usize = 56;
+        const SENSE_LEN: usize = 64;
+        const PAYLOAD: usize = 128;
+        let mut buf = vec![0u8; PAYLOAD + 512];
+        buf[0..2].copy_from_slice(&(SENSE_AT as u16).to_le_bytes());
+        buf[6] = if wide16 { 16 } else { 12 };
+        buf[7] = SENSE_LEN as u8;
+        buf[8] = 1; // SCSI_IOCTL_DATA_IN
+        buf[12..16].copy_from_slice(&512u32.to_le_bytes());
+        buf[16..20].copy_from_slice(&2u32.to_le_bytes()); // 超时 2s
+        buf[24..32].copy_from_slice(&(PAYLOAD as u64).to_le_bytes());
+        buf[32..36].copy_from_slice(&(SENSE_AT as u32).to_le_bytes());
+        {
+            let cdb = &mut buf[36..36 + 16];
+            cdb[1] = 4 << 1; // Protocol = PIO Data-In
+            cdb[2] = 0x0E;
+            if wide16 {
+                cdb[0] = 0x85;
+                for (at, value) in [4usize, 6, 8, 10, 12, 13, 14].into_iter().zip(task) {
+                    cdb[at] = *value;
+                }
+            } else {
+                cdb[0] = 0xA1;
+                cdb[3..10].copy_from_slice(&task[..7]);
+            }
+        }
+        let n = ioctl_inout(handle, 0x0004_D004, &mut buf, PAYLOAD)?;
+        // ScsiStatus 非 0（CHECK CONDITION 等）即失败，不解析 sense。
+        if n < PAYLOAD + 512 || buf[2] != 0 {
+            return None;
+        }
+        super::ata_smart_temp_c(&buf[PAYLOAD..PAYLOAD + 512])
     }
 
     fn disk_temperature(handle: isize) -> Option<f64> {
