@@ -692,8 +692,25 @@ class Program
 
     static bool HasVerifiedIt8696SensorLayout(string manufacturer, string product)
     {
-        return manufacturer.Contains("Gigabyte", StringComparison.OrdinalIgnoreCase) &&
-               product.Equals("X870 AORUS ELITE WIFI7", StringComparison.OrdinalIgnoreCase);
+        // 实机验证（2026-12-23 原生版首跑）：严格 Equals 时编号兜底没生效，
+        // CHIP/VRM/电压/风扇全 --，但 /api/sensors 里 IT8696E 编号传感器齐全。
+        // WMI 的 Product 常带后缀/空格差异，改 Contains；厂商名兼容 GIGA-BYTE。
+        var gigabyte = manufacturer.Contains("Gigabyte", StringComparison.OrdinalIgnoreCase) ||
+                       manufacturer.Contains("GIGA-BYTE", StringComparison.OrdinalIgnoreCase);
+        return gigabyte &&
+               product.Contains("X870 AORUS ELITE WIFI7", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // WMI 识别失败时的第二签名：SuperIO 芯片为 IT8696E 且编号传感器布局
+    // 与已验证主板一致（Voltage #1 / Temperature #2/#5 / Fan #1/#2 均有值）。
+    static bool HasIt8696NumberedLayout(List<KeyValuePair<string, float>> entries)
+    {
+        bool Has(string suffix) => entries.Any(e =>
+            e.Key.Contains("ITE IT8696E", StringComparison.OrdinalIgnoreCase) &&
+            e.Key.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) && e.Value > 0);
+        return Has("/Voltage/Voltage #1") && Has("/Temperature/Temperature #2") &&
+               Has("/Temperature/Temperature #5") && Has("/Fan/Fan #1") &&
+               Has("/Fan/Fan #2");
     }
 
     static KeyValuePair<string, float> FindMotherboardSensor(
@@ -715,7 +732,8 @@ class Program
             }
         }
 
-        if (!HasVerifiedIt8696SensorLayout(manufacturer, product))
+        if (!HasVerifiedIt8696SensorLayout(manufacturer, product) &&
+            !HasIt8696NumberedLayout(entries))
             return default;
 
         return entries.FirstOrDefault(entry =>
@@ -1947,7 +1965,8 @@ class Program
         var moboVcore = moboQ.FirstOrDefault(
             new[] { "/Voltage/Vcore", "/Voltage/VCore" }, new string[0]);
         if (moboVcore.Value <= 0 &&
-            HasVerifiedIt8696SensorLayout(_baseboardManufacturer, _baseboardProduct))
+            (HasVerifiedIt8696SensorLayout(_baseboardManufacturer, _baseboardProduct) ||
+             HasIt8696NumberedLayout(moboEntries)))
         {
             // 兜底:LHM default 分支下电压传感器是通用占位名 "Voltage #1"
             moboVcore = moboQ.FirstEndingWith("/Voltage/Voltage #1");

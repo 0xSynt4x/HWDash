@@ -272,7 +272,9 @@ fn status_color(conn: ConnStatus, pawnio: Option<&str>) -> Color {
         return hex("#FF0055");
     }
     match pawnio {
-        Some("ok") => hex("#00FF00"),
+        // sidecar 的取值是 installed/missing/unknown（不是 "ok"，
+        // 写错会导致状态灯恒黄、PawnIO 旁注恒显，实机截图已验证）。
+        Some("installed") => hex("#00FF00"),
         _ => hex("#FFB347"), // missing / unknown / 缺失
     }
 }
@@ -799,7 +801,7 @@ pub fn draw_main(renderer: &mut Renderer, state: &AppState, size: (f32, f32)) {
     let (cx, cy) = (w - PAD - 4.0, PAD + 4.0);
     let note = if state.conn != ConnStatus::Connected {
         Some("未连接")
-    } else if pawnio != Some("ok") {
+    } else if pawnio != Some("installed") {
         Some("PawnIO")
     } else {
         None
@@ -1068,6 +1070,29 @@ fn draw_cpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     );
 }
 
+/// 小风扇图标：外圈 + 轮毂 + 5 片弯叶（折线近似 Lucide Fan）。
+fn draw_fan_icon(r: &mut Renderer, cx: f32, cy: f32, radius: f32, color: Color) {
+    r.circle(cx, cy, radius, None, Some((color, 1.0)));
+    r.circle(cx, cy, radius * 0.22, Some(color), None);
+    for i in 0..5 {
+        let a = i as f32 * std::f32::consts::TAU / 5.0 - std::f32::consts::FRAC_PI_2;
+        let (sin, cos) = a.sin_cos();
+        // 叶片：从轮毂斜出到外圈内侧，带一个弯折点模拟扇叶弧度。
+        let x0 = cx + cos * radius * 0.25;
+        let y0 = cy + sin * radius * 0.25;
+        let bend = a + 0.7;
+        let (bs, bc) = bend.sin_cos();
+        let x1 = cx + bc * radius * 0.62;
+        let y1 = cy + bs * radius * 0.62;
+        let tip = a + 1.05;
+        let (ts, tc) = tip.sin_cos();
+        let x2 = cx + tc * radius * 0.88;
+        let y2 = cy + ts * radius * 0.88;
+        r.line(x0, y0, x1, y1, color, 1.2);
+        r.line(x1, y1, x2, y2, color, 1.2);
+    }
+}
+
 fn draw_gpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     let theme = &ctx.theme;
     let content_y = panel_header(r, ctx, rect, &ctx.settings.gpu_name, None);
@@ -1107,11 +1132,13 @@ fn draw_gpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     // 右侧两风扇（无单位文字，旧版原文）。
     for (i, key) in ["DGPU1", "DGPU1GPU2"].iter().enumerate() {
         let y = top_y + 2.0 + i as f32 * 17.0;
-        text(
+        // 风扇图标矢量绘制（旧版 Lucide Fan；文本字形 ✣ 实机渲染像加号）。
+        draw_fan_icon(
             r,
-            RectF::new(inner.right() - 66.0, y, 16.0, 15.0),
-            "✣",
-            style(11.0, theme.muted.with_alpha(0.6), FontFamily::Ui),
+            inner.right() - 58.0,
+            y + 7.5,
+            6.0,
+            theme.muted.with_alpha(0.6),
         );
         text(
             r,
@@ -2022,7 +2049,7 @@ mod tests {
         );
         assert_eq!(status_color(ConnStatus::Connected, None), hex("#FFB347"));
         assert_eq!(
-            status_color(ConnStatus::Connected, Some("ok")),
+            status_color(ConnStatus::Connected, Some("installed")),
             hex("#00FF00")
         );
     }
