@@ -373,7 +373,7 @@ impl SidecarManager {
     /// join 守护线程 → 再 logman 停一次 ETW 会话。
     /// 幂等；从未 start 也会做 ETW 兜底清理（与旧版一致）。
     pub fn shutdown(&mut self) {
-        let t0 = Instant::now();
+        let _t0 = Instant::now();
         // 先清通知目标并推进代号：join 超时 detach 的旧守护此后
         // 既不投递、也不会在再次 start 时复活。
         self.clear_notify_hwnd();
@@ -408,6 +408,7 @@ impl SidecarManager {
         self.shared.set_running(false);
     }
 
+    #[cfg(test)]
     pub fn is_running(&self) -> bool {
         self.shared.running.load(Ordering::SeqCst)
     }
@@ -458,6 +459,7 @@ fn guardian_loop(shared: &SidecarShared, generation: u64) {
 
         match ensure_sidecar(shared, generation) {
             Ok(pid) => {
+                let _ = pid;
                 if first_start {
                 } else {
                 }
@@ -588,6 +590,7 @@ fn ensure_sidecar(shared: &SidecarShared, generation: u64) -> Result<u32, String
         }
         match spawn_sidecar_once(shared, generation, &exe, attempt) {
             Ok(pid) => {
+                let _ = pid;
                 if shared.is_stopped(generation) {
                     shared.kill_child_gen(generation);
                     return Err("sidecar start aborted: shutting down".to_string());
@@ -677,7 +680,7 @@ fn spawn_sidecar_once(
     shared: &SidecarShared,
     generation: u64,
     exe: &Path,
-    attempt: u32,
+    _attempt: u32,
 ) -> Result<u32, String> {
     let mut cmd = Command::new(exe);
     // sidecar 是 .NET 自包含：限制 GC 堆提交量（默认提交可达 100MB+，
@@ -953,14 +956,6 @@ pub fn fetch_hdd_refresh() -> Result<HardwareSnapshot, String> {
     // 手动刷盘必然是慢操作，每次记一笔便于日后追查（旧版同理）。
     log_request_duration("refresh_hdds", started);
     Ok(snapshot)
-}
-
-pub fn check_health() -> Result<(), String> {
-    let url = format!("{SIDECAR_BASE}/health");
-    // 旧版只要请求成功（不看状态码/body）就算 Connected；原生版查状态码。
-    http_get_text(hardware_agent(), &url)
-        .map(|_| ())
-        .map_err(|e| format!("Sidecar not reachable: {e}"))
 }
 
 // ---------------------------------------------------------------------------

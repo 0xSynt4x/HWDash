@@ -794,6 +794,7 @@ fn local_now() -> (i32, u32, u32, u32, u32) {
 }
 
 /// Unix 秒 → UTC 民用日期时间（Howard Hinnant 算法）。
+#[cfg(any(not(windows), test))]
 fn civil_from_unix(secs: i64) -> (i32, u32, u32, u32, u32) {
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);

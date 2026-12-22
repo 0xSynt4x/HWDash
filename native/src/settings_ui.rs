@@ -183,6 +183,7 @@ impl SettingsUi {
         self.status = Some("已保存。".to_string());
     }
 
+    #[cfg(test)]
     pub fn is_dirty(&self) -> bool {
         self.draft != self.base
     }

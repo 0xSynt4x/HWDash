@@ -73,16 +73,6 @@ impl Color {
     pub fn with_alpha(self, a: f32) -> Self {
         Self { a, ..self }
     }
-    /// 与另一颜色按 t 线性混合（t=0 为 self，t=1 为 other）。
-    pub fn mix(self, other: Color, t: f32) -> Self {
-        let t = t.clamp(0.0, 1.0);
-        Self::rgba(
-            self.r + (other.r - self.r) * t,
-            self.g + (other.g - self.g) * t,
-            self.b + (other.b - self.b) * t,
-            self.a + (other.a - self.a) * t,
-        )
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -471,20 +461,6 @@ impl HardwareSnapshot {
     }
     pub fn pawnio_status(&self) -> Option<&str> {
         self.get("__pawnio_status")
-    }
-    pub fn is_admin(&self) -> Option<bool> {
-        self.get("__admin")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    }
-    /// 动态键：以 prefix 开头、按出现顺序返回 (键, 值)。
-    pub fn prefixed<'a>(
-        &'a self,
-        prefix: &'a str,
-    ) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
-        self.values
-            .iter()
-            .filter(move |(k, _)| k.starts_with(prefix))
-            .map(|(k, v)| (k.as_str(), v.as_str()))
     }
 }
 
