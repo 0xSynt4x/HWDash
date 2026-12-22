@@ -1,0 +1,85 @@
+name: Native build
+
+# 原生 Win32 前端（native/）+ sidecar 的 Windows 构建与打包。
+# 产物发布到 native-preview 预发布，下载链接固定不变，每次推送覆盖更新。
+on:
+  push:
+    branches: [native-win32-migration]
+    paths:
+      - "native/**"
+      - "hwmon-sidecar/**"
+      - ".github/workflows/native-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build native frontend
+        working-directory: native
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Publish sidecar (self-contained)
+        run: >
+          dotnet publish hwmon-sidecar -c Release -r win-x64 --self-contained true
+          -o native/dist-native
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=false
+          -p:DebugType=None -p:DebugSymbols=false
+
+      - name: Stage package
+        shell: pwsh
+        run: |
+          Copy-Item native/target/x86_64-pc-windows-msvc/release/hwdash-native.exe native/dist-native/HWDash.exe
+          Copy-Item src-tauri/resources/PresentMon64.exe native/dist-native/
+          Copy-Item src-tauri/resources/PresentMon-LICENSE.txt native/dist-native/
+          Copy-Item src-tauri/resources/PresentMon-THIRD-PARTY.txt native/dist-native/
+          Get-ChildItem native/dist-native | Format-Table Name, Length
+
+      - name: Version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path native/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Installer (NSIS)
+        shell: pwsh
+        run: |
+          choco install nsis --no-progress -y | Out-Null
+          & "C:\Program Files (x86)\NSIS\makensis.exe" "-DSTAGE=$PWD\native\dist-native" "-DVERSION=${{ steps.ver.outputs.version }}" native\installer\HWDash.nsi
+          Move-Item "native\installer\HWDash_${{ steps.ver.outputs.version }}_x64-setup.exe" "HWDash_${{ steps.ver.outputs.version }}-native_x64-setup.exe"
+
+      - name: Portable zip
+        shell: pwsh
+        run: Compress-Archive -Path native/dist-native/* -DestinationPath "HWDash_${{ steps.ver.outputs.version }}-native_portable.zip"
+
+      - name: Publish to native-preview prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $assets = @("HWDash_${{ steps.ver.outputs.version }}-native_x64-setup.exe",
+                      "HWDash_${{ steps.ver.outputs.version }}-native_portable.zip")
+          gh release view native-preview *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create native-preview --prerelease --target $env:GITHUB_SHA `
+              --title "HWDash native preview" `
+              --notes "原生 Win32 前端预览构建（分支 native-win32-migration）。验收清单见 docs/migration/acceptance.md。"
+          }
+          gh release upload native-preview @assets --clobber
