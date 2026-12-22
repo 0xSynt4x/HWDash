@@ -1399,6 +1399,22 @@ impl App {
             return;
         }
         self.shutting_down = true;
+        log_line("[HWDash] shutdown begin");
+        // 先藏窗口、摘托盘再做清理：sidecar/ETW 清理最坏要几秒，
+        // 不能让界面冻在屏幕上装死（实机反馈退出卡死）。
+        unsafe {
+            let _ = ShowWindow(self.main_hwnd, SW_HIDE);
+            for card in &self.cards {
+                let _ = ShowWindow(card.hwnd, SW_HIDE);
+            }
+            if let Some(sw) = &self.settings_win {
+                let _ = ShowWindow(sw.hwnd, SW_HIDE);
+            }
+        }
+        if let Some(tray) = self.tray.as_mut() {
+            tray.remove();
+        }
+        self.tray = None;
 
         // 保存最终状态（记录全部卡片与主窗后强制落盘）。
         let kinds: Vec<CardKind> = self.cards.iter().map(|c| c.kind).collect();
@@ -1415,10 +1431,6 @@ impl App {
             drop(handle);
         }
         self.sidecar.shutdown();
-        if let Some(tray) = self.tray.as_mut() {
-            tray.remove();
-        }
-        self.tray = None;
 
         if !self.main_hwnd.is_invalid() {
             unsafe {
@@ -1440,6 +1452,7 @@ impl App {
         if !self.main_hwnd.is_invalid() && unsafe { IsWindow(Some(self.main_hwnd)) }.as_bool() {
             let _ = unsafe { DestroyWindow(self.main_hwnd) };
         }
+        log_line("[HWDash] shutdown done, posting quit");
         if !self.quit_posted {
             self.quit_posted = true;
             unsafe { PostQuitMessage(0) };

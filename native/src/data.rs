@@ -51,9 +51,9 @@ const SIDECAR_MIN_HEALTHY_UPTIME: Duration = Duration::from_secs(10);
 /// 免得暂停/退避很久后恢复时突然执行一个早已过时的刷盘。
 const HDD_REQUEST_MAX_AGE: Duration = Duration::from_secs(30);
 /// shutdown 各等待的超时上限：退出路径绝不无限等外部进程/线程。
-const LOGMAN_TIMEOUT: Duration = Duration::from_secs(5);
-const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-const GUARDIAN_JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+const LOGMAN_TIMEOUT: Duration = Duration::from_secs(2);
+const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const GUARDIAN_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 轮询线程 → 守护线程的 sidecar 重启请求（假死检测）。
 /// 轮询与守护分属 PollControl / SidecarManager 两个对象、签名冻结无共享
@@ -111,7 +111,7 @@ fn sidecar_err_log_path() -> Option<PathBuf> {
 /// 写一条主进程诊断日志。旧版只 eprintln!（release 无控制台、实际看不到）；
 /// 原生版同时落盘到 sidecar stderr 转存文件，超 2MiB 先清空。
 /// 落盘失败只退回 eprintln，绝不影响主流程。
-fn log_line(msg: &str) {
+pub fn log_line(msg: &str) {
     eprintln!("{msg}");
     let Some(path) = sidecar_err_log_path() else {
         return;
@@ -332,6 +332,8 @@ impl SidecarManager {
     /// join 守护线程 → 再 logman 停一次 ETW 会话。
     /// 幂等；从未 start 也会做 ETW 兜底清理（与旧版一致）。
     pub fn shutdown(&mut self) {
+        let t0 = Instant::now();
+        log_line("[HWDash] sidecar shutdown begin");
         self.shared.stop.store(true, Ordering::SeqCst);
         SIDECAR_RESTART_REQUESTED.store(false, Ordering::SeqCst);
         // 🔴 先停 ETW 再杀进程：child.kill() 是 TerminateProcess 强杀，
@@ -360,6 +362,10 @@ impl SidecarManager {
         // 会话不残留。顺序即：置 stop → kill sidecar → join 守护 → logman。
         stop_etw_session();
         self.shared.set_running(false);
+        log_line(&format!(
+            "[HWDash] sidecar shutdown done in {}ms",
+            t0.elapsed().as_millis()
+        ));
     }
 
     pub fn is_running(&self) -> bool {
