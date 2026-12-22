@@ -32,7 +32,23 @@ jobs:
 
       - name: Build native frontend
         working-directory: native
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        shell: pwsh
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc 2>&1 | Tee-Object -FilePath ..\build.log
+          exit $LASTEXITCODE
+
+      - name: Publish build log on failure
+        if: failure()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view native-preview *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create native-preview --prerelease --target $env:GITHUB_SHA `
+              --title "HWDash native preview" --notes "原生 Win32 前端构建。运行要求：.NET 8 Runtime (x64)。"
+          }
+          gh release upload native-preview build.log --clobber
 
       - name: Publish sidecar (framework-dependent)
         run: >
