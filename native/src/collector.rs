@@ -2,6 +2,8 @@
 //!
 //! 第 0+1 阶段：骨架 + Windows API 项（内存/网卡/硬盘/uptime/IP/CPU 负载与频率）。
 //! 第 2 阶段：GPU（NVML 动态加载 + NVAPI 电压/核心功耗）。
+//! 第 3 阶段：CPU（PawnIO 签名模块：SMN 温度/能量功耗/APERF 有效频率/
+//! SMU PM 表电压；Intel 留骨架）。
 //! 产出与 sidecar `/api/hardware` 相同的键名/格式/键序（字符串值），
 //! 未实现的键按 sidecar 缺失口径填 "0"/"--"/""，帧指标键直接缺失（前端显示 --）。
 //! 通过环境变量 HWDASH_RUST_COLLECTOR=1 启用，默认仍走 sidecar。
@@ -205,6 +207,124 @@ pub fn power_topology_gpu_watts(words: &[u32]) -> Option<f64> {
 }
 
 // ---------------------------------------------------------------------------
+// CPU 读数与换算（第 3 阶段；寄存器事实参考 AMD OSRR/k10temp/LHM/Argus）
+// ---------------------------------------------------------------------------
+
+/// 一轮 CPU 读数（PawnIO）。None = 读不到，按 sidecar 缺失口径填。
+#[derive(Default, Clone)]
+pub struct CpuReading {
+    pub temp_c: Option<f64>,
+    pub voltage_v: Option<f64>,
+    pub power_w: Option<f64>,
+    /// 最高请求频率 MHz（MSR 0xc0010293 逐核取最大，对齐 sidecar SCPUCLK）。
+    pub clock_mhz: Option<f64>,
+    /// 最高有效频率 MHz（APERF 差分逐逻辑核取最大，对齐 SCPUCLKEFF）。
+    pub effective_mhz: Option<f64>,
+}
+
+fn valid_range(v: f64, low: f64, high: f64) -> Option<f64> {
+    (v.is_finite() && (low..=high).contains(&v)).then_some(v)
+}
+
+/// SMN Tctl 寄存器（0x59800）→ °C。Zen 无 Tctl 偏移（偏移仅老 X 型号），
+/// 与 LHM "Core (Tctl/Tdie)" 同口径；bit19/range 位表示 -49°C 偏移档。
+pub fn amd_tctl_c(raw: u32) -> Option<f64> {
+    if raw == 0 || raw == u32::MAX {
+        return None;
+    }
+    let offset = if raw & (1 << 19) != 0 || raw & 0x3_0000 == 0x3_0000 {
+        49.0
+    } else {
+        0.0
+    };
+    valid_range((raw >> 21) as f64 * 0.125 - offset, -20.0, 150.0)
+}
+
+/// AMD 能量单位：MSR 0xc0010299 的 ESU 字段（bits 12:8）→ 焦耳/计数。
+pub fn amd_energy_unit(unit_msr: u64) -> f64 {
+    let exponent = ((unit_msr >> 8) & 31) as u32;
+    1.0 / (1u64 << exponent) as f64
+}
+
+/// 封装能量计数器（32 位回绕）差分 → W。间隔异常（睡眠/太短）返回 None。
+pub fn energy_watts(prev: u32, cur: u32, dt_secs: f64, unit_j: f64) -> Option<f64> {
+    if !(0.05..=120.0).contains(&dt_secs) || unit_j <= 0.0 {
+        return None;
+    }
+    valid_range(
+        cur.wrapping_sub(prev) as f64 * unit_j / dt_secs,
+        0.0,
+        2000.0,
+    )
+}
+
+/// APERF 差分 → 有效频率 MHz（APERF 以实际周期计数，差分/秒即 Hz）。
+pub fn aperf_mhz(prev: u64, cur: u64, dt_secs: f64) -> Option<f64> {
+    if !(0.05..=120.0).contains(&dt_secs) || cur < prev {
+        return None;
+    }
+    valid_range((cur - prev) as f64 / dt_secs / 1e6, 0.0, 12000.0)
+}
+
+/// AMD 请求频率：MSR 0xc0010293（CurCpuPstateStatus）倍频 × 总线频率。
+/// Zen 5（family 0x1a）为 12 位 FID×0.05；Zen 1-4 为 FID/DID 公式。
+pub fn amd_clock_mhz(family: u32, status: u64, bus_mhz: f64) -> Option<f64> {
+    let ratio = if family == 0x1a {
+        (status & 0xfff) as f64 * 0.05
+    } else {
+        let divisor = (status >> 8) & 0x3f;
+        if divisor == 0 {
+            return None;
+        }
+        2.0 * (status & 0xff) as f64 / divisor as f64
+    };
+    valid_range(ratio * bus_mhz, 100.0, 12000.0)
+}
+
+/// 已知 SMU PM 表版本 → 表字节数（精确匹配，未知版本不读表）。
+/// 布局事实源：LHM/RyzenAdj/Argus 实测表（寄存器事实，非代码）。
+pub fn smu_table_bytes(version: u32) -> Option<usize> {
+    match version {
+        0x0062_1202 => Some(2452), // Zen 5 双 CCD（SVI3 块已验证）
+        0x0062_0205 => Some(2452), // Zen 5 双 CCD
+        0x0062_0105 => Some(1828), // Zen 5 单 CCD（9800X3D）
+        0x0054_0104 => Some(1704), // Zen 4 单 CCD
+        _ => None,
+    }
+}
+
+/// SMU PM 表 → 核心电压 V。表为 f32 数组。
+/// - SVI3 块已验证的版本：rail0 实测电压（块偏移+4 字节）。
+/// - Zen 5 单/双 CCD（0x620105/0x620205）：SVI3 块未确立，改用每核
+///   电压通道均值（熔断通道为 0 被过滤；有效通道不足半数视为不可信）。
+/// 未知版本返回 None，绝不套相邻布局。
+pub fn smu_core_voltage(version: u32, table: &[f32]) -> Option<f64> {
+    let at = |byte_off: usize| -> Option<f64> {
+        table
+            .get(byte_off / 4)
+            .and_then(|v| valid_range(*v as f64, 0.1, 2.5))
+    };
+    match version {
+        0x0062_1202 => at(192 + 4),
+        0x0054_0104 => at(184 + 4),
+        0x0062_0105 => lane_average(table, 309, 8),
+        0x0062_0205 => lane_average(table, 317, 16),
+        _ => None,
+    }
+}
+
+fn lane_average(table: &[f32], base: usize, lanes: usize) -> Option<f64> {
+    let volts: Vec<f64> = (0..lanes)
+        .filter_map(|i| table.get(base + i))
+        .filter_map(|v| valid_range(*v as f64, 0.1, 2.0))
+        .collect();
+    if volts.len() * 2 < lanes {
+        return None;
+    }
+    valid_range(volts.iter().sum::<f64>() / volts.len() as f64, 0.1, 2.0)
+}
+
+// ---------------------------------------------------------------------------
 // 采集器状态（差分基线；轮询线程独占）
 // ---------------------------------------------------------------------------
 
@@ -220,11 +340,19 @@ pub struct Collector {
     disk_letters: Option<HashMap<u32, String>>,
     /// GPU 数据源（NVML+NVAPI，懒加载；失败后每轮重试加载）。
     gpu: Option<win::GpuSource>,
+    /// CPU 数据源（PawnIO，懒加载；失败 30s 后重试）。
+    cpu: Option<win::CpuSource>,
+    cpu_attempt: Option<Instant>,
+    /// PawnIO 状态灯（随 CPU 数据源加载结果更新）。
+    pawnio: &'static str,
 }
 
 impl Collector {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            pawnio: "unknown",
+            ..Self::default()
+        }
     }
 
     /// 采一轮快照。任何子项失败只让对应键缺失/回退，绝不整体报错。
@@ -232,16 +360,45 @@ impl Collector {
         let mut v: Vec<(String, String)> = Vec::with_capacity(80);
         let mut push = |k: &str, val: String| v.push((k.to_string(), val));
 
-        // ---- CPU（温度/电压/功耗待 PawnIO 阶段，先按缺失口径）----
-        push("TCPU", "0".into());
+        // ---- CPU（PawnIO：温度/电压/功耗/请求与有效频率）----
+        let cpu = self.cpu_reading();
+        let pick = |f: fn(&CpuReading) -> Option<f64>| cpu.as_ref().and_then(f);
+        push(
+            "TCPU",
+            pick(|r| r.temp_c).map(fmt_f0).unwrap_or_else(|| "0".into()),
+        );
         let (cpu_uti, cpu_max, cpu_clk) = self.cpu_load_and_clock();
         push("SCPUUTI", fmt_f1(cpu_uti));
         push("SCPUMAX", fmt_f1(cpu_max));
-        push("SCPUCLK", fmt_f0(cpu_clk));
-        // 有效频率 APERF/MPERF 在 PawnIO 阶段；本阶段与当前频率同源。
-        push("SCPUCLKEFF", fmt_f0(cpu_clk));
-        push("VCPU", "--".into());
-        push("PCPUPKG", "0".into());
+        // 请求频率优先 PawnIO 逐核最大；无驱动时回退 Windows 当前频率。
+        push(
+            "SCPUCLK",
+            fmt_f0(
+                pick(|r| r.clock_mhz)
+                    .filter(|v| *v > 0.0)
+                    .unwrap_or(cpu_clk),
+            ),
+        );
+        push(
+            "SCPUCLKEFF",
+            fmt_f0(
+                pick(|r| r.effective_mhz)
+                    .filter(|v| *v > 0.0)
+                    .unwrap_or(cpu_clk),
+            ),
+        );
+        push(
+            "VCPU",
+            pick(|r| r.voltage_v)
+                .map(fmt_f3)
+                .unwrap_or_else(|| "--".into()),
+        );
+        push(
+            "PCPUPKG",
+            pick(|r| r.power_w)
+                .map(fmt_f1)
+                .unwrap_or_else(|| "0".into()),
+        );
 
         // ---- 主板 SuperIO（IT8696E 待补）----
         push("TCHIP", "--".into());
@@ -280,12 +437,26 @@ impl Collector {
 
         // ---- 状态灯 ----
         push("__admin", if is_admin() { "true" } else { "false" }.into());
-        push("__pawnio_status", pawnio_status().into());
+        push("__pawnio_status", self.pawnio.into());
 
         HardwareSnapshot {
             values: v,
             fetched_at_ms: now_ms(),
         }
+    }
+
+    fn cpu_reading(&mut self) -> Option<CpuReading> {
+        if self.cpu.is_none()
+            && self
+                .cpu_attempt
+                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(30))
+        {
+            self.cpu_attempt = Some(Instant::now());
+            let (source, status) = win::CpuSource::load();
+            self.cpu = source;
+            self.pawnio = status;
+        }
+        self.cpu.as_mut().and_then(|c| c.read())
     }
 
     fn gpu_reading(&mut self) -> Option<GpuReading> {
@@ -429,6 +600,7 @@ struct DiskRow {
 mod win {
     use super::{DiskRow, NicRow};
     use std::collections::HashMap;
+    use std::time::Instant;
     use windows::Win32::NetworkManagement::IpHelper::{
         FreeMibTable, GetAdaptersAddresses, GetIfTable2, GAA_FLAG_SKIP_ANYCAST,
         GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
@@ -884,15 +1056,408 @@ mod win {
         }
     }
 
-    /// PawnIO 驱动可用性：打开设备成功 = installed，失败 = missing。
-    pub fn pawnio_status() -> &'static str {
-        match open_device("\\\\?\\GLOBALROOT\\Device\\PawnIO") {
-            Some(h) => {
-                unsafe { CloseHandle(h) };
-                "installed"
-            }
-            None => "missing",
+    // ---- CPU：PawnIO 签名模块（第 3 阶段）----
+    //
+    // 模块 .bin 为 PawnIO.Modules 0.2.12 官方签名版（LGPL-2.1-or-later，
+    // 见 native/resources/pawnio/NOTICE.md），include_bytes! 嵌入不落盘。
+    // 协议事实参考 Argus 的封装结构与 PawnIO.Modules 文档：每模块一个
+    // 设备句柄，LOAD 一次，EXECUTE 以 32 字节函数名 + u64 参数格调用。
+    // 只读：只调用 read 类入口，绝不写 MSR/SMU。Intel 留骨架（状态灯
+    // 正确、读数缺失），后续按 IntelMSR 模块补。
+
+    const PAWNIO_LOAD: u32 = (41394 << 16) | (0x821 << 2);
+    const PAWNIO_EXECUTE: u32 = (41394 << 16) | (0x841 << 2);
+    const AMD_ZEN_BIN: &[u8] = include_bytes!("../resources/pawnio/AMDFamily17.bin");
+    const RYZEN_SMU_BIN: &[u8] = include_bytes!("../resources/pawnio/RyzenSMU.bin");
+
+    /// 一个已加载模块的设备句柄（关闭即卸载）。
+    struct PawnModule(isize);
+    impl Drop for PawnModule {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
         }
+    }
+    impl PawnModule {
+        fn open(blob: &[u8]) -> Option<Self> {
+            // PawnIO 需读写打开（与磁盘只读打开不同）。
+            let w = wide(r"\\?\GLOBALROOT\Device\PawnIO");
+            let h = unsafe {
+                CreateFileW(
+                    w.as_ptr(),
+                    GENERIC_READ | 0x4000_0000, // GENERIC_WRITE
+                    FILE_SHARE_ALL,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    0,
+                )
+            };
+            if h == -1 || h == 0 {
+                return None;
+            }
+            let module = Self(h);
+            let mut returned: u32 = 0;
+            let ok = unsafe {
+                DeviceIoControl(
+                    h,
+                    PAWNIO_LOAD,
+                    blob.as_ptr() as *const core::ffi::c_void,
+                    blob.len() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            (ok != 0).then_some(module)
+        }
+
+        fn call(&self, function: &[u8], input: &[u64], output: &mut [u64]) -> bool {
+            if function.len() >= 32 || input.len() > 2 || output.len() > 512 {
+                return false;
+            }
+            let mut request = [0u64; 8];
+            let name =
+                unsafe { std::slice::from_raw_parts_mut(request.as_mut_ptr().cast::<u8>(), 32) };
+            name[..function.len()].copy_from_slice(function);
+            request[4..4 + input.len()].copy_from_slice(input);
+            let mut returned: u32 = 0;
+            let ok = unsafe {
+                DeviceIoControl(
+                    self.0,
+                    PAWNIO_EXECUTE,
+                    request.as_ptr() as *const core::ffi::c_void,
+                    (32 + input.len() * 8) as u32,
+                    if output.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        output.as_mut_ptr() as *mut core::ffi::c_void
+                    },
+                    std::mem::size_of_val(output) as u32,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            ok != 0 && returned as usize == std::mem::size_of_val(output)
+        }
+
+        fn read(&self, function: &[u8], input: &[u64]) -> Option<u64> {
+            let mut value = [0u64];
+            self.call(function, input, &mut value).then_some(value[0])
+        }
+        fn msr(&self, register: u32) -> Option<u64> {
+            self.read(b"ioctl_read_msr", &[register as u64])
+        }
+        fn smn(&self, register: u32) -> Option<u32> {
+            self.read(b"ioctl_read_smn", &[register as u64])
+                .map(|v| v as u32)
+        }
+    }
+
+    /// 与其他监控软件互斥 SMN 选择器（PCI 惯例全局互斥体），短超时抢占，
+    /// 抢不到跳过本轮 SMN/SMU 读取，不阻塞面板。
+    struct PciLock(isize);
+    impl PciLock {
+        fn acquire() -> Option<Self> {
+            // 签名与 app_win.rs 的同名 FFI 保持一致，避免 clashing 声明。
+            extern "system" {
+                fn CreateMutexW(
+                    attrs: *const core::ffi::c_void,
+                    initial_owner: i32,
+                    name: windows::core::PCWSTR,
+                ) -> windows::Win32::Foundation::HANDLE;
+                fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
+            }
+            let w = wide(r"Global\Access_PCI");
+            let handle =
+                unsafe { CreateMutexW(std::ptr::null(), 0, windows::core::PCWSTR(w.as_ptr())) };
+            let h = handle.0 as isize;
+            if h == 0 {
+                return None;
+            }
+            // WAIT_OBJECT_0=0 / WAIT_ABANDONED=0x80 均视为拿到。
+            let wait = unsafe { WaitForSingleObject(h, 20) };
+            if wait == 0 || wait == 0x80 {
+                Some(Self(h))
+            } else {
+                unsafe { CloseHandle(h) };
+                None
+            }
+        }
+    }
+    impl Drop for PciLock {
+        fn drop(&mut self) {
+            extern "system" {
+                fn ReleaseMutex(handle: isize) -> i32;
+            }
+            unsafe {
+                ReleaseMutex(self.0);
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// 线程亲和性守卫（逐逻辑核读 APERF/频率 MSR），析构恢复。
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct GroupAffinity {
+        mask: usize,
+        group: u16,
+        reserved: [u16; 3],
+    }
+    extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadGroupAffinity(
+            thread: isize,
+            affinity: *const GroupAffinity,
+            prev: *mut GroupAffinity,
+        ) -> i32;
+    }
+    struct Affinity(GroupAffinity);
+    impl Affinity {
+        fn set(group: u16, processor: u8) -> Option<Self> {
+            let next = GroupAffinity {
+                mask: 1usize.checked_shl(processor as u32)?,
+                group,
+                reserved: [0; 3],
+            };
+            let mut prev = GroupAffinity::default();
+            let ok = unsafe { SetThreadGroupAffinity(GetCurrentThread(), &next, &mut prev) };
+            (ok != 0).then_some(Self(prev))
+        }
+    }
+    impl Drop for Affinity {
+        fn drop(&mut self) {
+            unsafe {
+                SetThreadGroupAffinity(GetCurrentThread(), &self.0, std::ptr::null_mut());
+            }
+        }
+    }
+
+    fn cpu_identity() -> Option<(bool, u32, u32)> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::__cpuid;
+            let vendor = __cpuid(0);
+            let intel =
+                (vendor.ebx, vendor.edx, vendor.ecx) == (0x756e_6547, 0x4965_6e69, 0x6c65_746e);
+            let amd =
+                (vendor.ebx, vendor.edx, vendor.ecx) == (0x6874_7541, 0x6974_6e65, 0x444d_4163);
+            if !intel && !amd {
+                return None;
+            }
+            let id = __cpuid(1).eax;
+            let base_family = (id >> 8) & 15;
+            let family = base_family
+                + if base_family == 15 {
+                    (id >> 20) & 255
+                } else {
+                    0
+                };
+            let model = ((id >> 4) & 15)
+                | if matches!(base_family, 6 | 15) {
+                    (id >> 12) & 0xf0
+                } else {
+                    0
+                };
+            Some((intel, family, model))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        None
+    }
+
+    fn logical_processors() -> Vec<(u16, u8)> {
+        extern "system" {
+            fn GetActiveProcessorGroupCount() -> u16;
+            fn GetActiveProcessorCount(group: u16) -> u32;
+        }
+        let groups = unsafe { GetActiveProcessorGroupCount() }.max(1);
+        (0..groups)
+            .flat_map(|group| {
+                let count = unsafe { GetActiveProcessorCount(group) }.min(64);
+                (0..count).map(move |p| (group, p as u8))
+            })
+            .take(256)
+            .collect()
+    }
+
+    pub struct CpuSource {
+        family: u32,
+        zen: PawnModule,
+        smu: Option<PawnModule>,
+        smu_version: Option<u32>,
+        processors: Vec<(u16, u8)>,
+        bus_mhz: f64,
+        prev_energy: Option<(u32, Instant)>,
+        prev_aperf: Vec<Option<u64>>,
+        prev_aperf_at: Option<Instant>,
+        last_temp: Option<(Instant, f64)>,
+    }
+
+    impl CpuSource {
+        /// 返回 (数据源, PawnIO 状态灯)。驱动缺失 = (None, "missing")；
+        /// 驱动在但 CPU 不支持（Intel 骨架/老 AMD）= (None, "installed")。
+        pub fn load() -> (Option<Self>, &'static str) {
+            let Some((intel, family, _model)) = cpu_identity() else {
+                return (None, "unknown");
+            };
+            if intel || !(0x17..=0x1a).contains(&family) {
+                // Intel/老 AMD 本阶段不读数；只探驱动存在性给状态灯。
+                return match PawnModule::open(AMD_ZEN_BIN) {
+                    Some(_) => (None, "installed"),
+                    None => (None, "missing"),
+                };
+            }
+            let Some(zen) = PawnModule::open(AMD_ZEN_BIN) else {
+                return (None, "missing");
+            };
+            let processors = logical_processors();
+            // 总线频率：TSC 标称频率 / 标称倍频；取不到按 100MHz（BCLK 标称）。
+            let bus_mhz = zen
+                .msr(0xc001_0064)
+                .and_then(|v| super::amd_clock_mhz(family, v, 100.0))
+                .map(|nominal| nominal / 100.0)
+                .and_then(|ratio| tsc_mhz().map(|tsc| tsc / ratio))
+                .filter(|b| (40.0..=400.0).contains(b))
+                .unwrap_or(100.0);
+            let count = processors.len();
+            (
+                Some(Self {
+                    family,
+                    zen,
+                    smu: None,
+                    smu_version: None,
+                    processors,
+                    bus_mhz,
+                    prev_energy: None,
+                    prev_aperf: vec![None; count],
+                    prev_aperf_at: None,
+                    last_temp: None,
+                }),
+                "installed",
+            )
+        }
+
+        pub fn read(&mut self) -> Option<super::CpuReading> {
+            let now = Instant::now();
+            let mut r = super::CpuReading::default();
+
+            // 温度 + 电压走 SMN/SMU，需 PCI 互斥；抢不到保留 3s 内旧温度。
+            if let Some(_lock) = PciLock::acquire() {
+                if let Some(t) = self.zen.smn(0x0005_9800).and_then(super::amd_tctl_c) {
+                    self.last_temp = Some((now, t));
+                }
+                r.voltage_v = self.smu_voltage();
+            }
+            r.temp_c = self
+                .last_temp
+                .filter(|(at, _)| now.duration_since(*at).as_secs_f64() < 3.0)
+                .map(|(_, t)| t);
+
+            // 封装功耗：能量计数器差分（首轮只有基线）。
+            let unit = self
+                .zen
+                .msr(0xc001_0299)
+                .map(super::amd_energy_unit)
+                .unwrap_or(0.0);
+            if let Some(raw) = self.zen.msr(0xc001_029b) {
+                if let Some((prev, at)) = self.prev_energy.replace((raw as u32, now)) {
+                    r.power_w = super::energy_watts(
+                        prev,
+                        raw as u32,
+                        now.duration_since(at).as_secs_f64(),
+                        unit,
+                    );
+                }
+            } else {
+                self.prev_energy = None;
+            }
+
+            // 请求频率 + 有效频率：逐逻辑核绑亲和性读 MSR，取最大
+            // （对齐 sidecar SCPUCLK/SCPUCLKEFF 的 Max 口径）。
+            let dt = self
+                .prev_aperf_at
+                .map(|at| now.duration_since(at).as_secs_f64());
+            let mut aperf_now = vec![None; self.processors.len()];
+            for (i, &(group, processor)) in self.processors.iter().enumerate() {
+                let Some(_affinity) = Affinity::set(group, processor) else {
+                    continue;
+                };
+                if let Some(clk) = self
+                    .zen
+                    .msr(0xc001_0293)
+                    .and_then(|v| super::amd_clock_mhz(self.family, v, self.bus_mhz))
+                {
+                    r.clock_mhz = Some(r.clock_mhz.map_or(clk, |m: f64| m.max(clk)));
+                }
+                aperf_now[i] = self.zen.msr(0xc000_00e8);
+                if let (Some(prev), Some(cur), Some(dt)) = (self.prev_aperf[i], aperf_now[i], dt) {
+                    if let Some(mhz) = super::aperf_mhz(prev, cur, dt) {
+                        r.effective_mhz = Some(r.effective_mhz.map_or(mhz, |m: f64| m.max(mhz)));
+                    }
+                }
+            }
+            self.prev_aperf = aperf_now;
+            self.prev_aperf_at = Some(now);
+            Some(r)
+        }
+
+        fn smu_voltage(&mut self) -> Option<f64> {
+            if self.smu.is_none() {
+                self.smu = PawnModule::open(RYZEN_SMU_BIN);
+            }
+            let module = self.smu.as_ref()?;
+            if self.smu_version.is_none() {
+                let mut info = [0u64; 2];
+                if module.call(b"ioctl_resolve_pm_table", &[], &mut info)
+                    && info[0] <= u32::MAX as u64
+                {
+                    self.smu_version = Some(info[0] as u32);
+                } else {
+                    self.smu = None;
+                    return None;
+                }
+            }
+            let version = self.smu_version?;
+            let bytes = super::smu_table_bytes(version)?;
+            // SMU 邮箱偶发拒绝（ERROR_INTERNAL_ERROR）延时 10ms 重试一次。
+            if !module.call(b"ioctl_update_pm_table", &[], &mut []) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                if !module.call(b"ioctl_update_pm_table", &[], &mut []) {
+                    return None;
+                }
+            }
+            let cells = bytes.min(4096).div_ceil(8);
+            let mut raw = [0u64; 512];
+            if !module.call(b"ioctl_read_pm_table", &[], &mut raw[..cells]) {
+                return None;
+            }
+            let table: Vec<f32> = raw[..cells]
+                .iter()
+                .flat_map(|v| [f32::from_bits(*v as u32), f32::from_bits((v >> 32) as u32)])
+                .collect();
+            super::smu_core_voltage(version, &table)
+        }
+    }
+
+    fn tsc_mhz() -> Option<f64> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::__cpuid;
+            if __cpuid(0).eax >= 0x15 {
+                let v = __cpuid(0x15);
+                if v.eax != 0 && v.ebx != 0 && v.ecx != 0 {
+                    return super::valid_range(
+                        v.ecx as f64 * v.ebx as f64 / v.eax as f64 / 1e6,
+                        100.0,
+                        10000.0,
+                    );
+                }
+            }
+            None
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        None
     }
 
     // ---- GPU：NVML + NVAPI 动态加载（第 2 阶段）----
@@ -1238,6 +1803,7 @@ mod win {
 mod win {
     use super::{DiskRow, NicRow};
     use std::collections::HashMap;
+    use std::time::Instant;
     pub fn memory_mb() -> (f64, f64) {
         (0.0, 0.0)
     }
@@ -1265,8 +1831,14 @@ mod win {
     pub fn is_admin() -> bool {
         false
     }
-    pub fn pawnio_status() -> &'static str {
-        "unknown"
+    pub struct CpuSource;
+    impl CpuSource {
+        pub fn load() -> (Option<Self>, &'static str) {
+            (None, "unknown")
+        }
+        pub fn read(&mut self) -> Option<super::CpuReading> {
+            None
+        }
     }
 
     pub struct GpuSource;
@@ -1281,8 +1853,8 @@ mod win {
 }
 
 use win::{
-    cpu_clock_mhz, cpu_times, disk_letters, disk_rows, is_admin, memory_mb, nic_rows,
-    pawnio_status, primary_ip, uptime_secs,
+    cpu_clock_mhz, cpu_times, disk_letters, disk_rows, is_admin, memory_mb, nic_rows, primary_ip,
+    uptime_secs,
 };
 
 #[cfg(test)]
@@ -1415,6 +1987,54 @@ mod tests {
         assert_eq!(get("DGPU1GPU2"), "1234");
         assert_eq!(get("SUSEDVMEM"), "6144");
         assert_eq!(get("SFREEVEM"), "10241");
+    }
+
+    #[test]
+    fn cpu_conversions() {
+        // Tctl: 60°C = 480*0.125, raw 高位; -49 档 bit19
+        assert_eq!(amd_tctl_c(480 << 21), Some(60.0));
+        assert_eq!(amd_tctl_c((992 << 21) | (1 << 19)), Some(75.0));
+        assert_eq!(amd_tctl_c(0), None);
+        assert_eq!(amd_tctl_c(u32::MAX), None);
+        // 能量: ESU=16 -> 1/65536 J; 1 秒 65536 计数 = 1W; 回绕
+        assert_eq!(amd_energy_unit(16 << 8), 1.0 / 65536.0);
+        assert_eq!(energy_watts(0, 65536, 1.0, 1.0 / 65536.0), Some(1.0));
+        assert_eq!(energy_watts(u32::MAX - 99, 100, 1.0, 0.125), Some(25.0));
+        assert_eq!(energy_watts(0, 100, 0.01, 0.125), None);
+        // APERF: 1 秒 5.5e9 周期 = 5500MHz
+        assert_eq!(aperf_mhz(0, 5_500_000_000, 1.0), Some(5500.0));
+        assert_eq!(aperf_mhz(100, 50, 1.0), None);
+        // 请求频率: Zen5 FID 1100*0.05*100; Zen4 2*180/8*100
+        assert_eq!(amd_clock_mhz(0x1a, 1100, 100.0), Some(5500.0));
+        assert_eq!(amd_clock_mhz(0x19, 180 | (8 << 8), 100.0), Some(4500.0));
+        assert_eq!(amd_clock_mhz(0x19, 180, 100.0), None);
+    }
+
+    #[test]
+    fn smu_voltage_exact_version_only() {
+        assert_eq!(smu_table_bytes(0x0062_0105), Some(1828));
+        assert_eq!(smu_table_bytes(0x0062_9999), None);
+        // 9800X3D 单 CCD: 每核通道 base=309 共 8 路, 均值
+        let mut table = vec![0f32; 457];
+        for i in 0..8 {
+            table[309 + i] = 1.02;
+        }
+        assert_eq!(smu_core_voltage(0x0062_0105, &table), Some(1.02f32 as f64));
+        // 熔断通道为 0 被过滤, 有效不足半数不可信
+        table[309] = 0.0;
+        table[310] = 0.0;
+        assert!(smu_core_voltage(0x0062_0105, &table).is_some());
+        for i in 0..6 {
+            table[309 + i] = 0.0;
+        }
+        assert_eq!(smu_core_voltage(0x0062_0105, &table), None);
+        // SVI3 块版本: rail0 实测电压在块偏移+4
+        let mut t2 = vec![0f32; 613];
+        t2[(192 + 4) / 4] = 1.21;
+        assert_eq!(smu_core_voltage(0x0062_1202, &t2), Some(1.21f32 as f64));
+        // 未知版本绝不套布局
+        assert_eq!(smu_core_voltage(0x0062_9999, &t2), None);
+        assert_eq!(smu_core_voltage(0x0062_0105, &[]), None);
     }
 
     #[test]
