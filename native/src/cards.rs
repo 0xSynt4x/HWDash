@@ -1817,26 +1817,7 @@ fn draw_history(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     if graph.w < 20.0 || graph.h < 8.0 {
         return;
     }
-    // 网格：4 条水平线 + 底线（§6.4，虚线近似为低 alpha 实线）。
-    for i in 1..=4 {
-        let gy = graph.y + graph.h * i as f32 / 5.0;
-        r.line(
-            graph.x,
-            gy,
-            graph.right(),
-            gy,
-            ctx.extras.border.with_alpha(0.5),
-            0.5,
-        );
-    }
-    r.line(
-        graph.x,
-        graph.bottom(),
-        graph.right(),
-        graph.bottom(),
-        ctx.extras.border,
-        0.6,
-    );
+    // 只画三条曲线：无背景填充、无网格横线（实机反馈）。
     let history = &ctx.state.history;
     let series: [(&VecDeque<f32>, f32, Color); 3] = [
         (&history.cpu, 150.0, ctx.extras.chart_cpu),
@@ -1846,13 +1827,7 @@ fn draw_history(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     for (values, max, color) in series {
         let points = series_points(values, graph, max, history.capacity);
         if points.len() >= 2 {
-            r.polyline(
-                &points,
-                color.with_alpha(0.95),
-                1.1,
-                Some(color.with_alpha(0.10)),
-                Some(graph.bottom()),
-            );
+            r.polyline(&points, color.with_alpha(0.95), 1.1, None, None);
         } else if let Some(&(px, py)) = points.first() {
             r.circle(px, py, 2.0, Some(color), None);
         }
