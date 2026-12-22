@@ -81,12 +81,16 @@ mod imp {
     };
     use windows::Win32::Graphics::Direct2D::{
         D2D1CreateFactory, ID2D1Bitmap1, ID2D1Brush, ID2D1Device, ID2D1DeviceContext,
-        ID2D1Factory1, ID2D1Image, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-        D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-        D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
-        D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+        ID2D1Factory1, ID2D1Geometry, ID2D1Image, ID2D1Layer, ID2D1SolidColorBrush,
+        ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+        D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+        D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT,
+        D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
     };
-    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
+    };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
     };
@@ -104,7 +108,8 @@ mod imp {
     };
     use windows::Win32::Graphics::Dxgi::{
         IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGIOutput, IDXGISurface, IDXGISwapChain1,
-        DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_PRESENT, DXGI_SCALING_STRETCH,
         DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
@@ -145,14 +150,18 @@ mod imp {
         hr == D2DERR_RECREATE_TARGET
             || hr == DXGI_ERROR_DEVICE_REMOVED
             || hr == DXGI_ERROR_DEVICE_RESET
+            || hr == DXGI_ERROR_DEVICE_HUNG
+            || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR
     }
 
-    fn map_err(e: windows::core::Error) -> RenderError {
-        if is_device_lost(e.code()) {
-            RenderError::DeviceLost
-        } else {
-            RenderError::Other(e.to_string())
-        }
+    /// 一次 push_clip_rounded 的实际实现，pop 时按种配对清理。
+    enum ClipEntry {
+        /// 持有 layer 引用直到 pop（字段本身不读）。
+        #[allow(dead_code)]
+        Layer(ID2D1Layer),
+        AxisAligned,
+        /// 未在绘制中/参数无效时的占位，保证 push/pop 次数配对。
+        None,
     }
 
     /// 把交换链 backbuffer 绑为 D2D 绘制目标，返回目标位图（须持有，
@@ -198,11 +207,21 @@ mod imp {
         scale: f32,
         drawing: bool,
         device_lost: bool,
+        clips: Vec<ClipEntry>,
     }
 
     impl Renderer {
-        /// hwnd 为 isize 形式的 HWND。无 GPU 时回退 WARP，保证能启动。
+        /// hwnd 为 isize 形式的 HWND。硬件链任一步失败则整链回退 WARP
+        /// （软件光栅，保证能启动），而不是只在 D3D11CreateDevice 一步回退。
         pub fn new(hwnd: isize) -> Result<Self, String> {
+            match Self::try_new(hwnd, D3D_DRIVER_TYPE_HARDWARE) {
+                Ok(renderer) => Ok(renderer),
+                Err(hardware_err) => Self::try_new(hwnd, D3D_DRIVER_TYPE_WARP)
+                    .map_err(|warp_err| format!("hardware: {hardware_err}; WARP: {warp_err}")),
+            }
+        }
+
+        fn try_new(hwnd: isize, driver: D3D_DRIVER_TYPE) -> Result<Self, String> {
             let hwnd = HWND(hwnd as *mut core::ffi::c_void);
             let (width, height) = unsafe {
                 let mut rc = RECT::default();
@@ -213,35 +232,23 @@ mod imp {
                 )
             };
 
-            // D3D11 设备：硬件优先，失败回退 WARP（软件光栅，保证能启动）。
-            let mut d3d_device: Option<ID3D11Device> = None;
-            let mut last_err = None;
-            for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
-                let mut dev: Option<ID3D11Device> = None;
-                let r = unsafe {
-                    D3D11CreateDevice(
-                        None::<&IDXGIAdapter>,
-                        driver,
-                        Default::default(),
-                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                        None,
-                        D3D11_SDK_VERSION,
-                        Some(&mut dev),
-                        None,
-                        None,
-                    )
-                };
-                match r {
-                    Ok(()) if dev.is_some() => {
-                        d3d_device = dev;
-                        break;
-                    }
-                    Ok(()) => last_err = Some("D3D11CreateDevice returned no device".into()),
-                    Err(e) => last_err = Some(e.to_string()),
-                }
+            let mut dev: Option<ID3D11Device> = None;
+            unsafe {
+                D3D11CreateDevice(
+                    None::<&IDXGIAdapter>,
+                    driver,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    None,
+                )
             }
+            .map_err(|e| e.to_string())?;
             let d3d_device =
-                d3d_device.ok_or_else(|| last_err.unwrap_or_else(|| "D3D11 unavailable".into()))?;
+                dev.ok_or_else(|| "D3D11CreateDevice returned no device".to_string())?;
             let dxgi_device: IDXGIDevice = d3d_device.cast().map_err(|e| e.to_string())?;
 
             // 交换链（composition 用，预乘 alpha 逐像素透明）。
@@ -329,6 +336,7 @@ mod imp {
                 scale: 1.0,
                 drawing: false,
                 device_lost: false,
+                clips: Vec::new(),
             })
         }
 
@@ -374,10 +382,75 @@ mod imp {
             };
         }
 
+        /// 圆角矩形裁剪（layer + 圆角几何 mask）。创建失败时退化为
+        /// 轴对齐裁剪近似。每次 push 都入栈一项（哪怕未在绘制中），
+        /// pop_clip / end 保证配对清理，不会把裁剪泄漏到下一帧。
+        pub fn push_clip_rounded(&mut self, rect: RectF, radius: f32) {
+            if self.device_lost || !self.drawing || rect.w <= 0.0 || rect.h <= 0.0 {
+                self.clips.push(ClipEntry::None);
+                return;
+            }
+            let r = radius.clamp(0.0, rect.w.min(rect.h) / 2.0);
+            let rounded = D2D1_ROUNDED_RECT {
+                rect: rect_f(rect),
+                radiusX: r,
+                radiusY: r,
+            };
+            let geometry = unsafe { self.d2d_factory.CreateRoundedRectangleGeometry(&rounded) }
+                .and_then(|g| g.cast::<ID2D1Geometry>());
+            let layer = unsafe { self.ctx.CreateLayer(None) };
+            if let (Ok(geometry), Ok(layer)) = (geometry, layer) {
+                let mut params = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: rect_f(rect),
+                    geometricMask: std::mem::ManuallyDrop::new(Some(geometry)),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: 1.0,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                };
+                unsafe {
+                    self.ctx.PushLayer(&params, &layer);
+                    // PushLayer 已 AddRef mask，释放本处持有的引用。
+                    std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+                }
+                self.clips.push(ClipEntry::Layer(layer));
+            } else {
+                unsafe {
+                    self.ctx
+                        .PushAxisAlignedClip(&rect_f(rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+                };
+                self.clips.push(ClipEntry::AxisAligned);
+            }
+        }
+
+        pub fn pop_clip(&mut self) {
+            let Some(entry) = self.clips.pop() else {
+                return;
+            };
+            if !self.drawing {
+                return;
+            }
+            match entry {
+                ClipEntry::Layer(_) => unsafe { self.ctx.PopLayer() },
+                ClipEntry::AxisAligned => unsafe { self.ctx.PopAxisAlignedClip() },
+                ClipEntry::None => {}
+            }
+        }
+
+        fn clear_clips(&mut self) {
+            while !self.clips.is_empty() {
+                self.pop_clip();
+            }
+        }
+
         pub fn begin(&mut self, clear: Color) {
             if self.device_lost || self.drawing {
                 return;
             }
+            // 上一帧若异常未走完 end，这里兜底清掉残留裁剪记录
+            // （此时未在绘制中，pop 只丢弃记录、不调 D2D）。
+            self.clear_clips();
             unsafe {
                 self.ctx.BeginDraw();
                 let s = self.scale;
@@ -407,26 +480,28 @@ mod imp {
         pub fn end(&mut self) -> Result<(), RenderError> {
             if self.device_lost {
                 self.drawing = false;
+                self.clear_clips();
                 return Err(RenderError::DeviceLost);
             }
             if self.drawing {
+                // 调用方漏 pop 时在此配对清理，裁剪不跨帧泄漏。
+                self.clear_clips();
                 self.drawing = false;
-                unsafe { self.ctx.EndDraw(None, None) }.map_err(|e| {
-                    let err = map_err(e);
-                    if matches!(err, RenderError::DeviceLost) {
-                        self.device_lost = true;
-                    }
-                    err
-                })?;
-            }
-            let hr = unsafe { self.swapchain.Present(1, DXGI_PRESENT::default()) };
-            if hr.is_err() {
-                if is_device_lost(hr) {
+                // EndDraw 失败一律按设备丢失上报：重建整个 Renderer
+                // 成本低，不必区分具体错误码（已知丢失码见 is_device_lost）。
+                if let Err(e) = unsafe { self.ctx.EndDraw(None, None) } {
+                    let _known_lost = is_device_lost(e.code());
                     self.device_lost = true;
-                    Err(RenderError::DeviceLost)
-                } else {
-                    Err(RenderError::Other(format!("Present failed: {hr:?}")))
+                    return Err(RenderError::DeviceLost);
                 }
+            }
+            // SyncInterval=0：数据 2Hz 刷新，不等 vsync，避免拖动/多窗口
+            // 时 Present 阻塞消息循环。
+            let hr = unsafe { self.swapchain.Present(0, DXGI_PRESENT::default()) };
+            if hr.is_err() {
+                let _known_lost = is_device_lost(hr);
+                self.device_lost = true;
+                Err(RenderError::DeviceLost)
             } else {
                 Ok(())
             }
@@ -481,6 +556,8 @@ mod imp {
             }
         }
 
+        // 冻结签名保留（当前调用方改用 fill_rounded）。
+        #[allow(dead_code)]
         pub fn fill_rect(&mut self, rect: RectF, color: Color) {
             if self.device_lost || color.a <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
                 return;
@@ -551,12 +628,23 @@ mod imp {
             fill: Option<Color>,
             baseline_y: Option<f32>,
         ) {
-            if self.device_lost || points.len() < 2 {
+            if self.device_lost {
                 return;
             }
-            let pts: Vec<[f32; 2]> = points.iter().map(|&(x, y)| [x, y]).collect();
+            // 入口过滤非有限坐标，避免 NaN/∞ 污染几何（整条线消失）。
+            let pts: Vec<[f32; 2]> = points
+                .iter()
+                .filter(|&&(x, y)| x.is_finite() && y.is_finite())
+                .map(|&(x, y)| [x, y])
+                .collect();
+            if pts.len() < 2 {
+                return;
+            }
 
-            if let (Some(fill_color), Some(base)) = (fill.filter(|c| c.a > 0.0), baseline_y) {
+            if let (Some(fill_color), Some(base)) = (
+                fill.filter(|c| c.a > 0.0),
+                baseline_y.filter(|b| b.is_finite()),
+            ) {
                 if let (Ok(geo), Some(brush)) = (
                     unsafe { self.d2d_factory.CreatePathGeometry() },
                     self.brush(fill_color),
@@ -608,9 +696,11 @@ mod imp {
             }
             // Digital 暂用 Consolas：Digital-7 嵌入字体（AddFontResourceEx /
             // IDWriteFontCollectionLoader）留待 Windows 实机 spike 验证后接入。
-            let family = match style.family {
-                FontFamily::Ui => "Microsoft YaHei UI",
-                FontFamily::Mono | FontFamily::Digital => "Consolas",
+            let families: &[&str] = match style.family {
+                FontFamily::Ui => &["Microsoft YaHei UI", "Segoe UI", "Microsoft YaHei"],
+                FontFamily::Mono | FontFamily::Digital => {
+                    &["Consolas", "Segoe UI", "Microsoft YaHei UI"]
+                }
             };
             let weight = if style.bold {
                 DWRITE_FONT_WEIGHT_BOLD
@@ -633,9 +723,16 @@ mod imp {
                     )
                 }
             };
-            // 指定字体不可用时回退系统默认（空家族名）；中文字符另有
-            // DirectWrite 系统字体回退兜底。
-            let format = create(family).or_else(|_| create("")).ok()?;
+            // 依次试候选家族名，不用空家族名（行为不确定）；中文字符
+            // 另有 DirectWrite 系统字体回退兜底。
+            let mut format = None;
+            for name in families {
+                if let Ok(created) = create(name) {
+                    format = Some(created);
+                    break;
+                }
+            }
+            let format = format?;
             unsafe {
                 let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 // 超出宽度省略号截断（单行）。
@@ -720,6 +817,10 @@ mod imp {
         pub fn set_scale(&mut self, scale: f32) {
             let _ = scale;
         }
+        pub fn push_clip_rounded(&mut self, rect: RectF, radius: f32) {
+            let _ = (rect, radius);
+        }
+        pub fn pop_clip(&mut self) {}
         pub fn begin(&mut self, clear: Color) {
             let _ = clear;
         }

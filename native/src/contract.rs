@@ -591,6 +591,9 @@ pub enum AppMsg {
     Hardware(Result<HardwareSnapshot, String>),
     HddRefresh(Result<HardwareSnapshot, String>),
     Weather(Result<Weather, String>),
+    /// 天气目标被清空（省/市任一为空）：窗口线程应清掉已显示的天气。
+    /// 经 WM_APP_WEATHER 通道发送。
+    WeatherCleared,
     SidecarRunning(bool),
 }
 

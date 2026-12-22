@@ -14,7 +14,31 @@ use crate::contract::{Settings, WidgetStates, WindowState};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+
+/// settings.json 存在但读不出来（权限/锁定等非 NotFound 错误）时置位：
+/// 此时内存里只有默认值，后续 write_settings 拒绝覆盖原文件，
+/// 免得把读不到的真实配置冲掉。成功读到文件（或文件确实不存在）后清零。
+static SETTINGS_UNREADABLE: AtomicBool = AtomicBool::new(false);
+/// widget-window-state.json 同上（write_widget_states 拒绝覆盖）。
+static WIDGET_STATES_UNREADABLE: AtomicBool = AtomicBool::new(false);
+
+/// 剥掉 UTF-8 BOM：记事本等编辑器保存的 JSON 常带 BOM，
+/// serde_json 不接受，剥掉后按正常 JSON 解析。
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
+
+/// 不可读文件拒绝覆盖的统一错误文案。
+fn refuse_overwrite_err(path: &Path) -> String {
+    format!(
+        "Refusing to overwrite {}: the file exists but could not be read earlier \
+         (permission/lock error), so the in-memory values are defaults. \
+         Fix access to the file and restart HWDash before saving.",
+        path.display()
+    )
+}
 
 /// 进程内文件锁（沿用旧版 settings.rs 的 FILE_LOCK，扩到三份文件共用，
 /// 避免窗口状态与设置并发写时临时文件/备份互相踩）。
@@ -77,6 +101,36 @@ fn backup_corrupt_file(path: &Path, original_bytes: &[u8]) {
         parent.join(name)
     };
 
+    // 去重：已有备份（.bak 或 .bak.<时间戳>…）内容与待备份字节完全相同
+    // 就不新建。损坏文件每次启动都会被读一次，不去重会攒出一串时间戳备份。
+    let bak_prefix = format!("{}.bak", file_name.to_string_lossy());
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name != bak_prefix && !name.starts_with(&format!("{bak_prefix}.")) {
+                continue;
+            }
+            // 先比长度再读内容，避免无谓读大文件。
+            let same_len = entry
+                .metadata()
+                .map(|m| m.is_file() && m.len() == original_bytes.len() as u64)
+                .unwrap_or(false);
+            if same_len
+                && fs::read(entry.path())
+                    .map(|existing| existing == original_bytes)
+                    .unwrap_or(false)
+            {
+                eprintln!(
+                    "[HWDash] Corrupt file {} already backed up as {}; skipping duplicate backup.",
+                    path.display(),
+                    entry.path().display()
+                );
+                return;
+            }
+        }
+    }
+
     let mut candidates = vec![with_suffix(".bak")];
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -138,12 +192,33 @@ pub fn read_settings() -> Settings {
 }
 
 fn read_settings_at(path: &Path) -> Settings {
+    read_settings_at_flagged(path, &SETTINGS_UNREADABLE)
+}
+
+fn read_settings_at_flagged(path: &Path, unreadable: &AtomicBool) -> Settings {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        // 缺失（或其它读错误）回默认、不建文件，与旧版一致。
-        Err(_) => return Settings::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // 文件确实不存在：回默认、不建文件（与旧版一致），写盘不受限。
+            unreadable.store(false, Ordering::SeqCst);
+            return Settings::default();
+        }
+        Err(e) => {
+            // 权限/锁定等读错误：文件在但读不到，内存里只有默认值。
+            // 标记不可读，后续 write_settings 拒绝覆盖，保住真实配置。
+            unreadable.store(true, Ordering::SeqCst);
+            eprintln!(
+                "[HWDash] settings.json could not be read at {}: {e}. \
+                 Falling back to defaults; saving is disabled until it can be read.",
+                path.display()
+            );
+            return Settings::default();
+        }
     };
-    match serde_json::from_slice::<Settings>(&bytes) {
+    // 读到了字节（哪怕内容损坏）：不再是不可读状态，允许写盘
+    // （损坏走备份后回默认、写合并结果的既有路径）。
+    unreadable.store(false, Ordering::SeqCst);
+    match serde_json::from_slice::<Settings>(strip_utf8_bom(&bytes)) {
         Ok(settings) => settings,
         Err(e) => {
             eprintln!(
@@ -167,12 +242,54 @@ fn write_settings_at(
     incoming: &Settings,
     base: &Settings,
 ) -> Result<Settings, String> {
+    write_settings_at_flagged(path, incoming, base, &SETTINGS_UNREADABLE)
+}
+
+fn write_settings_at_flagged(
+    path: &Path,
+    incoming: &Settings,
+    base: &Settings,
+    unreadable: &AtomicBool,
+) -> Result<Settings, String> {
+    // 文件曾读不出来（权限/锁定）：拒绝用默认值覆盖真实配置。
+    if unreadable.load(Ordering::SeqCst) {
+        return Err(refuse_overwrite_err(path));
+    }
     // 持锁读磁盘当前值再合并：多窗口并发改不同字段互不覆盖。
-    // 磁盘文件损坏时 read_settings_at 已备份并回默认，合并以默认值为底。
-    let disk = read_settings_at(path);
-    let merged = merge_settings(&disk, incoming, base);
+    // 磁盘文件损坏时 read_settings_at 已备份并回默认，合并以默认值为底；
+    // 若这次读又撞上权限/锁定错误，同样拒绝覆盖。
+    let disk = read_settings_at_flagged(path, unreadable);
+    if unreadable.load(Ordering::SeqCst) {
+        return Err(refuse_overwrite_err(path));
+    }
+    let mut merged = merge_settings(&disk, incoming, base);
+    clamp_settings_f64(&mut merged);
     atomic_write_json(path, &merged)?;
     Ok(merged)
+}
+
+/// 写盘前钳制 settings 全部 f64：越界钳到边界，非有限（NaN/±∞）
+/// 回该字段默认值。NaN/±∞ 序列化为 null 会让下次读盘整份回默认，
+/// 越界 zoom/经纬度则会让绘制与天气定位失常，都在写盘这一关拦住。
+fn clamp_settings_f64(settings: &mut Settings) {
+    let defaults = Settings::default();
+    settings.zoom = clamp_f64(settings.zoom, 0.3, 3.0, defaults.zoom);
+    settings.latitude = clamp_f64(settings.latitude, -90.0, 90.0, defaults.latitude);
+    settings.longitude = clamp_f64(settings.longitude, -180.0, 180.0, defaults.longitude);
+    settings.card_palette.strength = clamp_f64(
+        settings.card_palette.strength,
+        0.0,
+        12.0,
+        defaults.card_palette.strength,
+    );
+}
+
+fn clamp_f64(value: f64, min: f64, max: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
 }
 
 /// 三方合并（照旧版 merge_settings）：以磁盘当前值为底，逐字段比较
@@ -220,7 +337,7 @@ pub fn read_window_state() -> Option<WindowState> {
 
 fn read_window_state_at(path: &Path) -> Option<WindowState> {
     let bytes = fs::read(path).ok()?;
-    match serde_json::from_slice::<WindowState>(&bytes) {
+    match serde_json::from_slice::<WindowState>(strip_utf8_bom(&bytes)) {
         Ok(state) => Some(state),
         Err(e) => {
             eprintln!(
@@ -252,11 +369,30 @@ pub fn read_widget_states() -> WidgetStates {
 }
 
 fn read_widget_states_at(path: &Path) -> WidgetStates {
+    read_widget_states_at_flagged(path, &WIDGET_STATES_UNREADABLE)
+}
+
+fn read_widget_states_at_flagged(path: &Path, unreadable: &AtomicBool) -> WidgetStates {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(_) => return WidgetStates::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            unreadable.store(false, Ordering::SeqCst);
+            return WidgetStates::new();
+        }
+        Err(e) => {
+            // 与 settings 同理：文件在但读不到，标记不可读，
+            // 后续 write_widget_states 拒绝用空表覆盖真实记录。
+            unreadable.store(true, Ordering::SeqCst);
+            eprintln!(
+                "[HWDash] Widget window state could not be read at {}: {e}. \
+                 Saving is disabled until it can be read.",
+                path.display()
+            );
+            return WidgetStates::new();
+        }
     };
-    match serde_json::from_slice::<WidgetStates>(&bytes) {
+    unreadable.store(false, Ordering::SeqCst);
+    match serde_json::from_slice::<WidgetStates>(strip_utf8_bom(&bytes)) {
         Ok(states) => states,
         Err(e) => {
             eprintln!(
@@ -278,6 +414,17 @@ pub fn write_widget_states(states: &WidgetStates) -> Result<(), String> {
 }
 
 fn write_widget_states_at(path: &Path, states: &WidgetStates) -> Result<(), String> {
+    write_widget_states_at_flagged(path, states, &WIDGET_STATES_UNREADABLE)
+}
+
+fn write_widget_states_at_flagged(
+    path: &Path,
+    states: &WidgetStates,
+    unreadable: &AtomicBool,
+) -> Result<(), String> {
+    if unreadable.load(Ordering::SeqCst) {
+        return Err(refuse_overwrite_err(path));
+    }
     let mut clamped = states.clone();
     for state in clamped.values_mut() {
         state.zoom = if state.zoom.is_finite() {
@@ -896,6 +1043,164 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.join("widget-window-state.json.bak")).unwrap(),
             corrupt
+        );
+    }
+
+    // --- BOM / 不可读拒绝覆盖 / f64 钳制 / 备份去重 -----------------------
+
+    #[test]
+    fn utf8_bom_is_stripped_before_parsing_all_three_files() {
+        let dir = TempDir::new("bom");
+        let bom = [0xEF, 0xBB, 0xBF];
+
+        let settings_path = dir.join("settings.json");
+        let mut bytes = bom.to_vec();
+        bytes.extend_from_slice(br#"{"theme": "light", "zoom": 1.5}"#);
+        fs::write(&settings_path, &bytes).unwrap();
+        let settings = read_settings_at(&settings_path);
+        assert_eq!(settings.theme, "light");
+        assert_eq!(settings.zoom, 1.5);
+        // 带 BOM 且能解析的文件不产生备份。
+        assert!(!dir.join("settings.json.bak").exists());
+
+        let window_path = dir.join("window-state.json");
+        let mut bytes = bom.to_vec();
+        bytes.extend_from_slice(br#"{"x": 10, "y": -5}"#);
+        fs::write(&window_path, &bytes).unwrap();
+        assert_eq!(
+            read_window_state_at(&window_path).map(|s| (s.x, s.y)),
+            Some((10, -5))
+        );
+
+        let widget_path = dir.join("widget-window-state.json");
+        let mut bytes = bom.to_vec();
+        bytes.extend_from_slice(br#"{"cpu": {"x": 1, "y": 2, "width": 300, "height": 200}}"#);
+        fs::write(&widget_path, &bytes).unwrap();
+        assert_eq!(read_widget_states_at(&widget_path)["cpu"].width, 300);
+    }
+
+    #[test]
+    fn unreadable_settings_refuses_overwrite_until_readable_again() {
+        let dir = TempDir::new("settings-unreadable");
+        // 路径是一个目录：fs::read 必然失败且不是 NotFound，
+        // 跨平台模拟权限/锁定读错误。
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&path).unwrap();
+        let unreadable = AtomicBool::new(false);
+
+        assert_eq!(
+            read_settings_at_flagged(&path, &unreadable),
+            Settings::default()
+        );
+        assert!(unreadable.load(Ordering::SeqCst));
+
+        let err = write_settings_at_flagged(
+            &path,
+            &Settings::default(),
+            &Settings::default(),
+            &unreadable,
+        )
+        .expect_err("write must refuse to overwrite an unreadable file");
+        assert!(err.contains("Refusing to overwrite"), "{err}");
+        assert!(path.is_dir(), "original file must be untouched");
+
+        // 文件消失（NotFound）后标记清零，写盘恢复。
+        fs::remove_dir_all(&path).unwrap();
+        assert_eq!(
+            read_settings_at_flagged(&path, &unreadable),
+            Settings::default()
+        );
+        assert!(!unreadable.load(Ordering::SeqCst));
+        write_settings_at_flagged(
+            &path,
+            &Settings::default(),
+            &Settings::default(),
+            &unreadable,
+        )
+        .expect("write should succeed once the file is gone/readable");
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn unreadable_widget_states_refuses_overwrite() {
+        let dir = TempDir::new("widget-unreadable");
+        let path = dir.join("widget-window-state.json");
+        fs::create_dir_all(&path).unwrap();
+        let unreadable = AtomicBool::new(false);
+
+        assert!(read_widget_states_at_flagged(&path, &unreadable).is_empty());
+        assert!(unreadable.load(Ordering::SeqCst));
+
+        let err = write_widget_states_at_flagged(&path, &WidgetStates::new(), &unreadable)
+            .expect_err("write must refuse to overwrite an unreadable file");
+        assert!(err.contains("Refusing to overwrite"), "{err}");
+        assert!(path.is_dir(), "original file must be untouched");
+    }
+
+    #[test]
+    fn settings_f64_fields_are_clamped_on_write() {
+        let dir = TempDir::new("settings-f64-clamp");
+        let path = dir.join("settings.json");
+        let base = Settings::default();
+
+        // 越界钳到边界、非有限回默认（zoom/strength 默认 1.0/4.0，经纬度 0.0）。
+        let mut incoming = base.clone();
+        incoming.zoom = f64::NAN;
+        incoming.latitude = 999.0;
+        incoming.longitude = -999.0;
+        incoming.card_palette.strength = f64::INFINITY;
+        let merged = write_settings_at(&path, &incoming, &base).unwrap();
+        assert_eq!(merged.zoom, 1.0);
+        assert_eq!(merged.latitude, 90.0);
+        assert_eq!(merged.longitude, -180.0);
+        assert_eq!(merged.card_palette.strength, 4.0);
+        // 落盘值与返回的合并结果一致（不写 null 毒化下次读盘）。
+        assert_eq!(read_settings_at(&path), merged);
+
+        // 另一侧边界。
+        let mut incoming2 = merged.clone();
+        incoming2.zoom = 0.01;
+        incoming2.latitude = f64::NEG_INFINITY;
+        incoming2.longitude = 181.0;
+        incoming2.card_palette.strength = -5.0;
+        let merged2 = write_settings_at(&path, &incoming2, &merged).unwrap();
+        assert_eq!(merged2.zoom, 0.3);
+        assert_eq!(merged2.latitude, 0.0);
+        assert_eq!(merged2.longitude, 180.0);
+        assert_eq!(merged2.card_palette.strength, 0.0);
+
+        let mut incoming3 = merged2.clone();
+        incoming3.zoom = 100.0;
+        incoming3.card_palette.strength = 100.0;
+        let merged3 = write_settings_at(&path, &incoming3, &merged2).unwrap();
+        assert_eq!(merged3.zoom, 3.0);
+        assert_eq!(merged3.card_palette.strength, 12.0);
+    }
+
+    #[test]
+    fn corrupt_backup_dedupes_identical_content() {
+        let dir = TempDir::new("corrupt-backup-dedup");
+        let path = dir.join("settings.json");
+        fs::write(&path, "garbage!!").unwrap();
+
+        // 同一份损坏内容反复读，只留一份备份，不攒时间戳备份。
+        assert_eq!(read_settings_at(&path), Settings::default());
+        assert_eq!(read_settings_at(&path), Settings::default());
+        assert_eq!(read_settings_at(&path), Settings::default());
+        assert_eq!(dir.file_names(), vec!["settings.json", "settings.json.bak"]);
+        assert_eq!(
+            fs::read_to_string(dir.join("settings.json.bak")).unwrap(),
+            "garbage!!"
+        );
+
+        // 内容变了才再备份一份（带时间戳后缀，不覆盖旧备份）。
+        fs::write(&path, "different garbage").unwrap();
+        assert_eq!(read_settings_at(&path), Settings::default());
+        let names = dir.file_names();
+        assert_eq!(names.len(), 3, "files: {names:?}");
+        assert_eq!(
+            fs::read_to_string(dir.join("settings.json.bak")).unwrap(),
+            "garbage!!"
         );
     }
 

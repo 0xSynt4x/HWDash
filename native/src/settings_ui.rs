@@ -16,6 +16,10 @@
 //!   `apply_color_pick` 回填。点击「复制配色」同理：调 `take_copy_text`
 //!   取文本写剪贴板。两者都返回 `SettingsAction::None`（草稿未变）。
 //! - 滑杆拖动：鼠标按下调 `on_click`、移动调 `on_drag`、抬起调 `on_release`。
+//!   只有按下命中滑杆轨道/手柄才进入拖动，`on_drag` 路过滑杆不认领。
+//! - 保存/取消按下只记录，`on_release` 时指针仍在按钮上才执行（拖开
+//!   松手即放弃）；其余按钮保持按下触发。app 须处理 `on_release`
+//!   返回的动作（Save/Cancel 由此产生）。
 use crate::contract::{CardKind, CardPaletteSettings, Color, RectF, Settings};
 use crate::render::{FontFamily, Renderer, TextAlign, TextStyle};
 
@@ -134,6 +138,11 @@ pub struct SettingsUi {
     last_rect: RectF,
     focus: usize, // FOCUS_ORDER 下标
     dragging: Option<Slider>,
+    /// 按下待抬起确认的按钮（仅 Save/Cancel）。
+    pressed: Option<Control>,
+    /// 最近一次指针位置（on_click/on_drag 更新），on_release 据此
+    /// 判断松手时是否仍在按下记录的按钮上。
+    last_pointer: Option<(f32, f32)>,
     pending_color_pick: Option<CardKind>,
     copy_text: Option<String>,
     status: Option<String>,
@@ -149,6 +158,8 @@ impl SettingsUi {
             // 初始焦点落在「保存」，误按 Enter 不会改动设置。
             focus: FOCUS_ORDER.len() - 1,
             dragging: None,
+            pressed: None,
+            last_pointer: None,
             pending_color_pick: None,
             copy_text: None,
             status: None,
@@ -170,13 +181,29 @@ impl SettingsUi {
 
     /// 取走待选色请求（点击色块后产生）；app 弹 ChooseColorW 后调 apply_color_pick。
     pub fn take_color_pick_request(&mut self) -> Option<CardKind> {
-        self.pending_color_pick.take()
+        let request = self.pending_color_pick.take();
+        if request.is_some() && self.status.as_deref() == Some("请选择颜色…") {
+            // app 随即弹模态选色框；用户取消时 app 不回填，若不清掉，
+            // 状态行会一直卡在「请选择颜色…」。取消/非法由
+            // apply_color_pick 给出明确状态。
+            self.status = None;
+        }
+        request
     }
 
     /// ChooseColorW 结果回填：校验 #RRGGBB（容忍缺 #，与旧版色号框一致），
     /// 转大写并自动启用底色（旧版行为）；非法返回 None 且不改草稿。
     pub fn apply_color_pick(&mut self, kind: CardKind, hex: &str) -> SettingsAction {
         let Some(normalized) = normalize_hex(hex) else {
+            // 取消（空串）/非法都不改草稿，且状态行不卡「请选择颜色…」。
+            self.status = Some(
+                if hex.trim().is_empty() {
+                    "已取消选色。"
+                } else {
+                    "颜色无效，未更改。"
+                }
+                .to_string(),
+            );
             return SettingsAction::None;
         };
         self.draft.card_palette.colors.set(kind, normalized);
@@ -186,13 +213,23 @@ impl SettingsUi {
     }
 
     /// 取走「复制配色」生成的文本（格式与旧版一致），app 写剪贴板。
+    /// 状态行只说文本已生成，不预设剪贴板写入成功。
     pub fn take_copy_text(&mut self) -> Option<String> {
         self.copy_text.take()
     }
 
-    /// 鼠标抬起：结束滑杆拖动。
-    pub fn on_release(&mut self) {
+    /// 鼠标抬起：结束滑杆拖动；Save/Cancel 按下记录在此确认——
+    /// 指针仍在该按钮上才执行，拖开松手返回 None。app 须处理返回值。
+    pub fn on_release(&mut self) -> SettingsAction {
         self.dragging = None;
+        let Some(control) = self.pressed.take() else {
+            return SettingsAction::None;
+        };
+        let l = layout(self.last_rect);
+        match self.last_pointer {
+            Some((x, y)) if control_rect(&l, control).contains(x, y) => self.activate(control),
+            _ => SettingsAction::None,
+        }
     }
 
     pub fn draw(&mut self, renderer: &mut Renderer, rect: RectF) {
@@ -418,6 +455,8 @@ impl SettingsUi {
     }
 
     pub fn on_click(&mut self, x: f32, y: f32) -> SettingsAction {
+        self.last_pointer = Some((x, y));
+        self.pressed = None;
         let l = layout(self.last_rect);
         // 滑杆优先（轨道细，命中带上下放宽）
         for (kind, track) in [
@@ -432,6 +471,12 @@ impl SettingsUi {
         for control in FOCUS_ORDER {
             if control_rect(&l, *control).contains(x, y) {
                 self.focus = FOCUS_ORDER.iter().position(|c| c == control).unwrap_or(0);
+                // Save/Cancel 按下只记录，抬起时仍在按钮上才执行；
+                // 其余按钮按下即触发。
+                if matches!(control, Control::Save | Control::Cancel) {
+                    self.pressed = Some(*control);
+                    return SettingsAction::None;
+                }
                 return self.activate(*control);
             }
         }
@@ -439,33 +484,13 @@ impl SettingsUi {
     }
 
     pub fn on_drag(&mut self, x: f32, y: f32) -> SettingsAction {
-        let l = layout(self.last_rect);
-        let kind = match self.dragging {
-            Some(kind) => kind,
-            None => {
-                // 未经 on_click 直接拖：按 y 带 + x 邻近认领滑杆（拖出轨道钳制）。
-                let mut found = None;
-                for (kind, track) in [
-                    (Slider::Zoom, l.zoom_slider),
-                    (Slider::Strength, l.strength_slider),
-                ] {
-                    if (y - (track.y + track.h / 2.0)).abs() <= 12.0
-                        && x >= track.x - 48.0
-                        && x <= track.right() + 48.0
-                    {
-                        found = Some(kind);
-                        break;
-                    }
-                }
-                match found {
-                    Some(kind) => {
-                        self.dragging = Some(kind);
-                        kind
-                    }
-                    None => return SettingsAction::None,
-                }
-            }
+        self.last_pointer = Some((x, y));
+        // 只有 on_click 按下命中滑杆才进入 dragging；路过滑杆不认领，
+        // 避免拖窗口/拖开按钮时误改缩放/浓度。
+        let Some(kind) = self.dragging else {
+            return SettingsAction::None;
         };
+        let l = layout(self.last_rect);
         let track = match kind {
             Slider::Zoom => l.zoom_slider,
             Slider::Strength => l.strength_slider,
@@ -641,7 +666,7 @@ impl SettingsUi {
             }
             Control::CopyPalette => {
                 self.copy_text = Some(copy_palette_text(&self.draft.card_palette));
-                self.status = Some("配色已复制。".to_string());
+                self.status = Some("配色文本已生成。".to_string());
                 SettingsAction::None
             }
             Control::Cancel => SettingsAction::Cancel,
@@ -1153,6 +1178,12 @@ mod tests {
         ui.on_click(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
     }
 
+    /// 按下+抬起（Save/Cancel 抬起才执行）。
+    fn click_release(ui: &mut SettingsUi, rect: RectF) -> SettingsAction {
+        assert_eq!(click(ui, rect), SettingsAction::None);
+        ui.on_release()
+    }
+
     #[test]
     fn city_presets_complete() {
         assert_eq!(CITY_PRESETS.len(), 8);
@@ -1201,12 +1232,16 @@ mod tests {
         assert_eq!(ui.draft().zoom, 3.0);
         ui.on_drag(l.zoom_slider.x - 500.0, cy);
         assert_eq!(ui.draft().zoom, 0.3);
-        ui.on_release();
-        // 直接拖（未经按下）到中点：0.3+0.5*2.7=1.65，步进 0.05。
+        assert_eq!(ui.on_release(), SettingsAction::None);
+        // 路过滑杆（未经按下命中）不认领：拖动不改值。
         let mid = l.zoom_slider.x + l.zoom_slider.w / 2.0;
-        let action = ui.on_drag(mid, cy);
+        assert_eq!(ui.on_drag(mid, cy), SettingsAction::None);
+        assert_eq!(ui.draft().zoom, 0.3);
+        // 按下命中中点：0.3+0.5*2.7=1.65，步进 0.05。
+        let action = ui.on_click(mid, cy);
         assert!(matches!(action, SettingsAction::Preview(_)));
         assert!((ui.draft().zoom - 1.65).abs() < 1e-9, "{}", ui.draft().zoom);
+        ui.on_release();
         // +/- 与重置
         click(&mut ui, l.zoom_plus);
         assert!((ui.draft().zoom - 1.70).abs() < 1e-9);
@@ -1224,7 +1259,13 @@ mod tests {
         click(&mut ui, l.palette_toggle);
         assert!(!ui.draft().card_palette.enabled);
         let cy = l.strength_slider.y + l.strength_slider.h / 2.0;
-        ui.on_drag(l.strength_slider.x + l.strength_slider.w * 0.3, cy);
+        // 未按下路过不认领。
+        assert_eq!(
+            ui.on_drag(l.strength_slider.x + l.strength_slider.w * 0.3, cy),
+            SettingsAction::None
+        );
+        assert!(!ui.draft().card_palette.enabled);
+        ui.on_click(l.strength_slider.x + l.strength_slider.w * 0.3, cy);
         // 0.3*12=3.6 -> 步进 0.5 取 3.5，并自动启用。
         assert_eq!(ui.draft().card_palette.strength, 3.5);
         assert!(ui.draft().card_palette.enabled);
@@ -1335,17 +1376,24 @@ mod tests {
         let mut ui = ui();
         let l = layout(WIN);
         assert_eq!(click(&mut ui, l.swatches[1]), SettingsAction::None);
+        assert_eq!(ui.status.as_deref(), Some("请选择颜色…"));
         assert_eq!(ui.take_color_pick_request(), Some(CardKind::Gpu));
+        // 取走请求后状态行不卡「请选择颜色…」（用户取消时 app 不回填）。
+        assert_eq!(ui.status, None);
         assert_eq!(ui.take_color_pick_request(), None);
         let action = ui.apply_color_pick(CardKind::Gpu, "#00ff00");
         assert!(matches!(action, SettingsAction::Preview(_)));
         assert_eq!(ui.draft().card_palette.colors.gpu, "#00FF00");
-        // 非法回填不改草稿。
+        // 非法回填不改草稿，状态行给出明确提示。
         assert_eq!(
             ui.apply_color_pick(CardKind::Gpu, "green"),
             SettingsAction::None
         );
         assert_eq!(ui.draft().card_palette.colors.gpu, "#00FF00");
+        assert_eq!(ui.status.as_deref(), Some("颜色无效，未更改。"));
+        // 取消（空串）同样不卡状态。
+        assert_eq!(ui.apply_color_pick(CardKind::Gpu, ""), SettingsAction::None);
+        assert_eq!(ui.status.as_deref(), Some("已取消选色。"));
     }
 
     #[test]
@@ -1353,6 +1401,8 @@ mod tests {
         let mut ui = ui();
         let l = layout(WIN);
         assert_eq!(click(&mut ui, l.copy_btn), SettingsAction::None);
+        // 文案不预设剪贴板写入成功。
+        assert_eq!(ui.status.as_deref(), Some("配色文本已生成。"));
         let text = ui.take_copy_text().expect("copy text");
         assert_eq!(
             text,
@@ -1360,6 +1410,34 @@ mod tests {
              系统数据：#C9A05C\n帧指标：#9D81C3\n历史图表：#FFDE48"
         );
         assert_eq!(ui.take_copy_text(), None);
+    }
+
+    #[test]
+    fn save_cancel_require_release_on_button() {
+        let mut ui = ui();
+        let l = layout(WIN);
+        ui.set_text_field("cpu_name", "X");
+        // 按下保存、拖开松手：不保存，仍 dirty。
+        assert_eq!(click(&mut ui, l.save_btn), SettingsAction::None);
+        ui.on_drag(5.0, 5.0);
+        assert_eq!(ui.on_release(), SettingsAction::None);
+        assert!(ui.is_dirty());
+        // 按下保存、拖开又拖回、松手：保存。
+        assert_eq!(click(&mut ui, l.save_btn), SettingsAction::None);
+        ui.on_drag(5.0, 5.0);
+        ui.on_drag(l.save_btn.x + 4.0, l.save_btn.y + 4.0);
+        assert!(matches!(ui.on_release(), SettingsAction::Save(_)));
+        assert!(!ui.is_dirty());
+        // 按下取消、拖开松手：不取消。
+        assert_eq!(click(&mut ui, l.cancel_btn), SettingsAction::None);
+        ui.on_drag(l.save_btn.x + 4.0, l.save_btn.y + 4.0);
+        assert_eq!(ui.on_release(), SettingsAction::None);
+        // 其余按钮保持按下触发（主题）。
+        assert!(matches!(
+            click(&mut ui, l.theme_btns[1]),
+            SettingsAction::Preview(_)
+        ));
+        assert_eq!(ui.on_release(), SettingsAction::None);
     }
 
     #[test]
@@ -1383,13 +1461,13 @@ mod tests {
         let action = ui.on_key(VK_RETURN);
         assert!(matches!(action, SettingsAction::Preview(_)));
         assert_eq!(ui.draft().theme, "light");
-        // 取消按钮
+        // 取消按钮：按下不执行，抬起仍在按钮上才取消。
         assert_eq!(
-            click(&mut ui, layout(WIN).cancel_btn),
+            click_release(&mut ui, layout(WIN).cancel_btn),
             SettingsAction::Cancel
         );
         // 保存按钮返回完整草稿
-        match click(&mut ui, layout(WIN).save_btn) {
+        match click_release(&mut ui, layout(WIN).save_btn) {
             SettingsAction::Save(s) => assert_eq!(s, *ui.draft()),
             other => panic!("expected Save, got {other:?}"),
         }

@@ -41,6 +41,58 @@ const WEATHER_TTL: Duration = Duration::from_secs(60);
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 /// 旧版 Rust 侧 sidecar stderr 转存日志名（analysis-rust §1.8）。
 const SIDECAR_ERR_LOG: &str = "hwdash-sidecar.err.log";
+/// 硬件轮询连续失败达此次数判定 sidecar 假死（进程在、接口不回），
+/// 通知守护线程重启。之后每再连续失败同样次数再通知一次。
+const SIDECAR_HANG_FAILURE_THRESHOLD: u32 = 6;
+/// READY 后存活不足此时长就死亡算启动不稳定：计入守护退避计数、不清零；
+/// 存活达到此时长才算健康运行，死亡后退避清零、立即重启。
+const SIDECAR_MIN_HEALTHY_UPTIME: Duration = Duration::from_secs(10);
+/// HDD 手动刷新请求的有效期：排队超过此时长未执行就丢弃，
+/// 免得暂停/退避很久后恢复时突然执行一个早已过时的刷盘。
+const HDD_REQUEST_MAX_AGE: Duration = Duration::from_secs(30);
+/// shutdown 各等待的超时上限：退出路径绝不无限等外部进程/线程。
+const LOGMAN_TIMEOUT: Duration = Duration::from_secs(5);
+const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const GUARDIAN_JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 轮询线程 → 守护线程的 sidecar 重启请求（假死检测）。
+/// 轮询与守护分属 PollControl / SidecarManager 两个对象、签名冻结无共享
+/// 句柄可传，全机单实例下用进程级原子标志传递；守护在 monitor 阶段消费，
+/// READY 成功与 start/shutdown 时清零，免得旧请求误杀新实例。
+static SIDECAR_RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn request_sidecar_restart() {
+    SIDECAR_RESTART_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// 带超时等子进程退出：超时返回 None（调用方决定 kill/放弃），不无限阻塞。
+fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// 强杀子进程并带超时回收；超时只打日志放弃等待（进程句柄随 drop 关闭），
+/// 退出路径不能被一个杀不掉的进程无限拖住。
+fn kill_and_wait(child: &mut Child) {
+    let _ = child.kill();
+    if wait_with_timeout(child, CHILD_WAIT_TIMEOUT).is_none() {
+        log_line(&format!(
+            "[HWDash] process {} did not exit within {CHILD_WAIT_TIMEOUT:?} after kill; giving up waiting",
+            child.id()
+        ));
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 日志：exe 同目录 hwdash-sidecar.err.log（不写 AppData，项目铁律）
@@ -221,8 +273,7 @@ impl SidecarShared {
             if log {
                 log_line(&format!("[HWDash] Stopping sidecar (PID: {})", child.id()));
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_wait(&mut child);
         }
     }
 
@@ -272,22 +323,42 @@ impl SidecarManager {
             return;
         }
         self.shared.stop.store(false, Ordering::SeqCst);
+        SIDECAR_RESTART_REQUESTED.store(false, Ordering::SeqCst);
         let shared = Arc::clone(&self.shared);
         self.guardian = Some(std::thread::spawn(move || guardian_loop(&shared)));
     }
 
-    /// 完整清理，顺序与旧版 kill_sidecar 一致并加停机标记：
-    /// 置停机 → logman 停 ETW 会话 → 强杀 sidecar → join 守护线程。
+    /// 完整清理：置停机 → logman 停 ETW 会话 → 强杀 sidecar →
+    /// join 守护线程 → 再 logman 停一次 ETW 会话。
     /// 幂等；从未 start 也会做 ETW 兜底清理（与旧版一致）。
     pub fn shutdown(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        SIDECAR_RESTART_REQUESTED.store(false, Ordering::SeqCst);
         // 🔴 先停 ETW 再杀进程：child.kill() 是 TerminateProcess 强杀，
         // sidecar 的 ProcessExit 钩子来不及跑，ETW 会话会变孤儿内核采集器。
         stop_etw_session();
         self.shared.kill_child();
         if let Some(handle) = self.guardian.take() {
-            let _ = handle.join();
+            // 带超时 join：守护线程卡住时放弃等待（stop 已置位，
+            // 它醒来后只会退出、不会再拉起 sidecar），退出路径不无限等。
+            let deadline = Instant::now() + GUARDIAN_JOIN_TIMEOUT;
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                log_line(&format!(
+                    "[HWDash] sidecar guardian did not exit within {GUARDIAN_JOIN_TIMEOUT:?}; detaching"
+                ));
+                drop(handle);
+            }
         }
+        // 🔴 join 之后再停一次 ETW：守护线程在 shutdown 期间可能正处于
+        // 启动流程（新 sidecar 刚 READY 又被 stop 逻辑杀掉），其 PresentMon
+        // 可能在第一次 logman 之后才建好 hwdash-fps 会话；最后这次保证
+        // 会话不残留。顺序即：置 stop → kill sidecar → join 守护 → logman。
+        stop_etw_session();
         self.shared.set_running(false);
     }
 
@@ -347,18 +418,29 @@ fn guardian_loop(shared: &SidecarShared) {
                     log_line("[HWDash] sidecar restarted successfully");
                 }
                 first_start = false;
-                consecutive_failures = 0;
+                // 不在这里清退避计数：READY 后存活满 SIDECAR_MIN_HEALTHY_UPTIME
+                // 才算健康（见下方 Exited 分支）。刚 READY 就死说明启动不稳定，
+                // 计数继续累积、退避升级，避免 ~2s 一轮的重启风暴。
+                let ready_at = Instant::now();
+                // 清掉启动期间积压的假死重启请求：那是冲着上一个实例去的，
+                // 不能误杀刚起来的新实例。
+                SIDECAR_RESTART_REQUESTED.store(false, Ordering::SeqCst);
                 shared.set_running(true);
 
-                // 运行期每 2s 轮询存活（只看进程，不做 HTTP 健康检查，与旧版一致：
-                // sidecar 假死——进程在、接口不回——不会被重启，靠轮询状态灯暴露）。
-                match monitor_until_exit(shared) {
+                // 运行期每 2s 轮询存活，并消费轮询线程的假死重启请求
+                // （硬件请求连续失败达阈值时置位，见 poller_loop）。
+                match monitor_until_exit(shared, ready_at) {
                     MonitorOutcome::Stopped => break,
                     MonitorOutcome::Exited(desc) => {
                         shared.set_running(false);
+                        if ready_at.elapsed() >= SIDECAR_MIN_HEALTHY_UPTIME {
+                            // 健康运行过：退避清零，立即重启（旧版行为）。
+                            consecutive_failures = 0;
+                        } else {
+                            // READY 后存活不足 10 秒就死：计入退避计数、不清零。
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                        }
                         log_line(&format!("[HWDash] sidecar exited ({desc}), restarting…"));
-                        // consecutive_failures 保持 0：首次死亡立即重启（旧版退避表 0 次→0s）。
-                        // 若 sidecar 每次 READY 后立刻再死，旧版同样是 ~2s 一轮重启、不升级退避。
                     }
                 }
             }
@@ -387,12 +469,29 @@ enum MonitorOutcome {
     Exited(String),
 }
 
-/// 每 2s try_wait 探测子进程，直到退出或停机。
-fn monitor_until_exit(shared: &SidecarShared) -> MonitorOutcome {
+/// 每 2s try_wait 探测子进程，直到退出、停机或收到假死重启请求。
+fn monitor_until_exit(shared: &SidecarShared, ready_at: Instant) -> MonitorOutcome {
     loop {
         if shared.sleep_interruptible(WATCHDOG_POLL) {
             return MonitorOutcome::Stopped;
         }
+        // 假死重启请求：轮询线程连续硬件请求失败达阈值时置位。
+        if SIDECAR_RESTART_REQUESTED.swap(false, Ordering::SeqCst) {
+            if ready_at.elapsed() < SIDECAR_MIN_HEALTHY_UPTIME {
+                // 新实例刚 READY：请求多半是冲着上一个实例的在途失败，
+                // 给新实例宽限期，忽略本次（真假死会在下一轮阈值再报）。
+                log_line("[HWDash] ignoring sidecar restart request during startup grace period");
+            } else if !shared.stop.load(Ordering::SeqCst) {
+                log_line("[HWDash] sidecar unresponsive to hardware polling; restarting it");
+                shared.kill_child();
+                return MonitorOutcome::Exited(
+                    "restart requested: hardware polling unresponsive".to_string(),
+                );
+            }
+        }
+        // 锁内只做 try_wait 探测与 take；kill/wait 一律在锁外做，
+        // 免得等进程退出期间堵住 shutdown 的 kill_child。
+        let mut child_to_kill: Option<Child> = None;
         let outcome = {
             let mut guard = shared.lock_child();
             match guard.as_mut() {
@@ -407,10 +506,8 @@ fn monitor_until_exit(shared: &SidecarShared) -> MonitorOutcome {
                     Err(_) => {
                         // 句柄异常按未知处理并重启；旧版只 take 丢弃句柄不杀进程
                         // （Child drop 不终止子进程，可能留孤儿），原生版强杀回收。
-                        if let Some(mut child) = guard.take() {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                        }
+                        // 先 take 出锁，锁外再 kill/wait（见下）。
+                        child_to_kill = guard.take();
                         Some("unknown".to_string())
                     }
                 },
@@ -418,6 +515,9 @@ fn monitor_until_exit(shared: &SidecarShared) -> MonitorOutcome {
                 None => Some("unknown".to_string()),
             }
         };
+        if let Some(mut child) = child_to_kill {
+            kill_and_wait(&mut child);
+        }
         if let Some(desc) = outcome {
             if shared.stop.load(Ordering::SeqCst) {
                 return MonitorOutcome::Stopped;
@@ -465,6 +565,27 @@ fn ensure_sidecar(shared: &SidecarShared) -> Result<u32, String> {
     ))
 }
 
+/// 按字节逐行排空管道（read_until b'\n' + from_utf8_lossy）。
+/// 不能用 BufRead::lines()：一行非 UTF-8 就返回 Err，排空线程随之退出，
+/// 管道写满后 sidecar 会被卡死。lossy 转换让坏行变成替换字符继续读，
+/// READY 整行判定（trim 后等于 "READY"）不受影响。
+fn for_each_line_lossy<R: std::io::Read>(reader: R, mut on_line: impl FnMut(&str)) {
+    let mut reader = std::io::BufReader::new(reader);
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break, // EOF：进程结束
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&buf);
+                let line = text.trim_end_matches(|c| c == '\n' || c == '\r');
+                on_line(line);
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 /// 单次启动尝试：拉起进程 → 后台线程转存 stderr / 读 stdout 等 READY 整行（10s 超时）。
 fn spawn_sidecar_once(shared: &SidecarShared, exe: &Path, attempt: u32) -> Result<u32, String> {
     log_line(&format!(
@@ -493,16 +614,14 @@ fn spawn_sidecar_once(shared: &SidecarShared, exe: &Path, attempt: u32) -> Resul
     let stdout = match child.stdout.take() {
         Some(s) => s,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_wait(&mut child);
             return Err("sidecar stdout pipe unavailable".to_string());
         }
     };
     let stderr = match child.stderr.take() {
         Some(s) => s,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_wait(&mut child);
             return Err("sidecar stderr pipe unavailable".to_string());
         }
     };
@@ -512,8 +631,7 @@ fn spawn_sidecar_once(shared: &SidecarShared, exe: &Path, attempt: u32) -> Resul
         let old = shared.lock_child().replace(child);
         if let Some(mut old) = old {
             // 守护线程是唯一启动者，正常不会有旧句柄；有则强杀防双开抢端口。
-            let _ = old.kill();
-            let _ = old.wait();
+            kill_and_wait(&mut old);
         }
     }
     if shared.stop.load(Ordering::SeqCst) {
@@ -527,19 +645,14 @@ fn spawn_sidecar_once(shared: &SidecarShared, exe: &Path, attempt: u32) -> Resul
     // 否则管道写满/EPIPE 会把 sidecar 卡死（旧版同理）。
     let (tx, rx) = std::sync::mpsc::channel::<bool>();
     std::thread::spawn(move || {
-        let reader = std::io::BufReader::new(stdout);
         let mut ready = false;
-        for line in reader.lines() {
-            match line {
-                Ok(l) => {
-                    if !ready && l.trim() == "READY" {
-                        ready = true;
-                        let _ = tx.send(true);
-                    }
-                }
-                Err(_) => break,
+        // 按字节读：非 UTF-8 行不终止排空（见 for_each_line_lossy）。
+        for_each_line_lossy(stdout, |line| {
+            if !ready && line.trim() == "READY" {
+                ready = true;
+                let _ = tx.send(true);
             }
-        }
+        });
         if !ready {
             let _ = tx.send(false);
         }
@@ -574,7 +687,6 @@ fn spawn_sidecar_once(shared: &SidecarShared, exe: &Path, attempt: u32) -> Resul
 /// 超 2MiB 在写下一行前清空重写。必须读到进程结束，防管道写满卡死 sidecar。
 fn spawn_stderr_logger(stderr: std::process::ChildStderr) {
     std::thread::spawn(move || {
-        let reader = std::io::BufReader::new(stderr);
         let path = sidecar_err_log_path();
         let mut out = path.as_ref().and_then(|p| {
             std::fs::OpenOptions::new()
@@ -583,12 +695,13 @@ fn spawn_stderr_logger(stderr: std::process::ChildStderr) {
                 .open(p)
                 .ok()
         });
-        for line in reader.lines().map_while(Result::ok) {
-            let Some(file) = out.as_mut() else {
+        // 按字节读：非 UTF-8 行不终止排空（见 for_each_line_lossy）。
+        for_each_line_lossy(stderr, |line| {
+            if out.is_none() {
                 // 落不了盘（拿不到 exe 路径/打开失败）就打本进程 stderr，总比全丢好。
                 eprintln!("[sidecar] {line}");
-                continue;
-            };
+                return;
+            }
             // 超限截断重开。检查放在写入前，当前行直接写进新文件、不丢数据。
             if let Some(p) = &path {
                 if std::fs::metadata(p)
@@ -605,17 +718,14 @@ fn spawn_stderr_logger(stderr: std::process::ChildStderr) {
                     if out.is_none() {
                         // 旧版此处 return 丢弃后续全部 stderr；原生版退回 eprintln 继续读。
                         eprintln!("[sidecar] {line}");
-                        continue;
+                        return;
                     }
-                    let file = out.as_mut().expect("checked above");
-                    let _ = writeln!(file, "{line}");
-                    let _ = file.flush();
-                    continue;
                 }
             }
+            let file = out.as_mut().expect("checked above");
             let _ = writeln!(file, "{line}");
             let _ = file.flush();
-        }
+        });
     });
 }
 
@@ -626,20 +736,29 @@ fn stop_etw_session() {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let result = Command::new("logman.exe")
+        let spawned = Command::new("logman.exe")
             .args(["stop", SIDECAR_ETW_SESSION, "-ets"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             // 旧版未设此标志（可能闪控制台）；原生版加 CREATE_NO_WINDOW 防闪窗。
             .creation_flags(0x0800_0000)
-            .status();
-        match result {
-            Ok(status) if status.success() => {
-                log_line(&format!(
-                    "[HWDash] Stopped ETW session '{SIDECAR_ETW_SESSION}'"
-                ));
-            }
-            Ok(_) => {} // 会话不存在是正常情况（PresentMon 没起来过）
+            .spawn();
+        match spawned {
+            Ok(mut child) => match wait_with_timeout(&mut child, LOGMAN_TIMEOUT) {
+                Some(status) if status.success() => {
+                    log_line(&format!(
+                        "[HWDash] Stopped ETW session '{SIDECAR_ETW_SESSION}'"
+                    ));
+                }
+                Some(_) => {} // 会话不存在是正常情况（PresentMon 没起来过）
+                None => {
+                    // logman 卡住：强杀放弃，退出路径不无限等。
+                    log_line(&format!(
+                        "[HWDash] logman stop ETW session timed out after {LOGMAN_TIMEOUT:?}; killing it"
+                    ));
+                    kill_and_wait(&mut child);
+                }
+            },
             Err(e) => log_line(&format!("[HWDash] ETW session cleanup failed: {e}")),
         }
     }
@@ -876,12 +995,21 @@ pub fn fetch_weather(province: &str, city: &str) -> Result<Weather, String> {
 // 轮询线程：500ms 单飞硬件请求 + 失败指数退避 + HDD 优先 + 天气 10 分钟
 // ---------------------------------------------------------------------------
 
-/// 轮询控制（窗口线程写，轮询线程读）。
+/// 轮询控制（窗口线程写，轮询/天气线程读）。
 pub struct PollControl {
     pub paused: AtomicBool,
     pub stop: AtomicBool,
     pub hdd_request: AtomicBool,
     pub weather_target: Mutex<Option<(String, String)>>,
+    /// 结果消息的投递目标窗口（isize 形式的 HWND，0 = 未设置/已清除）。
+    /// spawn_poller 时写入；窗口销毁前由窗口线程 clear_hwnd 清零，
+    /// 避免后台线程往已销毁（甚至被复用）的 HWND 投递 Box 指针。
+    pub hwnd: AtomicIsize,
+    /// 立即请求标志：set_paused(false) 恢复时置位，轮询线程消费后
+    /// 不等退避/节奏立即请求一次。
+    immediate_request: AtomicBool,
+    /// HDD 请求的发出时刻：排队超过 HDD_REQUEST_MAX_AGE 未执行则丢弃。
+    hdd_requested_at: Mutex<Option<Instant>>,
 }
 
 impl PollControl {
@@ -891,29 +1019,80 @@ impl PollControl {
             stop: AtomicBool::new(false),
             hdd_request: AtomicBool::new(false),
             weather_target: Mutex::new(None),
+            hwnd: AtomicIsize::new(0),
+            immediate_request: AtomicBool::new(false),
+            hdd_requested_at: Mutex::new(None),
         }
     }
 
-    /// 暂停/恢复轮询。恢复后轮询线程在 ≤50ms 内立即请求一次（50ms 检查间隔）。
+    /// 暂停/恢复轮询。由暂停恢复（true→false）时置立即请求标志：
+    /// 轮询线程在 ≤50ms 内醒来立即请求一次，不等退避剩余时间。
+    /// 重复 set_paused(false)（窗口层 recompute_pause 会频繁调用）
+    /// 不重复触发立即请求，避免绕过退避打爆 sidecar。
     pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::SeqCst);
+        if paused {
+            self.paused.store(true, Ordering::SeqCst);
+        } else if self.paused.swap(false, Ordering::SeqCst) {
+            self.immediate_request.store(true, Ordering::SeqCst);
+        }
     }
 
     /// 请求一次硬盘手动刷新（双击硬盘卡片）；轮询线程优先于常规轮询执行。
+    /// 带时间戳：超过 HDD_REQUEST_MAX_AGE 未被执行（暂停/长退避）则丢弃。
     pub fn request_hdd(&self) {
+        // 先写时间戳再置标志：轮询线程看到标志时时间戳必然已就绪。
+        if let Ok(mut guard) = self.hdd_requested_at.lock() {
+            *guard = Some(Instant::now());
+        }
         self.hdd_request.store(true, Ordering::SeqCst);
     }
 
-    /// 设置天气省/市；目标变化时轮询线程立即请求，之后每 10 分钟一次。
-    /// 两者任一为空则不请求天气（与设置契约一致）。
+    /// 设置天气省/市；目标变化时天气线程立即请求，之后每 10 分钟一次。
+    /// 两者任一为空视为清空目标：天气线程发 AppMsg::WeatherCleared
+    /// 让窗口清掉已显示的天气（与设置契约一致）。
     pub fn set_weather_target(&self, province: &str, city: &str) {
         if let Ok(mut guard) = self.weather_target.lock() {
             *guard = Some((province.to_string(), city.to_string()));
         }
     }
 
+    /// 清除投递目标窗口：窗口销毁前调用。之后 post 一律丢弃，
+    /// 不往已销毁的 HWND 投递。
+    pub fn clear_hwnd(&self) {
+        self.hwnd.store(0, Ordering::SeqCst);
+    }
+
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// 把结果投递到目标窗口：发送前检查 stop 与 hwnd!=0，
+    /// 任一不满足直接丢弃（Box 随 payload drop 回收）；
+    /// PostMessageW 失败时 post_msg 内部回收 Box 防泄漏。
+    ///
+    /// TODO(同类合并)：硬件结果目前逐条投递，窗口线程处理慢时队列里
+    /// 可能积压多份旧快照。理想做法是待发槽位 Mutex<Option<AppMsg>>
+    /// 只留最新一份 + 只发通知消息、窗口线程取走最新；但这需要窗口侧
+    /// 约定「取走」接口（并行线负责、尚未约定），本线先只做
+    /// clear_hwnd + stop 检查，合并待接口约定后补。
+    fn post(&self, msg: u32, payload: AppMsg) {
+        if self.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let hwnd = self.hwnd.load(Ordering::SeqCst);
+        if hwnd == 0 {
+            return;
+        }
+        post_msg(hwnd, msg, payload);
+    }
+
+    /// 当前有效的天气目标（省/市都非空才算有目标）。
+    fn current_weather_target(&self) -> Option<(String, String)> {
+        self.weather_target
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|(p, c)| !p.is_empty() && !c.is_empty())
     }
 }
 
@@ -936,25 +1115,34 @@ fn poll_failure_backoff(consecutive_failures: u32) -> Duration {
 }
 
 /// 启动轮询线程：500ms 单飞请求 /api/hardware，失败指数退避；
-/// 结果以 Box<AppMsg> 经 PostMessageW(WM_APP_*) 发到 hwnd（isize 形式的 HWND）。
-/// paused 时不请求；恢复可见时由 set_paused(false) 立即唤醒请求一次。
-/// 天气按 weather_target 每 10 分钟请求一次，目标变化立即请求。
+/// 结果以 Box<AppMsg> 经 PostMessageW(WM_APP_*) 发到 hwnd（isize 形式的 HWND，
+/// 存入 control.hwnd，窗口销毁前 clear_hwnd 清零）。
+/// paused 时不请求；恢复可见时 set_paused(false) 置立即请求标志唤醒请求一次。
 ///
-/// 单线程串行执行三类请求（天然单飞）；优先级：HDD 刷新 > 硬件 > 天气。
-/// HDD 结果经 WM_APP_HARDWARE 通道发 AppMsg::HddRefresh（契约只定义了
-/// HARDWARE/WEATHER/SIDECAR 三个消息号，窗口线程按变体区分）。
+/// 天气在独立线程跑（10s 超时不阻塞硬件轮询）：按 weather_target
+/// 每 10 分钟请求一次，目标变化立即请求，目标变空发 WeatherCleared。
+/// 天气线程不 join（分离）：stop 置位后它在当前请求结束即退出且不再投递，
+/// join 会让退出路径被天气的 10s 超时拖住。
+///
+/// 硬件线程内优先级：HDD 刷新 > 硬件轮询。HDD 结果经 WM_APP_HARDWARE
+/// 通道发 AppMsg::HddRefresh（契约只定义了 HARDWARE/WEATHER/SIDECAR
+/// 三个消息号，窗口线程按变体区分）。
 pub fn spawn_poller(hwnd: isize, control: Arc<PollControl>) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || poller_loop(hwnd, &control))
+    control.hwnd.store(hwnd, Ordering::SeqCst);
+    let weather_control = Arc::clone(&control);
+    std::thread::Builder::new()
+        .name("hwdash-weather".to_string())
+        .spawn(move || weather_loop(&weather_control))
+        .expect("spawn weather thread");
+    std::thread::Builder::new()
+        .name("hwdash-poller".to_string())
+        .spawn(move || poller_loop(&control))
+        .expect("spawn poller thread")
 }
 
-fn poller_loop(hwnd: isize, control: &PollControl) {
+fn poller_loop(control: &PollControl) {
     let mut consecutive_failures = 0u32;
     let mut next_hardware_due = Instant::now(); // 启动立即请求一次
-    let mut was_paused = false;
-    // 天气状态：上次尝试的目标/时刻/成功值（失败回退 stale 用）。
-    let mut weather_attempted_target: Option<(String, String)> = None;
-    let mut weather_attempted_at: Option<Instant> = None;
-    let mut last_weather: Option<Weather> = None;
 
     loop {
         if control.stop.load(Ordering::SeqCst) {
@@ -962,26 +1150,36 @@ fn poller_loop(hwnd: isize, control: &PollControl) {
         }
 
         // 暂停（锁屏/全部窗口隐藏）：不发任何请求，50ms 检查恢复与停机。
-        // HDD 请求标记保留，恢复后优先执行；天气目标变化也在恢复后立即生效。
+        // HDD/立即请求标记保留，恢复后处理（HDD 过期则丢弃，见下）。
         if control.paused.load(Ordering::SeqCst) {
-            was_paused = true;
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
-        if was_paused {
-            // 恢复可见：立即请求一次，不等原节奏/退避。
-            was_paused = false;
+        // 恢复可见的立即请求：不等原节奏/退避剩余时间。
+        if control.immediate_request.swap(false, Ordering::SeqCst) {
             next_hardware_due = Instant::now();
         }
 
-        // 1) HDD 手动刷新优先。
+        // 1) HDD 手动刷新优先；排队超过 HDD_REQUEST_MAX_AGE 的过期请求丢弃。
         if control.hdd_request.swap(false, Ordering::SeqCst) {
+            let requested_at = control
+                .hdd_requested_at
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if requested_at
+                .map(|at| at.elapsed() > HDD_REQUEST_MAX_AGE)
+                .unwrap_or(false)
+            {
+                log_line("[HWDash] discarding stale HDD refresh request");
+                continue;
+            }
             let result = fetch_hdd_refresh();
             if result.is_ok() {
                 // 返回的是全量快照：等同一次成功轮询，重置退避。
                 consecutive_failures = 0;
             }
-            post_msg(hwnd, WM_APP_HARDWARE, AppMsg::HddRefresh(result));
+            control.post(WM_APP_HARDWARE, AppMsg::HddRefresh(result));
             // 无论成败，常规轮询至少等一个节奏，避免紧跟一次重复请求。
             next_hardware_due = Instant::now() + POLL_INTERVAL;
             continue;
@@ -1000,36 +1198,86 @@ fn poller_loop(hwnd: isize, control: &PollControl) {
                 }
                 Err(_) => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
+                    // 连续失败达阈值判定 sidecar 假死（进程在、接口不回）：
+                    // 通知守护线程重启；之后每再连续失败同样次数再通知一次，
+                    // 给重启后的新实例留出恢复窗口、不形成重启风暴。
+                    if consecutive_failures % SIDECAR_HANG_FAILURE_THRESHOLD == 0 {
+                        log_line(&format!(
+                            "[HWDash] hardware polling failed {consecutive_failures} times in a row; requesting sidecar restart"
+                        ));
+                        request_sidecar_restart();
+                    }
                     next_hardware_due = Instant::now() + poll_failure_backoff(consecutive_failures);
                 }
             }
-            post_msg(hwnd, WM_APP_HARDWARE, AppMsg::Hardware(result));
+            control.post(WM_APP_HARDWARE, AppMsg::Hardware(result));
             continue;
         }
 
-        // 3) 天气到期（目标变化立即 / 10 分钟周期；省市任一为空不请求）。
-        let target = control
-            .weather_target
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .filter(|(p, c)| !p.is_empty() && !c.is_empty());
-        let weather_due = match &target {
-            Some(t) => {
-                weather_attempted_target.as_ref() != Some(t)
-                    || weather_attempted_at
-                        .map(|at| at.elapsed() >= WEATHER_INTERVAL)
-                        .unwrap_or(true)
+        // 空闲等待：睡到下一拍，但 ≤50ms 检查一次停机/暂停/HDD/立即请求，
+        // 退避等待因此可被 set_paused(false) 在 50ms 内唤醒。
+        let wait = next_hardware_due
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(50));
+        std::thread::sleep(wait.max(Duration::from_millis(1)));
+    }
+}
+
+/// 天气线程：目标变化立即请求、之后每 10 分钟一次；目标变空发
+/// WeatherCleared。独立于硬件轮询，天气接口 10s 超时不阻塞面板数据。
+fn weather_loop(control: &PollControl) {
+    // 上次尝试的目标/时刻/成功值（失败回退 stale 用）。
+    let mut attempted_target: Option<(String, String)> = None;
+    let mut attempted_at: Option<Instant> = None;
+    let mut last_weather: Option<Weather> = None;
+    // 是否曾有过有效目标：只有「有→无」才发 WeatherCleared，
+    // 启动时目标为空不发无意义的清除消息。
+    let mut had_target = false;
+
+    loop {
+        if control.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let Some(target) = control.current_weather_target() else {
+            // 目标变空立即发清除（暂停期间也发：清显示不是请求，
+            // 不必等恢复可见才把旧天气撤下）。
+            if had_target {
+                had_target = false;
+                attempted_target = None;
+                attempted_at = None;
+                last_weather = None;
+                control.post(WM_APP_WEATHER, AppMsg::WeatherCleared);
             }
-            None => false,
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
         };
-        if weather_due {
-            let (province, city) = target.clone().expect("weather_due implies target");
-            let attempted_at = Instant::now();
-            match fetch_weather(&province, &city) {
+        had_target = true;
+
+        // 暂停时不请求天气（与旧版一致）；目标变化在恢复后立即生效。
+        if control.paused.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+
+        let due = attempted_target.as_ref() != Some(&target)
+            || attempted_at
+                .map(|at| at.elapsed() >= WEATHER_INTERVAL)
+                .unwrap_or(true);
+        if !due {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+
+        let (province, city) = target.clone();
+        let attempt_started = Instant::now();
+        let result = fetch_weather(&province, &city);
+        // 请求期间目标可能已变空/换城：旧结果不再投递，
+        // 下一轮按新目标发 WeatherCleared 或立即请求新城市。
+        if control.current_weather_target().as_ref() == Some(&target) {
+            match result {
                 Ok(weather) => {
                     last_weather = Some(weather.clone());
-                    post_msg(hwnd, WM_APP_WEATHER, AppMsg::Weather(Ok(weather)));
+                    control.post(WM_APP_WEATHER, AppMsg::Weather(Ok(weather)));
                 }
                 Err(e) => {
                     // 有同城旧值则发 stale 旧值（计划改进，旧版直接报错）；
@@ -1038,23 +1286,16 @@ fn poller_loop(hwnd: isize, control: &PollControl) {
                         Some(old) if old.province == province && old.city == city => {
                             let mut stale = old.clone();
                             stale.stale = true;
-                            post_msg(hwnd, WM_APP_WEATHER, AppMsg::Weather(Ok(stale)));
+                            control.post(WM_APP_WEATHER, AppMsg::Weather(Ok(stale)));
                         }
-                        _ => post_msg(hwnd, WM_APP_WEATHER, AppMsg::Weather(Err(e))),
+                        _ => control.post(WM_APP_WEATHER, AppMsg::Weather(Err(e))),
                     }
                 }
             }
-            weather_attempted_target = target;
-            // 失败也记尝试时刻：10 分钟后再试，不在故障期高频打天气接口。
-            weather_attempted_at = Some(attempted_at);
-            continue;
         }
-
-        // 空闲等待：睡到下一拍，但 ≤50ms 检查一次停机/暂停/HDD/天气目标变化。
-        let wait = next_hardware_due
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(50));
-        std::thread::sleep(wait.max(Duration::from_millis(1)));
+        attempted_target = Some(target);
+        // 失败也记尝试时刻：10 分钟后再试，不在故障期高频打天气接口。
+        attempted_at = Some(attempt_started);
     }
 }
 
@@ -1197,17 +1438,59 @@ mod tests {
         assert!(!control.paused.load(Ordering::SeqCst));
         control.set_paused(true);
         assert!(control.paused.load(Ordering::SeqCst));
+        // 恢复（true→false）置立即请求标志，唤醒退避等待。
+        assert!(!control.immediate_request.load(Ordering::SeqCst));
         control.set_paused(false);
         assert!(!control.paused.load(Ordering::SeqCst));
+        assert!(control.immediate_request.load(Ordering::SeqCst));
+        // 重复 set_paused(false) 不重复触发（消费后不再置位）。
+        control.immediate_request.store(false, Ordering::SeqCst);
+        control.set_paused(false);
+        assert!(!control.immediate_request.load(Ordering::SeqCst));
+
         control.request_hdd();
         assert!(control.hdd_request.load(Ordering::SeqCst));
+        assert!(control.hdd_requested_at.lock().unwrap().is_some());
+
         control.set_weather_target("新疆", "乌鲁木齐");
         assert_eq!(
             control.weather_target.lock().unwrap().clone(),
             Some(("新疆".to_string(), "乌鲁木齐".to_string()))
         );
+        assert_eq!(
+            control.current_weather_target(),
+            Some(("新疆".to_string(), "乌鲁木齐".to_string()))
+        );
+        // 目标变空：current_weather_target 为 None（天气线程据此发 WeatherCleared）。
+        control.set_weather_target("", "");
+        assert_eq!(control.current_weather_target(), None);
+
+        // hwnd 设置/清除；清除后 post 直接丢弃、不 panic。
+        assert_eq!(control.hwnd.load(Ordering::SeqCst), 0);
+        control.hwnd.store(12345, Ordering::SeqCst);
+        control.clear_hwnd();
+        assert_eq!(control.hwnd.load(Ordering::SeqCst), 0);
+        control.post(WM_APP_WEATHER, AppMsg::WeatherCleared);
+
         control.stop();
         assert!(control.stop.load(Ordering::SeqCst));
+        // stop 后 post 同样丢弃。
+        control.hwnd.store(12345, Ordering::SeqCst);
+        control.post(WM_APP_WEATHER, AppMsg::WeatherCleared);
+    }
+
+    #[test]
+    fn line_drain_survives_non_utf8_lines() {
+        // 非 UTF-8 行不能终止排空：后续 READY 行仍要读到。
+        let data: Vec<u8> = b"garbage \xff\xfe line\r\nREADY\n\xff\nlast-no-newline".to_vec();
+        let mut lines: Vec<String> = Vec::new();
+        for_each_line_lossy(std::io::Cursor::new(data), |line| {
+            lines.push(line.to_string());
+        });
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[0].starts_with("garbage "));
+        assert_eq!(lines[1].trim(), "READY");
+        assert_eq!(lines[3], "last-no-newline");
     }
 
     #[test]

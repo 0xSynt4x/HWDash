@@ -295,6 +295,8 @@ fn series_points(
         .enumerate()
         .map(|(i, v)| {
             let x = rect.right() - (n - 1 - i) as f32 * step;
+            // 非有限值（NaN/±∞）按 0 处理，不让曲线整条消失/冲出量程。
+            let v = if v.is_finite() { *v } else { 0.0 };
             let frac = (v / max).clamp(0.0, 1.0);
             (x, rect.bottom() - frac * rect.h)
         })
@@ -458,12 +460,25 @@ fn horizontal_rects(state: &AppState, w: f32, h: f32) -> Vec<(CardKind, RectF)> 
         };
     let top_h = natural_top.min((avail - below_min).max(60.0)).max(0.0);
 
+    // 左列同步压缩：最小高度时 top_h 被下方 frames/history 挤小，
+    // 左列卡片按标题栏以下的可用高同比例压缩（gap 不压），保证不冲出
+    // 标题栏底、底边不越过 top 区。原实现贴底排布会把首卡顶到负坐标。
+    let left_gaps = GAP * (left.len().saturating_sub(1)) as f32;
+    let left_sum: f32 = left.iter().map(|(_, hh)| hh).sum();
+    let left_avail = (top_h - HEADER_H - GAP).max(0.0);
+    let left_scale = if left_sum > 0.0 && left_cards_h > left_avail {
+        ((left_avail - left_gaps) / left_sum).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let left_cards_h = left_sum * left_scale + left_gaps;
+
     let mut out = Vec::new();
     // 左列贴底补位。
     let mut y = top + top_h - left_cards_h;
     for (kind, ch) in &left {
-        out.push((*kind, RectF::new(x, y, left_w, *ch)));
-        y += ch + GAP;
+        out.push((*kind, RectF::new(x, y, left_w, ch * left_scale)));
+        y += ch * left_scale + GAP;
     }
     // 右列 cpu/gpu 并排；只剩一张占满整列。
     match right.len() {
@@ -514,9 +529,12 @@ impl<'a> Ctx<'a> {
             extras: extras_for(settings),
         }
     }
-    /// 显示字符串（缺失/空串回 fallback，区分 "0"/"--"/"—" 由调用方选）。
-    fn disp(&self, key: &str, fallback: &str) -> String {
-        self.state.hardware.display(key, fallback)
+    /// 显示字符串：键缺失/空串一律 "--"，让传感器缺失可见，不再用
+    /// 调用方的 "0" fallback 冒充真实零值。键存在且值为 "0" 时仍显示
+    /// 0——与真实零不可区分是 sidecar 契约限制（缺失传感器也报 "0"
+    /// 的键无法在此分辨）。fallback 参数保留仅为兼容现有调用点。
+    fn disp(&self, key: &str, _fallback: &str) -> String {
+        self.state.hardware.display(key, "--")
     }
     fn num(&self, key: &str) -> Option<f64> {
         self.state.hardware.f64(key).filter(|v| v.is_finite())
@@ -744,9 +762,14 @@ fn civil_from_unix(secs: i64) -> (i32, u32, u32, u32, u32) {
 pub fn draw_main(renderer: &mut Renderer, state: &AppState, size: (f32, f32)) {
     let ctx = Ctx::new(state);
     let (w, h) = (size.0.max(0.0), size.1.max(0.0));
+    // 主面板圆角半径 8，与 app_win::CORNER_RADIUS_LOGICAL 一致（互指：
+    // 改一处须同步另一处）。整帧 clip 到圆角矩形，渐变圆不溢出圆角。
+    const PANEL_RADIUS: f32 = 8.0;
+    let panel = RectF::new(0.0, 0.0, w, h);
+    renderer.push_clip_rounded(panel, PANEL_RADIUS);
 
-    // 背景：bg 纯色 + 两层径向渐变近似（同心圆低 alpha 叠加柔化边缘）。
-    renderer.fill_rect(RectF::new(0.0, 0.0, w, h), ctx.theme.bg);
+    // 背景：bg 纯色（圆角）+ 两层径向渐变近似（同心圆低 alpha 叠加柔化边缘）。
+    renderer.fill_rounded(panel, PANEL_RADIUS, ctx.theme.bg);
     for (cx, cy, color) in [
         (w * 0.2, h * 0.3, ctx.extras.grad1),
         (w * 0.8, h * 0.7, ctx.extras.grad2),
@@ -765,15 +788,34 @@ pub fn draw_main(renderer: &mut Renderer, state: &AppState, size: (f32, f32)) {
 
     draw_header(renderer, &ctx, w);
 
-    // 状态灯：右上 8px 圆 + 发光晕（§1.1/§2.8）。
-    let dot = status_color(state.conn, state.hardware.pawnio_status());
-    let (cx, cy) = (w - PAD - 4.0, PAD + 4.0);
-    renderer.circle(cx, cy, 8.0, Some(dot.with_alpha(0.25)), None);
-    renderer.circle(cx, cy, 4.0, Some(dot), None);
-
     for (kind, rect) in main_card_rects(state, size) {
         draw_card_ctx(renderer, &ctx, kind, rect);
     }
+
+    // 状态灯最后画（横向时右上是 GPU 卡，先画会被盖住）：右上 8px 圆
+    // + 发光晕（§1.1/§2.8）；异常时旁注小字说明原因。
+    let pawnio = state.hardware.pawnio_status();
+    let dot = status_color(state.conn, pawnio);
+    let (cx, cy) = (w - PAD - 4.0, PAD + 4.0);
+    let note = if state.conn != ConnStatus::Connected {
+        Some("未连接")
+    } else if pawnio != Some("ok") {
+        Some("PawnIO")
+    } else {
+        None
+    };
+    if let Some(note) = note {
+        let note_style = style(10.0, dot, FontFamily::Ui);
+        let note_w = renderer.measure_text(note, &note_style).0 + 12.0;
+        let pill = RectF::new(cx - 12.0 - note_w, cy - 8.0, note_w, 16.0);
+        renderer.fill_rounded(pill, 8.0, ctx.theme.bg.with_alpha(0.85));
+        renderer.stroke_rounded(pill.inset(0.5, 0.5), 8.0, dot.with_alpha(0.5), 1.0);
+        text(renderer, pill, note, note_style.align(TextAlign::Center));
+    }
+    renderer.circle(cx, cy, 8.0, Some(dot.with_alpha(0.25)), None);
+    renderer.circle(cx, cy, 4.0, Some(dot), None);
+
+    renderer.pop_clip();
 }
 
 /// 标题栏：左天气图标+温度+城市，右时钟 HH:MM 与日期 YYYY/MM DD（§7）。
@@ -879,7 +921,12 @@ fn draw_header(r: &mut Renderer, ctx: &Ctx, canvas_w: f32) {
 /// 在 rect 内绘制单张卡片（独立卡片窗口与主面板共用）。
 pub fn draw_card(renderer: &mut Renderer, state: &AppState, kind: CardKind, rect: RectF) {
     let ctx = Ctx::new(state);
+    // 独立卡片窗口背景同样圆角 8（与 app_win::CORNER_RADIUS_LOGICAL
+    // 一致，见 draw_main），clip 防止卡内填充（如内存占用层）溢出圆角。
+    renderer.push_clip_rounded(rect, 8.0);
+    renderer.fill_rounded(rect, 8.0, ctx.theme.bg);
     draw_card_ctx(renderer, &ctx, kind, rect);
+    renderer.pop_clip();
 }
 
 fn draw_card_ctx(r: &mut Renderer, ctx: &Ctx, kind: CardKind, rect: RectF) {
@@ -1267,18 +1314,46 @@ fn net_box(
     );
 }
 
+/// 实际显示的网卡编号：所选编号存在（SNIC{i}NAME 非空）则用它；
+/// nic_index<0（自动）或所选不存在时用第一个可用网卡（SNIC1NAME
+/// 存在即 1 号）；无任何网卡返回 None（显示 —）。
+/// 注意无网卡时 sidecar 仍报 SNIC1DLRATE 等速率键但不报 NAME，
+/// 故以 NAME 为可用判据。
+fn effective_nic(state: &AppState, selected: i32) -> Option<i32> {
+    let mut available: Vec<i32> = Vec::new();
+    for (key, value) in &state.hardware.values {
+        if value.trim().is_empty() {
+            continue;
+        }
+        let key = key.strip_prefix("Value.").unwrap_or(key);
+        if let Some(index) = key
+            .strip_prefix("SNIC")
+            .and_then(|rest| rest.strip_suffix("NAME"))
+            .and_then(|num| num.parse::<i32>().ok())
+        {
+            if !available.contains(&index) {
+                available.push(index);
+            }
+        }
+    }
+    available.sort_unstable();
+    if selected >= 0 && available.contains(&selected) {
+        Some(selected)
+    } else {
+        available.first().copied()
+    }
+}
+
 /// 网络段内容（不含 header）：下载/上传两格。返回占用高度。
 fn net_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32, highlight: bool) -> f32 {
-    let nic = ctx.settings.nic_index;
-    let (dl, ul, dl_rate, ul_rate) = if nic < 0 {
-        ("—".to_string(), "—".to_string(), None, None)
-    } else {
-        (
+    let (dl, ul, dl_rate, ul_rate) = match effective_nic(ctx.state, ctx.settings.nic_index) {
+        None => ("—".to_string(), "—".to_string(), None, None),
+        Some(nic) => (
             ctx.disp(&format!("SNIC{nic}DLRATE"), "0"),
             ctx.disp(&format!("SNIC{nic}ULRATE"), "0"),
             ctx.num(&format!("SNIC{nic}DLRATE")),
             ctx.num(&format!("SNIC{nic}ULRATE")),
-        )
+        ),
     };
     let box_w = (w - 8.0) / 2.0;
     // 活跃判定：速率 >100 KB/s（§2.5）。
@@ -1307,11 +1382,9 @@ fn net_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32, highlight: b
 
 /// 累计下载 header 右侧文本。
 fn nic_total(ctx: &Ctx) -> String {
-    let nic = ctx.settings.nic_index;
-    if nic < 0 {
-        "—".to_string()
-    } else {
-        format!("{} MB", ctx.disp(&format!("SNIC{nic}TOTDL"), "0"))
+    match effective_nic(ctx.state, ctx.settings.nic_index) {
+        None => "—".to_string(),
+        Some(nic) => format!("{} MB", ctx.disp(&format!("SNIC{nic}TOTDL"), "0")),
     }
 }
 
@@ -1462,9 +1535,10 @@ fn draw_network(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     let inner = rect.inset(10.0, 0.0);
     net_section(r, ctx, inner.x, y + 2.0, inner.w, true);
     // 高卡时补网卡真名（SNIC{i}NAME；无 IP 键，见文件头说明）。
-    let nic = ctx.settings.nic_index;
-    if nic >= 0 && rect.h >= 92.0 {
-        if let Some(name) = ctx.state.hardware.get_frontend(&format!("SNIC{nic}NAME")) {
+    if rect.h >= 92.0 {
+        if let Some(name) = effective_nic(ctx.state, ctx.settings.nic_index)
+            .and_then(|nic| ctx.state.hardware.get_frontend(&format!("SNIC{nic}NAME")))
+        {
             if !name.trim().is_empty() {
                 text(
                     r,
@@ -1554,6 +1628,33 @@ fn draw_frames(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     }
 }
 
+/// History 读数区高度与曲线区：纵向（窄卡）读数区随卡高缩放，
+/// 曲线至少保留约 24px（卡高足够时），最小高度下曲线不消失。
+/// 返回 (读数区高, 曲线矩形)；横向宽卡曲线在右列、读数区固定高。
+fn history_layout(rect: RectF, landscape: bool, left_w: f32) -> (f32, RectF) {
+    if landscape {
+        let graph = RectF::new(
+            rect.x + left_w + 8.0,
+            rect.y + 10.0,
+            (rect.w - left_w - 18.0).max(0.0),
+            (rect.h - 20.0).max(0.0),
+        );
+        return (42.0, graph);
+    }
+    let read_y = rect.y + 32.0;
+    // 读数区可用高 = 底部留白以上减去曲线最小高；自然高 42。
+    let avail = (rect.bottom() - 8.0 - read_y).max(0.0);
+    let reading_h = (avail - 24.0).clamp(16.0, 42.0).min(avail.max(0.0));
+    let graph_y = read_y + reading_h;
+    let graph = RectF::new(
+        rect.x + 10.0,
+        graph_y,
+        (rect.w - 20.0).max(0.0),
+        (rect.bottom() - 8.0 - graph_y).max(0.0),
+    );
+    (reading_h, graph)
+}
+
 fn draw_history(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     let theme = &ctx.theme;
     let landscape = rect.w >= 520.0;
@@ -1597,54 +1698,53 @@ fn draw_history(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         ),
     ];
     let read_y = rect.y + 32.0;
+    let (reading_h, graph) = history_layout(rect, landscape, left_w);
+    // 读数区字号/间距随高度缩放（自然高 42 时 scale=1）。
+    let scale = (reading_h / 42.0).clamp(0.5, 1.0);
     let col_w = (left_w - 20.0) / 3.0;
     for (i, (label, value, unit, color)) in readings.iter().enumerate() {
         let cx = inner_x + i as f32 * col_w;
         if i > 0 {
             r.line(
                 cx - 6.0,
-                read_y + 2.0,
+                read_y + 2.0 * scale,
                 cx - 6.0,
-                read_y + 34.0,
+                read_y + reading_h - 6.0 * scale,
                 ctx.extras.border,
                 1.0,
             );
         }
-        r.circle(cx + 3.0, read_y + 7.0, 2.5, Some(*color), None);
+        r.circle(cx + 3.0, read_y + 7.0 * scale, 2.5, Some(*color), None);
         text(
             r,
-            RectF::new(cx + 10.0, read_y, col_w - 12.0, 14.0),
+            RectF::new(cx + 10.0, read_y, col_w - 12.0, 14.0 * scale + 2.0),
             label,
-            style(10.0, *color, FontFamily::Mono),
+            style((10.0 * scale).max(8.0), *color, FontFamily::Mono),
         );
-        let st = style(20.0, *color, FontFamily::Digital);
+        let st = style((20.0 * scale).max(12.0), *color, FontFamily::Digital);
         let vw = r.measure_text(value, &st).0;
-        text(r, RectF::new(cx, read_y + 14.0, vw + 4.0, 22.0), value, st);
         text(
             r,
-            RectF::new(cx + vw + 3.0, read_y + 22.0, 16.0, 13.0),
+            RectF::new(
+                cx,
+                read_y + 14.0 * scale,
+                vw + 4.0,
+                reading_h - 14.0 * scale,
+            ),
+            value,
+            st,
+        );
+        text(
+            r,
+            RectF::new(cx + vw + 3.0, read_y + 22.0 * scale, 16.0, 13.0),
             unit,
             style(10.0, color.with_alpha(0.75), FontFamily::Mono),
         );
     }
 
-    // 曲线区：横向版在右列，纵向版在读数下方吃剩余高度。
-    let graph = if landscape {
-        RectF::new(
-            rect.x + left_w + 8.0,
-            rect.y + 10.0,
-            (rect.w - left_w - 18.0).max(0.0),
-            (rect.h - 20.0).max(0.0),
-        )
-    } else {
-        RectF::new(
-            inner_x,
-            read_y + 42.0,
-            (rect.w - 20.0).max(0.0),
-            (rect.bottom() - 8.0 - (read_y + 42.0)).max(0.0),
-        )
-    };
-    if graph.w < 20.0 || graph.h < 16.0 {
+    // 曲线区：横向版在右列，纵向版在读数下方（至少约 24px，见
+    // history_layout）；极矮时也尽量画，不因阈值整条消失。
+    if graph.w < 20.0 || graph.h < 8.0 {
         return;
     }
     // 网格：4 条水平线 + 底线（§6.4，虚线近似为低 alpha 实线）。
@@ -1824,6 +1924,38 @@ mod tests {
     }
 
     #[test]
+    fn min_size_cards_stay_inside_panel() {
+        // 纵/横最小尺寸（app_win MAIN_MIN_*）：所有卡片不冲出顶部、
+        // 底边不越过窗口高；标题栏以下的卡片 y 不小于标题栏底。
+        // 横向 cpu/gpu 与标题栏并排（左列标题、右列卡片），故右列
+        // 只断言 y>=内容顶，左列三卡断言 y>=标题栏底。
+        let header_bottom = PAD + GAP + HEADER_H + GAP;
+        for detached in [&[][..], &["cpu"][..], &["gpu"][..]] {
+            let rects = main_card_rects(&state("vertical", detached), (240.0, 760.0));
+            assert_no_overlap(&rects);
+            for (kind, rect) in &rects {
+                assert!(rect.y >= header_bottom, "vertical {kind:?} {rect:?}");
+                assert!(rect.bottom() <= 760.0, "vertical {kind:?} {rect:?}");
+            }
+            let rects = main_card_rects(&state("horizontal", detached), (794.0, 360.0));
+            assert_no_overlap(&rects);
+            for (kind, rect) in &rects {
+                assert!(rect.y >= PAD + GAP, "horizontal {kind:?} {rect:?}");
+                assert!(rect.bottom() <= 360.0, "horizontal {kind:?} {rect:?}");
+                if matches!(
+                    kind,
+                    CardKind::Memory | CardKind::Storage | CardKind::Network
+                ) {
+                    assert!(
+                        rect.y >= header_bottom,
+                        "horizontal left {kind:?} {rect:?} above header bottom"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn theme_mapping_and_fallback() {
         let mut settings = Settings::default();
         let dark = theme_for(&settings);
@@ -1905,6 +2037,67 @@ mod tests {
         assert_eq!(pts[2].1, 0.0); // 超量程钳到顶
         assert_eq!(pts[0].1, 100.0);
         assert!(series_points(&VecDeque::new(), rect, 150.0, 60).is_empty());
+        // 非有限值按 0 处理（贴底），不产生 NaN/∞ 坐标。
+        let values: VecDeque<f32> = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 75.0]
+            .into_iter()
+            .collect();
+        let pts = series_points(&values, rect, 150.0, 60);
+        assert_eq!(pts.len(), 4);
+        for (x, y) in &pts {
+            assert!(x.is_finite() && y.is_finite(), "{pts:?}");
+        }
+        assert_eq!(pts[0].1, 100.0);
+        assert_eq!(pts[1].1, 100.0);
+        assert_eq!(pts[2].1, 100.0);
+        assert_eq!(pts[3].1, 50.0);
+    }
+
+    #[test]
+    fn history_graph_survives_min_height() {
+        // 纵向最小 history 高 88：读数区压缩，曲线至少约 24px。
+        let rect = RectF::new(16.0, 0.0, 248.0, HISTORY_MIN_V);
+        let (reading_h, graph) = history_layout(rect, false, rect.w);
+        assert!(reading_h < 42.0, "reading_h={reading_h}");
+        assert!(graph.h >= 24.0, "graph={graph:?}");
+        assert!(graph.bottom() <= rect.bottom());
+        // 自然高时读数区不压缩。
+        let tall = RectF::new(16.0, 0.0, 248.0, 200.0);
+        let (reading_h, graph) = history_layout(tall, false, tall.w);
+        assert_eq!(reading_h, 42.0);
+        assert!(graph.h > 100.0);
+    }
+
+    #[test]
+    fn missing_sensor_shows_dashes_not_zero() {
+        let mut s = state("vertical", &[]);
+        s.hardware.values = vec![("TCPU".into(), "0".into()), ("TGPU1".into(), "  ".into())];
+        let ctx = Ctx::new(&s);
+        // 键存在值为 "0" 仍显示 0（与真实零不可区分，契约限制）。
+        assert_eq!(ctx.disp("TCPU", "0"), "0");
+        // 空串/缺失一律 "--"，不用调用方 "0" fallback。
+        assert_eq!(ctx.disp("TGPU1", "0"), "--");
+        assert_eq!(ctx.disp("NOPE", "0"), "--");
+    }
+
+    #[test]
+    fn effective_nic_auto_and_fallback() {
+        let mut s = state("vertical", &[]);
+        // 无网卡：只有速率键（sidecar 无网卡时的不对称输出）也算无。
+        s.hardware.values = vec![("SNIC1DLRATE".into(), "0.00".into())];
+        assert_eq!(effective_nic(&s, -1), None);
+        assert_eq!(effective_nic(&s, 1), None);
+        // 自动：第一个可用（SNIC1NAME 存在用 1 号）。
+        s.hardware.values = vec![
+            ("SNIC2NAME".into(), "Wi-Fi".into()),
+            ("SNIC1NAME".into(), "Ethernet".into()),
+            ("SNIC3NAME".into(), " ".into()),
+        ];
+        assert_eq!(effective_nic(&s, -1), Some(1));
+        // 所选存在用所选；所选不存在/为空回退第一个可用。
+        assert_eq!(effective_nic(&s, 2), Some(2));
+        assert_eq!(effective_nic(&s, 7), Some(1));
+        assert_eq!(effective_nic(&s, 3), Some(1));
+        assert_eq!(effective_nic(&s, 0), Some(1));
     }
 
     #[test]
