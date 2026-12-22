@@ -1,11 +1,14 @@
-//! 渲染层（A 线）：D3D11 -> DXGI 交换链（composition）-> Direct2D/DirectWrite
-//! -> DirectComposition。坐标为逻辑像素，Renderer 内部按 scale 做变换。
-//! 签名冻结（见 docs/migration/contracts.md）。
+//! 渲染层：Direct2D 软件光栅（DC RenderTarget + 内存 DIB section），
+//! 不创建任何 GPU 设备、不占显存。坐标为逻辑像素，Renderer 内部按
+//! scale 做变换。签名冻结（见 docs/migration/contracts.md）。
 //!
-//! 设备丢失（驱动更新/显卡重置/远程桌面切换）时 `end()` 返回
-//! `RenderError::DeviceLost`，调用方丢弃整个 Renderer 并重建；画刷等
-//! 设备相关资源随 Renderer 一起丢弃，文本格式缓存同理（重建成本可忽略）。
-//! 非 Windows 平台提供同签名空实现（`new` 返回 Err），保证 Linux 可编译/测试。
+//! 两种呈现：主窗/卡片窗为分层窗口，`end()` 用 UpdateLayeredWindow
+//! 逐像素 alpha 呈现；设置窗为普通窗口，`end()` 后由调用方在
+//! WM_PAINT 里 `present_paint` BitBlt。D2D/DWrite 工厂全进程共享，
+//! 每窗口只有一块与窗口等大的 DIB（resize 时才重建）。
+//! BindDC/EndDraw/DIB 失败时 `end()` 返回 `RenderError::DeviceLost`，
+//! 调用方丢弃整个 Renderer 并重建（沿用旧硬件路径的重建逻辑）。
+//! 非 Windows 平台提供同签名空实现（构造返回 Err），保证 Linux 可编译/测试。
 use crate::contract::{Color, RectF};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,31 +74,22 @@ impl std::fmt::Display for RenderError {
 #[cfg(windows)]
 mod imp {
     use super::{Color, FontFamily, RectF, RenderError, TextAlign, TextStyle};
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use windows::core::{Interface, PCWSTR};
-    use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
+    use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
     use windows::Win32::Graphics::Direct2D::Common::{
         D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
         D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
         D2D_RECT_F,
     };
     use windows::Win32::Graphics::Direct2D::{
-        D2D1CreateFactory, ID2D1Bitmap1, ID2D1Brush, ID2D1Device, ID2D1DeviceContext,
-        ID2D1Factory1, ID2D1Geometry, ID2D1Image, ID2D1Layer, ID2D1SolidColorBrush,
-        ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-        D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+        D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory, ID2D1Geometry,
+        ID2D1Layer, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
         D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-        D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT,
-        D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    };
-    use windows::Win32::Graphics::Direct3D::{
-        D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
-    };
-    use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-    };
-    use windows::Win32::Graphics::DirectComposition::{
-        DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+        D2D1_FEATURE_LEVEL_DEFAULT, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
+        D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
     };
     use windows::Win32::Graphics::DirectWrite::{
         DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
@@ -103,17 +97,14 @@ mod imp {
         DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
         DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
+        AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+        DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
     };
-    use windows::Win32::Graphics::Dxgi::{
-        IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGIOutput, IDXGISurface, IDXGISwapChain1,
-        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-        DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-        DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-        DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowRect, IsIconic, UpdateLayeredWindow, ULW_ALPHA,
     };
-    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
     use windows_numerics::{Matrix3x2, Vector2};
 
@@ -146,12 +137,28 @@ mod imp {
         }
     }
 
-    fn is_device_lost(hr: windows::core::HRESULT) -> bool {
-        hr == D2DERR_RECREATE_TARGET
-            || hr == DXGI_ERROR_DEVICE_REMOVED
-            || hr == DXGI_ERROR_DEVICE_RESET
-            || hr == DXGI_ERROR_DEVICE_HUNG
-            || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    thread_local! {
+        /// D2D/DWrite 工厂全进程共享一份（单例）：Renderer 只在窗口线程
+        /// 创建/使用，SINGLE_THREADED 工厂足够；每窗口只剩一个 DC
+        /// RenderTarget + 一块 DIB，不再各建图形设备。
+        static FACTORIES: RefCell<Option<(ID2D1Factory, IDWriteFactory)>> =
+            const { RefCell::new(None) };
+    }
+
+    fn factories() -> Result<(ID2D1Factory, IDWriteFactory), String> {
+        FACTORIES.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some((d2d, dwrite)) = slot.as_ref() {
+                return Ok((d2d.clone(), dwrite.clone()));
+            }
+            let d2d: ID2D1Factory =
+                unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                    .map_err(|e| e.to_string())?;
+            let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+                .map_err(|e| e.to_string())?;
+            *slot = Some((d2d.clone(), dwrite.clone()));
+            Ok((d2d, dwrite))
+        })
     }
 
     /// 一次 push_clip_rounded 的实际实现，pop 时按种配对清理。
@@ -164,64 +171,119 @@ mod imp {
         None,
     }
 
-    /// 把交换链 backbuffer 绑为 D2D 绘制目标，返回目标位图（须持有，
-    /// resize 前先 SetTarget(None) 并释放它，ResizeBuffers 才能成功）。
-    fn bind_target(
-        ctx: &ID2D1DeviceContext,
-        swapchain: &IDXGISwapChain1,
-    ) -> windows::core::Result<ID2D1Bitmap1> {
-        let surface: IDXGISurface = unsafe { swapchain.GetBuffer(0)? };
-        let props = D2D1_BITMAP_PROPERTIES1 {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-            colorContext: std::mem::ManuallyDrop::new(None),
-        };
-        let bitmap = unsafe { ctx.CreateBitmapFromDxgiSurface(&surface, Some(&props))? };
-        unsafe { ctx.SetTarget(&bitmap) };
-        Ok(bitmap)
+    /// 内存 DC + 32bpp top-down DIB section（预乘 alpha 像素）。
+    /// Drop 时还原旧位图并释放 GDI 对象；只在 resize 时重建，
+    /// 不每帧分配。
+    struct Surface {
+        dc: HDC,
+        dib: HBITMAP,
+        old_bitmap: HGDIOBJ,
+    }
+
+    impl Surface {
+        fn new(width: u32, height: u32) -> Result<Self, String> {
+            let dc = unsafe { CreateCompatibleDC(None) };
+            if dc.is_invalid() {
+                return Err("CreateCompatibleDC failed".to_string());
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    // 负高度 = top-down，与 D2D/ULW 的行序一致。
+                    biHeight: -(height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    biSizeImage: width.saturating_mul(height).saturating_mul(4),
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: Default::default(),
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let dib = match unsafe {
+                CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            } {
+                Ok(dib) => dib,
+                Err(e) => {
+                    unsafe {
+                        let _ = DeleteDC(dc);
+                    }
+                    return Err(e.to_string());
+                }
+            };
+            let old_bitmap = unsafe { SelectObject(dc, dib.into()) };
+            if old_bitmap.is_invalid() {
+                unsafe {
+                    let _ = DeleteObject(dib.into());
+                    let _ = DeleteDC(dc);
+                }
+                return Err("SelectObject(DIB) failed".to_string());
+            }
+            Ok(Self {
+                dc,
+                dib,
+                old_bitmap,
+            })
+        }
+    }
+
+    impl Drop for Surface {
+        fn drop(&mut self) {
+            unsafe {
+                // 先把旧位图选回去，DIB 才能被删除。
+                SelectObject(self.dc, self.old_bitmap);
+                let _ = DeleteObject(self.dib.into());
+                let _ = DeleteDC(self.dc);
+            }
+        }
+    }
+
+    /// 呈现模式：分层窗口（逐像素 alpha）或普通窗口（BitBlt）。
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Layered,
+        Opaque,
     }
 
     pub struct Renderer {
-        // 字段声明序即 drop 序：先释放设备相关资源（画刷/目标位图），
-        // 再上下文/设备，最后交换链与 D3D 设备。
+        // 字段声明序即 drop 序：先画刷/裁剪等目标相关资源，再 render
+        // target，最后 GDI surface（target 释放后才删内存 DC/DIB）。
         brushes: HashMap<u32, ID2D1SolidColorBrush>,
         formats: HashMap<(u8, bool, i32), IDWriteTextFormat>,
-        target: Option<ID2D1Bitmap1>,
-        ctx: ID2D1DeviceContext,
-        _d2d_device: ID2D1Device,
-        d2d_factory: ID2D1Factory1,
+        clips: Vec<ClipEntry>,
+        target: ID2D1DCRenderTarget,
+        d2d_factory: ID2D1Factory,
         dwrite: IDWriteFactory,
-        _visual: IDCompositionVisual,
-        _comp_target: IDCompositionTarget,
-        comp: IDCompositionDevice,
-        swapchain: IDXGISwapChain1,
-        _dxgi_device: IDXGIDevice,
-        _d3d_device: ID3D11Device,
+        surface: Surface,
+        hwnd: HWND,
+        mode: Mode,
         width: u32,
         height: u32,
         scale: f32,
         drawing: bool,
-        device_lost: bool,
-        clips: Vec<ClipEntry>,
+        /// BindDC/EndDraw/DIB 创建失败后置位，end() 以 DeviceLost
+        /// 上报，调用方丢弃并重建整个 Renderer（沿用旧重建路径）。
+        failed: bool,
     }
 
     impl Renderer {
-        /// hwnd 为 isize 形式的 HWND。硬件链任一步失败则整链回退 WARP
-        /// （软件光栅，保证能启动），而不是只在 D3D11CreateDevice 一步回退。
-        pub fn new(hwnd: isize) -> Result<Self, String> {
-            match Self::try_new(hwnd, D3D_DRIVER_TYPE_HARDWARE) {
-                Ok(renderer) => Ok(renderer),
-                Err(hardware_err) => Self::try_new(hwnd, D3D_DRIVER_TYPE_WARP)
-                    .map_err(|warp_err| format!("hardware: {hardware_err}; WARP: {warp_err}")),
-            }
+        /// 分层窗口（主窗/卡片窗，须带 WS_EX_LAYERED）：end() 用
+        /// UpdateLayeredWindow 逐像素 alpha 呈现。
+        pub fn new_layered(hwnd: isize) -> Result<Self, String> {
+            Self::try_new(hwnd, Mode::Layered)
         }
 
-        fn try_new(hwnd: isize, driver: D3D_DRIVER_TYPE) -> Result<Self, String> {
+        /// 普通窗口（设置窗，有标题栏）：end() 只结束绘制，调用方在
+        /// WM_PAINT 里用 present_paint 把内存 DC BitBlt 到窗口 DC。
+        pub fn new_opaque(hwnd: isize) -> Result<Self, String> {
+            Self::try_new(hwnd, Mode::Opaque)
+        }
+
+        fn try_new(hwnd: isize, mode: Mode) -> Result<Self, String> {
             let hwnd = HWND(hwnd as *mut core::ffi::c_void);
             let (width, height) = unsafe {
                 let mut rc = RECT::default();
@@ -231,167 +293,60 @@ mod imp {
                     (rc.bottom - rc.top).max(1) as u32,
                 )
             };
-
-            let mut dev: Option<ID3D11Device> = None;
-            unsafe {
-                D3D11CreateDevice(
-                    None::<&IDXGIAdapter>,
-                    driver,
-                    Default::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut dev),
-                    None,
-                    None,
-                )
-            }
-            .map_err(|e| e.to_string())?;
-            let d3d_device =
-                dev.ok_or_else(|| "D3D11CreateDevice returned no device".to_string())?;
-            let dxgi_device: IDXGIDevice = d3d_device.cast().map_err(|e| e.to_string())?;
-
-            // 交换链（composition 用，预乘 alpha 逐像素透明）。
-            let factory: IDXGIFactory2 = unsafe {
-                dxgi_device
-                    .GetAdapter()
-                    .and_then(|adapter| adapter.GetParent::<IDXGIFactory2>())
-                    .map_err(|e| e.to_string())?
-            };
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: width,
-                Height: height,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: false.into(),
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
+            let (d2d_factory, dwrite) = factories()?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                // 明确 SOFTWARE：纯 CPU 光栅，不创建任何 GPU 设备/显存分配。
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    // DXGI_FORMAT_B8G8R8A8_UNORM 的数值（不再依赖 Dxgi feature）。
+                    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: 0,
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
-            let swapchain = unsafe {
-                factory
-                    .CreateSwapChainForComposition(&d3d_device, &desc, None::<&IDXGIOutput>)
-                    .map_err(|e| e.to_string())?
-            };
-
-            // Direct2D 设备/上下文 + backbuffer 目标。
-            let d2d_factory: ID2D1Factory1 = unsafe {
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
-                    .map_err(|e| e.to_string())?
-            };
-            let d2d_device = unsafe {
-                d2d_factory
-                    .CreateDevice(&dxgi_device)
-                    .map_err(|e| e.to_string())?
-            };
-            let ctx = unsafe {
-                d2d_device
-                    .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
-                    .map_err(|e| e.to_string())?
-            };
+            let target =
+                unsafe { d2d_factory.CreateDCRenderTarget(&props) }.map_err(|e| e.to_string())?;
             // 透明底上 ClearType 会出脏边，固定灰度抗锯齿。
-            unsafe { ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE) };
-            let target = bind_target(&ctx, &swapchain).map_err(|e| e.to_string())?;
-
-            let dwrite: IDWriteFactory = unsafe {
-                DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(|e| e.to_string())?
-            };
-
-            // DirectComposition：visual 绑交换链，挂到窗口（非置顶）。
-            let comp: IDCompositionDevice =
-                unsafe { DCompositionCreateDevice(&dxgi_device).map_err(|e| e.to_string())? };
-            let comp_target = unsafe {
-                comp.CreateTargetForHwnd(hwnd, false)
-                    .map_err(|e| e.to_string())?
-            };
-            let visual = match unsafe { comp.CreateVisual() } {
-                Ok(visual) => visual,
-                Err(e) => {
-                    // 回退 WARP 前显式释放已建的 DComp target，
-                    // 否则同一 hwnd 再 CreateTargetForHwnd 可能失败。
-                    drop(comp_target);
-                    drop(comp);
-                    return Err(e.to_string());
-                }
-            };
-            let setup = unsafe {
-                visual
-                    .SetContent(&swapchain)
-                    .and_then(|()| comp_target.SetRoot(&visual))
-                    .and_then(|()| comp.Commit())
-            };
-            if let Err(e) = setup {
-                // 已挂根时先摘根并提交，再按 visual -> target -> device
-                // 顺序显式 drop，确保 WARP 整链重建时 hwnd 无残留 target。
-                unsafe {
-                    let _ = comp_target.SetRoot(None::<&IDCompositionVisual>);
-                    let _ = comp.Commit();
-                }
-                drop(visual);
-                drop(comp_target);
-                drop(comp);
-                return Err(e.to_string());
-            }
-
+            unsafe { target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE) };
+            let surface = Surface::new(width, height)?;
             Ok(Self {
                 brushes: HashMap::new(),
                 formats: HashMap::new(),
-                target: Some(target),
-                ctx,
-                _d2d_device: d2d_device,
+                clips: Vec::new(),
+                target,
                 d2d_factory,
                 dwrite,
-                _visual: visual,
-                _comp_target: comp_target,
-                comp,
-                swapchain,
-                _dxgi_device: dxgi_device,
-                _d3d_device: d3d_device,
+                surface,
+                hwnd,
+                mode,
                 width,
                 height,
                 scale: 1.0,
                 drawing: false,
-                device_lost: false,
-                clips: Vec::new(),
+                failed: false,
             })
         }
 
-        /// 交换链尺寸（物理像素）。失败（多为设备丢失）不 panic，
-        /// 置 device_lost 标志，由下一次 `end()` 以 DeviceLost 上报。
+        /// 表面尺寸（物理像素）。尺寸变化时重建 DIB；失败置 failed，
+        /// 由下一次 end() 以 DeviceLost 上报（调用方重建 Renderer）。
         pub fn resize(&mut self, width: u32, height: u32) {
             if width == 0 || height == 0 || (width == self.width && height == self.height) {
                 return;
             }
-            if self.device_lost {
+            if self.failed || self.drawing {
                 return;
             }
-            unsafe { self.ctx.SetTarget(None::<&ID2D1Image>) };
-            self.target = None;
-            // BufferCount=0 表示保持现有 buffer 数（2）。
-            let r = unsafe {
-                self.swapchain.ResizeBuffers(
-                    0,
-                    width,
-                    height,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_SWAP_CHAIN_FLAG::default(),
-                )
-            };
-            match r.and_then(|()| bind_target(&self.ctx, &self.swapchain)) {
-                Ok(bitmap) => {
-                    self.target = Some(bitmap);
+            match Surface::new(width, height) {
+                Ok(surface) => {
+                    // 旧 surface 在此 drop（还原旧位图+删 DIB/DC）。
+                    self.surface = surface;
                     self.width = width;
                     self.height = height;
-                    // 交换链尺寸变化后需 Commit 通知合成器。
-                    let _ = unsafe { self.comp.Commit() };
                 }
-                Err(_) => self.device_lost = true,
+                Err(_) => self.failed = true,
             }
         }
 
@@ -408,7 +363,7 @@ mod imp {
         /// 轴对齐裁剪近似。每次 push 都入栈一项（哪怕未在绘制中），
         /// pop_clip / end 保证配对清理，不会把裁剪泄漏到下一帧。
         pub fn push_clip_rounded(&mut self, rect: RectF, radius: f32) {
-            if self.device_lost || !self.drawing || rect.w <= 0.0 || rect.h <= 0.0 {
+            if self.failed || !self.drawing || rect.w <= 0.0 || rect.h <= 0.0 {
                 self.clips.push(ClipEntry::None);
                 return;
             }
@@ -420,26 +375,26 @@ mod imp {
             };
             let geometry = unsafe { self.d2d_factory.CreateRoundedRectangleGeometry(&rounded) }
                 .and_then(|g| g.cast::<ID2D1Geometry>());
-            let layer = unsafe { self.ctx.CreateLayer(None) };
+            let layer = unsafe { self.target.CreateLayer(None) };
             if let (Ok(geometry), Ok(layer)) = (geometry, layer) {
-                let mut params = D2D1_LAYER_PARAMETERS1 {
+                let mut params = D2D1_LAYER_PARAMETERS {
                     contentBounds: rect_f(rect),
                     geometricMask: std::mem::ManuallyDrop::new(Some(geometry)),
                     maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                     maskTransform: Matrix3x2::identity(),
                     opacity: 1.0,
                     opacityBrush: std::mem::ManuallyDrop::new(None),
-                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
                 };
                 unsafe {
-                    self.ctx.PushLayer(&params, &layer);
+                    self.target.PushLayer(&params, &layer);
                     // PushLayer 已 AddRef mask，释放本处持有的引用。
                     std::mem::ManuallyDrop::drop(&mut params.geometricMask);
                 }
                 self.clips.push(ClipEntry::Layer(layer));
             } else {
                 unsafe {
-                    self.ctx
+                    self.target
                         .PushAxisAlignedClip(&rect_f(rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
                 };
                 self.clips.push(ClipEntry::AxisAligned);
@@ -454,8 +409,8 @@ mod imp {
                 return;
             }
             match entry {
-                ClipEntry::Layer(_) => unsafe { self.ctx.PopLayer() },
-                ClipEntry::AxisAligned => unsafe { self.ctx.PopAxisAlignedClip() },
+                ClipEntry::Layer(_) => unsafe { self.target.PopLayer() },
+                ClipEntry::AxisAligned => unsafe { self.target.PopAxisAlignedClip() },
                 ClipEntry::None => {}
             }
         }
@@ -467,14 +422,25 @@ mod imp {
         }
 
         pub fn begin(&mut self, clear: Color) {
-            if self.device_lost || self.drawing {
+            if self.failed || self.drawing {
                 return;
             }
             // 上一帧若异常未走完 end，这里兜底清掉残留裁剪记录
             // （此时未在绘制中，pop 只丢弃记录、不调 D2D）。
             self.clear_clips();
+            // 每帧重新 BindDC：resize 后内存 DC 已换，绑定必须刷新。
+            let sub = RECT {
+                left: 0,
+                top: 0,
+                right: self.width as i32,
+                bottom: self.height as i32,
+            };
+            if unsafe { self.target.BindDC(self.surface.dc, &sub) }.is_err() {
+                self.failed = true;
+                return;
+            }
             unsafe {
-                self.ctx.BeginDraw();
+                self.target.BeginDraw();
                 let s = self.scale;
                 let m = Matrix3x2 {
                     M11: s,
@@ -484,7 +450,7 @@ mod imp {
                     M31: 0.0,
                     M32: 0.0,
                 };
-                self.ctx.SetTransform(&m);
+                self.target.SetTransform(&m);
                 // 预乘 alpha 目标：Clear 颜色须先乘 alpha。
                 let a = clear.a.clamp(0.0, 1.0);
                 let c = D2D1_COLOR_F {
@@ -493,14 +459,16 @@ mod imp {
                     b: clear.b.clamp(0.0, 1.0) * a,
                     a,
                 };
-                self.ctx.Clear(Some(&c));
+                self.target.Clear(Some(&c));
             }
             self.drawing = true;
         }
 
-        /// Present；设备丢失返回 Err(DeviceLost)，调用方重建 Renderer。
+        /// 结束绘制并呈现：分层模式 UpdateLayeredWindow，普通模式
+        /// 只 EndDraw（等 present_paint）。失败返回 DeviceLost，
+        /// 调用方重建 Renderer。
         pub fn end(&mut self) -> Result<(), RenderError> {
-            if self.device_lost {
+            if self.failed {
                 self.drawing = false;
                 self.clear_clips();
                 return Err(RenderError::DeviceLost);
@@ -509,23 +477,82 @@ mod imp {
                 // 调用方漏 pop 时在此配对清理，裁剪不跨帧泄漏。
                 self.clear_clips();
                 self.drawing = false;
-                // EndDraw 失败一律按设备丢失上报：重建整个 Renderer
-                // 成本低，不必区分具体错误码（已知丢失码见 is_device_lost）。
-                if let Err(e) = unsafe { self.ctx.EndDraw(None, None) } {
-                    let _known_lost = is_device_lost(e.code());
-                    self.device_lost = true;
+                if unsafe { self.target.EndDraw(None, None) }.is_err() {
+                    self.failed = true;
                     return Err(RenderError::DeviceLost);
                 }
             }
-            // SyncInterval=0：数据 2Hz 刷新，不等 vsync，避免拖动/多窗口
-            // 时 Present 阻塞消息循环。
-            let hr = unsafe { self.swapchain.Present(0, DXGI_PRESENT::default()) };
-            if hr.is_err() {
-                let _known_lost = is_device_lost(hr);
-                self.device_lost = true;
-                Err(RenderError::DeviceLost)
-            } else {
-                Ok(())
+            if self.mode == Mode::Layered {
+                self.present_layered()?;
+            }
+            Ok(())
+        }
+
+        fn present_layered(&mut self) -> Result<(), RenderError> {
+            // 最小化时窗口矩形是 -32000，ULW 的 pptDst 会把窗口真的
+            // 挪过去，必须跳过（恢复后 WM_PAINT 会重新呈现）。
+            if unsafe { IsIconic(self.hwnd) }.as_bool() {
+                return Ok(());
+            }
+            let mut rc = RECT::default();
+            if unsafe { GetWindowRect(self.hwnd, &mut rc) }.is_err() {
+                return Err(RenderError::Other("GetWindowRect failed".to_string()));
+            }
+            // 位置/尺寸每次 present 现取：拖动移动后系统保留分层表面，
+            // 这里再 ULW 只是把新帧贴到当前窗口矩形上。
+            let dst = POINT {
+                x: rc.left,
+                y: rc.top,
+            };
+            let size = SIZE {
+                cx: self.width as i32,
+                cy: self.height as i32,
+            };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            unsafe {
+                UpdateLayeredWindow(
+                    self.hwnd,
+                    None,
+                    Some(&dst),
+                    Some(&size),
+                    Some(self.surface.dc),
+                    Some(&src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )
+            }
+            .map_err(|e| RenderError::Other(format!("UpdateLayeredWindow: {e}")))
+        }
+
+        /// 普通窗口呈现：把内存 DC BitBlt 到 WM_PAINT 的窗口 DC
+        /// （hdc 为 isize 形式的 HDC）。分层模式调用无操作。
+        pub fn present_paint(&mut self, hdc: isize) {
+            if self.mode != Mode::Opaque || self.failed {
+                return;
+            }
+            let dst = HDC(hdc as *mut core::ffi::c_void);
+            if dst.is_invalid() {
+                return;
+            }
+            unsafe {
+                let _ = BitBlt(
+                    dst,
+                    0,
+                    0,
+                    self.width as i32,
+                    self.height as i32,
+                    Some(self.surface.dc),
+                    0,
+                    0,
+                    SRCCOPY,
+                );
             }
         }
 
@@ -541,13 +568,13 @@ mod imp {
                 self.brushes.clear();
             }
             // 画刷颜色用直通 alpha，Direct2D 内部做预乘。
-            let brush = unsafe { self.ctx.CreateSolidColorBrush(&color_f(color), None) }.ok()?;
+            let brush = unsafe { self.target.CreateSolidColorBrush(&color_f(color), None) }.ok()?;
             self.brushes.insert(key, brush.clone());
             Some(brush)
         }
 
         pub fn fill_rounded(&mut self, rect: RectF, radius: f32, color: Color) {
-            if self.device_lost || color.a <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+            if self.failed || color.a <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
                 return;
             }
             if let Some(brush) = self.brush(color) {
@@ -557,12 +584,12 @@ mod imp {
                     radiusX: r,
                     radiusY: r,
                 };
-                unsafe { self.ctx.FillRoundedRectangle(&rr, &brush) };
+                unsafe { self.target.FillRoundedRectangle(&rr, &brush) };
             }
         }
 
         pub fn stroke_rounded(&mut self, rect: RectF, radius: f32, color: Color, width: f32) {
-            if self.device_lost || color.a <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+            if self.failed || color.a <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
                 return;
             }
             if let Some(brush) = self.brush(color) {
@@ -573,7 +600,7 @@ mod imp {
                     radiusY: r,
                 };
                 unsafe {
-                    self.ctx.DrawRoundedRectangle(
+                    self.target.DrawRoundedRectangle(
                         &rr,
                         &brush,
                         width.max(0.0),
@@ -586,21 +613,21 @@ mod imp {
         // 冻结签名保留（当前调用方改用 fill_rounded）。
         #[allow(dead_code)]
         pub fn fill_rect(&mut self, rect: RectF, color: Color) {
-            if self.device_lost || color.a <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+            if self.failed || color.a <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
                 return;
             }
             if let Some(brush) = self.brush(color) {
-                unsafe { self.ctx.FillRectangle(&rect_f(rect), &brush) };
+                unsafe { self.target.FillRectangle(&rect_f(rect), &brush) };
             }
         }
 
         pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, color: Color, width: f32) {
-            if self.device_lost || color.a <= 0.0 {
+            if self.failed || color.a <= 0.0 {
                 return;
             }
             if let Some(brush) = self.brush(color) {
                 unsafe {
-                    self.ctx.DrawLine(
+                    self.target.DrawLine(
                         v2(x1, y1),
                         v2(x2, y2),
                         &brush,
@@ -619,7 +646,7 @@ mod imp {
             fill: Option<Color>,
             stroke: Option<(Color, f32)>,
         ) {
-            if self.device_lost || radius <= 0.0 {
+            if self.failed || radius <= 0.0 {
                 return;
             }
             let ellipse = D2D1_ELLIPSE {
@@ -629,13 +656,13 @@ mod imp {
             };
             if let Some(color) = fill.filter(|c| c.a > 0.0) {
                 if let Some(brush) = self.brush(color) {
-                    unsafe { self.ctx.FillEllipse(&ellipse, &brush) };
+                    unsafe { self.target.FillEllipse(&ellipse, &brush) };
                 }
             }
             if let Some((color, width)) = stroke.filter(|(c, _)| c.a > 0.0) {
                 if let Some(brush) = self.brush(color) {
                     unsafe {
-                        self.ctx.DrawEllipse(
+                        self.target.DrawEllipse(
                             &ellipse,
                             &brush,
                             width.max(0.0),
@@ -655,7 +682,7 @@ mod imp {
             fill: Option<Color>,
             baseline_y: Option<f32>,
         ) {
-            if self.device_lost {
+            if self.failed {
                 return;
             }
             // 入口过滤非有限坐标，避免 NaN/∞ 污染几何（整条线消失）。
@@ -684,7 +711,7 @@ mod imp {
                             sink.AddLine(v2(pts[0][0], base));
                             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                             let _ = sink.Close();
-                            self.ctx.FillGeometry(&geo, &brush, None::<&ID2D1Brush>);
+                            self.target.FillGeometry(&geo, &brush, None::<&ID2D1Brush>);
                         }
                     }
                 }
@@ -701,8 +728,12 @@ mod imp {
                             sink.AddLines(&v2_slice(&pts[1..]));
                             sink.EndFigure(D2D1_FIGURE_END_OPEN);
                             let _ = sink.Close();
-                            self.ctx
-                                .DrawGeometry(&geo, &brush, width, None::<&ID2D1StrokeStyle>);
+                            self.target.DrawGeometry(
+                                &geo,
+                                &brush,
+                                width,
+                                None::<&ID2D1StrokeStyle>,
+                            );
                         }
                     }
                 }
@@ -720,6 +751,10 @@ mod imp {
             let key = (family_key, style.bold, size_key);
             if let Some(f) = self.formats.get(&key) {
                 return Some(f.clone());
+            }
+            // 缓存上限同画刷：超 256 清空重建。
+            if self.formats.len() > 256 {
+                self.formats.clear();
             }
             // Digital 暂用 Consolas：Digital-7 嵌入字体（AddFontResourceEx /
             // IDWriteFontCollectionLoader）留待 Windows 实机 spike 验证后接入。
@@ -778,7 +813,7 @@ mod imp {
 
         /// 在 rect 内按 align 水平对齐、垂直居中绘制单行文本（超出省略号截断）。
         pub fn text(&mut self, rect: RectF, s: &str, style: &TextStyle) {
-            if self.device_lost || s.is_empty() || rect.w <= 0.0 || rect.h <= 0.0 {
+            if self.failed || s.is_empty() || rect.w <= 0.0 || rect.h <= 0.0 {
                 return;
             }
             let (Some(format), Some(brush)) = (self.text_format(style), self.brush(style.color))
@@ -797,7 +832,7 @@ mod imp {
             };
             let y = rect.y + (rect.h - metrics.height) / 2.0;
             unsafe {
-                self.ctx
+                self.target
                     .DrawTextLayout(v2(x, y), &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE)
             };
         }
@@ -834,9 +869,16 @@ mod imp {
     }
 
     impl Renderer {
-        pub fn new(hwnd: isize) -> Result<Self, String> {
+        pub fn new_layered(hwnd: isize) -> Result<Self, String> {
             let _ = hwnd;
             Err("native rendering requires Windows".to_string())
+        }
+        pub fn new_opaque(hwnd: isize) -> Result<Self, String> {
+            let _ = hwnd;
+            Err("native rendering requires Windows".to_string())
+        }
+        pub fn present_paint(&mut self, hdc: isize) {
+            let _ = hdc;
         }
         pub fn resize(&mut self, width: u32, height: u32) {
             let _ = (width, height);

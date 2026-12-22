@@ -876,7 +876,7 @@ fn startup() -> Result<(), String> {
         MAIN_CLASS,
         "HWDash",
         WS_POPUP | WS_THICKFRAME | WS_SYSMENU,
-        WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW | WS_EX_LAYERED,
         pos,
         size,
         None,
@@ -908,7 +908,7 @@ fn startup() -> Result<(), String> {
     with_app(|app| {
         // 首帧绘制后显示主窗（不抢焦点：SW_SHOWNOACTIVATE 语义用 ShowWindow
         // + 不 SetForegroundWindow 近似；TODO(实机) 核对焦点行为）。
-        app.paint_window(WinKind::Main, app.main_hwnd);
+        app.paint_window(WinKind::Main, app.main_hwnd, None);
         unsafe {
             let _ = ShowWindow(app.main_hwnd, SW_SHOWNOACTIVATE);
         }
@@ -1019,10 +1019,10 @@ fn create_window(
 // ---------------------------------------------------------------------------
 
 impl App {
-    fn paint_window(&mut self, kind: WinKind, hwnd: HWND) {
+    fn paint_window(&mut self, kind: WinKind, hwnd: HWND, paint_dc: Option<isize>) {
         // 最多两遍：首遍 DeviceLost 时丢弃 Renderer 重建再画一次。
         for attempt in 0..2 {
-            match self.paint_once(kind, hwnd) {
+            match self.paint_once(kind, hwnd, paint_dc) {
                 Ok(()) => return,
                 Err(RenderError::DeviceLost) if attempt == 0 => {
                     self.drop_renderer(kind);
@@ -1061,7 +1061,12 @@ impl App {
         }
     }
 
-    fn paint_once(&mut self, kind: WinKind, hwnd: HWND) -> Result<(), RenderError> {
+    fn paint_once(
+        &mut self,
+        kind: WinKind,
+        hwnd: HWND,
+        paint_dc: Option<isize>,
+    ) -> Result<(), RenderError> {
         let (cw, ch) = client_size(hwnd);
         if cw <= 0 || ch <= 0 {
             return Ok(());
@@ -1072,7 +1077,7 @@ impl App {
                 let zoom = self.main_zoom();
                 let mut renderer = match self.main_renderer.take() {
                     Some(r) => r,
-                    None => Renderer::new(hwnd_isize(hwnd)).map_err(RenderError::Other)?,
+                    None => Renderer::new_layered(hwnd_isize(hwnd)).map_err(RenderError::Other)?,
                 };
                 renderer.resize(cw as u32, ch as u32);
                 renderer.set_scale(scale * zoom);
@@ -1091,7 +1096,7 @@ impl App {
                 };
                 let mut renderer = match self.cards[idx].renderer.take() {
                     Some(r) => r,
-                    None => Renderer::new(hwnd_isize(hwnd)).map_err(RenderError::Other)?,
+                    None => Renderer::new_layered(hwnd_isize(hwnd)).map_err(RenderError::Other)?,
                 };
                 renderer.resize(cw as u32, ch as u32);
                 renderer.set_scale(scale * zoom);
@@ -1115,7 +1120,7 @@ impl App {
                 };
                 let mut renderer = match sw.renderer.take() {
                     Some(r) => r,
-                    None => Renderer::new(hwnd_isize(hwnd)).map_err(RenderError::Other)?,
+                    None => Renderer::new_opaque(hwnd_isize(hwnd)).map_err(RenderError::Other)?,
                 };
                 renderer.resize(cw as u32, ch as u32);
                 renderer.set_scale(scale);
@@ -1127,6 +1132,12 @@ impl App {
                         .draw(&mut renderer, RectF::new(0.0, 0.0, canvas.0, canvas.1));
                 }
                 let result = renderer.end();
+                // 普通窗口呈现：把内存 DC 贴到 WM_PAINT 的窗口 DC。
+                if result.is_ok() {
+                    if let Some(hdc) = paint_dc {
+                        renderer.present_paint(hdc);
+                    }
+                }
                 if let Some(sw) = self.settings_win.as_mut() {
                     sw.renderer = Some(renderer);
                 }
@@ -1177,7 +1188,7 @@ impl App {
             CARD_CLASS,
             &title,
             WS_POPUP | WS_THICKFRAME | WS_SYSMENU,
-            WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             pos,
             size,
             None,
@@ -1795,16 +1806,21 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
     match msg {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            unsafe {
-                BeginPaint(hwnd, &mut ps);
-            }
-            with_app(|app| app.paint_window(kind, hwnd));
+            let paint_dc = unsafe { BeginPaint(hwnd, &mut ps) };
+            // 分层窗口靠 UpdateLayeredWindow 呈现，Begin/EndPaint 只为
+            // 验证无效区域；设置窗需要窗口 DC 做 BitBlt。
+            let paint_dc = if kind == WinKind::Settings {
+                Some(paint_dc.0 as isize)
+            } else {
+                None
+            };
+            with_app(|app| app.paint_window(kind, hwnd, paint_dc));
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
             }
             Some(LRESULT(0))
         }
-        WM_ERASEBKGND => Some(LRESULT(1)), // DComp 透明：禁止 GDI 擦背景闪烁
+        WM_ERASEBKGND => Some(LRESULT(1)), // 自绘全窗：禁止 GDI 擦背景闪烁
         WM_NCCALCSIZE => {
             // 无边框：客户区 = 窗口区（WS_THICKFRAME 的边框不占客户区）。
             // wparam TRUE/FALSE 都返回 0（FALSE 时 lParam 是 RECT，
@@ -3079,7 +3095,7 @@ impl App {
         );
         // 有标题栏的普通窗口（WS_CAPTION|WS_SYSMENU）；客户区尺寸需扣标题栏，
         // 用 AdjustWindowRectExForDpi 把逻辑客户区换算成窗口尺寸。
-        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
         let mut rc = RECT {
             left: 0,
             top: 0,
@@ -3156,7 +3172,7 @@ impl App {
 
     /// 按 SettingsUi::text_fields() 放置/更新原生 EDIT 子窗口。
     /// 字段集合变化时重建；文本仅在与当前不同且 EDIT 无焦点时回填，
-    /// 避免打字中途被覆盖。TODO(实机): EDIT 与 DComp 层叠/重绘验证（spike 项）。
+    /// 避免打字中途被覆盖。设置窗带 WS_CLIPCHILDREN，父窗 BitBlt 不盖 EDIT。
     fn layout_settings_edits(&mut self) {
         let Some(sw) = self.settings_win.as_ref() else {
             return;
