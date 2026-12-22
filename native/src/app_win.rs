@@ -245,15 +245,19 @@ fn discard_pending() {
 }
 
 fn log_line(msg: &str) {
-    // exe 同目录 hwdash-native.log；失败静默（绝不影响主流程）。
-    let path = config::exe_dir().join("hwdash-native.log");
+    // exe 同目录 hwdash-native.log + hwdash-sidecar.err.log 双写：
+    // 退出诊断时两边日志要能对齐看（实机反馈只看 err.log 找不到
+    // shutdown begin，因为它只写了 native.log）。失败静默。
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(f, "[{}] {msg}", crate::contract::now_ms());
+    for name in ["hwdash-native.log", "hwdash-sidecar.err.log"] {
+        let path = config::exe_dir().join(name);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "[{}] {msg}", crate::contract::now_ms());
+        }
     }
 }
 
@@ -534,6 +538,13 @@ impl App {
 
 pub fn run() -> i32 {
     install_panic_hook();
+    log_line(&format!(
+        "[HWDash] native start v{} exe={}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    ));
 
     // 1. 单实例判定（建窗/读配置/启动 sidecar 之前）。
     let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, MUTEX_NAME) };
@@ -1957,6 +1968,7 @@ impl App {
             let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出"));
         }
         let cmd = self.track_menu(menu);
+        log_line(&format!("[HWDash] tray menu returned cmd={cmd}"));
         unsafe {
             let _ = DestroyMenu(menu);
         }
