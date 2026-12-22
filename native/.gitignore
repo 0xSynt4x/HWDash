@@ -1,4 +1,0 @@
-/target
-*.pdb
-/dist-native/
-/installer/*.exe

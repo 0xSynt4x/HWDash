@@ -26,8 +26,8 @@ VIAddVersionKey "FileDescription" "HWDash Setup"
 VIAddVersionKey "LegalCopyright" "0xSynt4x"
 
 !include "MUI2.nsh"
-!define MUI_ICON "..\..\src-tauri\icons\icon.ico"
-!define MUI_UNICON "..\..\src-tauri\icons\icon.ico"
+!define MUI_ICON "..\icon.ico"
+!define MUI_UNICON "..\icon.ico"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_UNPAGE_CONFIRM

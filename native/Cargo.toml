@@ -2,7 +2,7 @@
 name = "hwdash-native"
 version = "0.4.6"
 edition = "2021"
-description = "HWDash native Win32/Direct2D frontend (migration branch; replaces Tauri/WebView2 after acceptance)"
+description = "HWDash native Win32 frontend (Direct2D software rendering)"
 license = "MIT"
 
 [[bin]]

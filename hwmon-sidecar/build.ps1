@@ -4,7 +4,7 @@
 
 param(
     [switch]$Release = $true,
-    [string]$Output = "../src-tauri/binaries"
+    [string]$Output = "../native/dist-native"
 )
 
 $config = if ($Release) { "Release" } else { "Debug" }
@@ -28,9 +28,6 @@ if ($LASTEXITCODE -eq 0) {
         exit 1
     }
 
-    Copy-Item -LiteralPath $sidecarExe `
-        -Destination (Join-Path $outputPath "hwdash-sidecar-x86_64-pc-windows-msvc.exe") `
-        -Force -ErrorAction Stop
     Write-Host "Build successful! Output: $outputPath"
 } else {
     Write-Host "Build failed with exit code $LASTEXITCODE"

@@ -40,7 +40,7 @@ const WEATHER_TTL: Duration = Duration::from_secs(60);
 /// 日志文件上限：超过 2MiB 清空重写，不轮转（旧版 MAX_LOG_BYTES）。
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 /// 旧版 Rust 侧 sidecar stderr 转存日志名（analysis-rust §1.8）。
-const SIDECAR_ERR_LOG: &str = "hwdash-sidecar.err.log";
+const SIDECAR_ERR_LOG: &str = "hwdash-error.log";
 /// 硬件轮询连续失败达此次数判定 sidecar 假死（进程在、接口不回），
 /// 通知守护线程重启。之后每再连续失败同样次数再通知一次。
 const SIDECAR_HANG_FAILURE_THRESHOLD: u32 = 6;
@@ -141,11 +141,8 @@ pub fn log_line(msg: &str) {
 }
 
 /// 慢请求阈值（旧版 SLOW_REQUEST_MS=500ms），用于定位 freeze。
-fn log_request_duration(label: &str, started: Instant) {
-    let ms = started.elapsed().as_millis();
-    if ms >= 500 {
-        log_line(&format!("[HWDash] SLOW {ms}ms: {label}"));
-    }
+fn log_request_duration(_label: &str, _started: Instant) {
+    // 规范：不写磁盘。慢请求不落盘，只有报错才写 hwdash-error.log。
 }
 
 // ---------------------------------------------------------------------------
@@ -307,9 +304,7 @@ impl SidecarShared {
     fn kill_child_inner(&self, log: bool) {
         let child = self.lock_child().take();
         if let Some(mut child) = child {
-            if log {
-                log_line(&format!("[HWDash] Stopping sidecar (PID: {})", child.id()));
-            }
+            if log {}
             kill_and_wait(&mut child);
         }
     }
@@ -379,7 +374,6 @@ impl SidecarManager {
     /// 幂等；从未 start 也会做 ETW 兜底清理（与旧版一致）。
     pub fn shutdown(&mut self) {
         let t0 = Instant::now();
-        log_line("[HWDash] sidecar shutdown begin");
         // 先清通知目标并推进代号：join 超时 detach 的旧守护此后
         // 既不投递、也不会在再次 start 时复活。
         self.clear_notify_hwnd();
@@ -412,10 +406,6 @@ impl SidecarManager {
         // 会话不残留。顺序即：置 stop → kill sidecar → join 守护 → logman。
         stop_etw_session();
         self.shared.set_running(false);
-        log_line(&format!(
-            "[HWDash] sidecar shutdown done in {}ms",
-            t0.elapsed().as_millis()
-        ));
     }
 
     pub fn is_running(&self) -> bool {
@@ -469,9 +459,7 @@ fn guardian_loop(shared: &SidecarShared, generation: u64) {
         match ensure_sidecar(shared, generation) {
             Ok(pid) => {
                 if first_start {
-                    log_line(&format!("[HWDash] Sidecar ready (PID: {pid})"));
                 } else {
-                    log_line("[HWDash] sidecar restarted successfully");
                 }
                 first_start = false;
                 // 不在这里清退避计数：READY 后存活满 SIDECAR_MIN_HEALTHY_UPTIME
@@ -540,7 +528,6 @@ fn monitor_until_exit(
             if ready_at.elapsed() < SIDECAR_MIN_HEALTHY_UPTIME {
                 // 新实例刚 READY：请求多半是冲着上一个实例的在途失败，
                 // 给新实例宽限期，忽略本次（真假死会在下一轮阈值再报）。
-                log_line("[HWDash] ignoring sidecar restart request during startup grace period");
             } else if !shared.is_stopped(generation) {
                 log_line("[HWDash] sidecar unresponsive to hardware polling; restarting it");
                 shared.kill_child_gen(generation);
@@ -590,7 +577,7 @@ fn monitor_until_exit(
 /// 启动 sidecar 并确认 READY，失败重试 3 次、间隔 1.5s（旧版 ensure_sidecar_inner）。
 fn ensure_sidecar(shared: &SidecarShared, generation: u64) -> Result<u32, String> {
     let exe = find_sidecar_exe().ok_or_else(|| {
-        "Sidecar executable not found. Build hwmon-sidecar first with: cd hwmon-sidecar && dotnet publish -c Release -o ../src-tauri/binaries/"
+        "Sidecar executable not found. Build hwmon-sidecar first with: cd hwmon-sidecar && dotnet publish -c Release -o ../native/dist-native/"
             .to_string()
     })?;
 
@@ -692,11 +679,6 @@ fn spawn_sidecar_once(
     exe: &Path,
     attempt: u32,
 ) -> Result<u32, String> {
-    log_line(&format!(
-        "[HWDash] Starting sidecar (attempt {attempt}): {}",
-        exe.display()
-    ));
-
     let mut cmd = Command::new(exe);
     // sidecar 是 .NET 自包含：限制 GC 堆提交量（默认提交可达 100MB+，
     // 多为保留虚拟内存），工作站 GC + 不保留 VM，面板负载足够。
@@ -803,48 +785,10 @@ fn spawn_sidecar_once(
 /// sidecar stderr 逐行转存 exe 同目录 hwdash-sidecar.err.log（原文、无时间戳、每行 flush）。
 /// 超 2MiB 在写下一行前清空重写。必须读到进程结束，防管道写满卡死 sidecar。
 fn spawn_stderr_logger(stderr: std::process::ChildStderr) {
+    // 规范：不写磁盘。只排空管道防 sidecar 阻塞，内容丢弃；
+    // sidecar 自身日志默认关闭（HWDASH_SIDECAR_LOG=1 才开）。
     std::thread::spawn(move || {
-        let path = sidecar_err_log_path();
-        let mut out = path.as_ref().and_then(|p| {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(p)
-                .ok()
-        });
-        // 按字节读：非 UTF-8 行不终止排空（见 for_each_line_lossy）。
-        for_each_line_lossy(stderr, |line| {
-            // 与 log_line 共用串行化锁：截断/追加整行原子，不与主进程日志交错。
-            let _guard = lock_log();
-            if out.is_none() {
-                // 落不了盘（拿不到 exe 路径/打开失败）就打本进程 stderr，总比全丢好。
-                eprintln!("[sidecar] {line}");
-                return;
-            }
-            // 超限截断重开。检查放在写入前，当前行直接写进新文件、不丢数据。
-            if let Some(p) = &path {
-                if std::fs::metadata(p)
-                    .map(|m| m.len() > MAX_LOG_BYTES)
-                    .unwrap_or(false)
-                {
-                    drop(out.take());
-                    let _ = std::fs::write(p, b"");
-                    out = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(p)
-                        .ok();
-                    if out.is_none() {
-                        // 旧版此处 return 丢弃后续全部 stderr；原生版退回 eprintln 继续读。
-                        eprintln!("[sidecar] {line}");
-                        return;
-                    }
-                }
-            }
-            let file = out.as_mut().expect("checked above");
-            let _ = writeln!(file, "{line}");
-            let _ = file.flush();
-        });
+        for_each_line_lossy(stderr, |_line| {});
     });
 }
 
@@ -864,11 +808,7 @@ fn stop_etw_session() {
             .spawn();
         match spawned {
             Ok(mut child) => match wait_with_timeout(&mut child, LOGMAN_TIMEOUT) {
-                Some(status) if status.success() => {
-                    log_line(&format!(
-                        "[HWDash] Stopped ETW session '{SIDECAR_ETW_SESSION}'"
-                    ));
-                }
+                Some(status) if status.success() => {}
                 Some(_) => {} // 会话不存在是正常情况（PresentMon 没起来过）
                 None => {
                     // logman 卡住：强杀放弃，退出路径不无限等。
@@ -1327,7 +1267,6 @@ fn poller_loop(control: &PollControl) {
                 .map(|at| at.elapsed() > HDD_REQUEST_MAX_AGE)
                 .unwrap_or(false)
             {
-                log_line("[HWDash] discarding stale HDD refresh request");
                 continue;
             }
             let result = fetch_hdd_refresh();

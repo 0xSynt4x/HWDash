@@ -14,16 +14,15 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed: $LASTEXITCODE" }
 } finally { Pop-Location }
 
-# sidecar 自包含发布到 staging（无 .NET 8 Runtime 的机器也能跑）
+# sidecar 框架依赖发布到 staging（目标机需预装 .NET 8 Runtime x64）
 & (Join-Path $repoDir 'hwmon-sidecar\build.ps1') -Output $stage
 if ($LASTEXITCODE -ne 0) { throw "sidecar build failed: $LASTEXITCODE" }
-Remove-Item (Join-Path $stage 'hwdash-sidecar-x86_64-pc-windows-msvc.exe') -ErrorAction SilentlyContinue
 
 Copy-Item (Join-Path $nativeDir 'target\x86_64-pc-windows-msvc\release\hwdash-native.exe') `
     (Join-Path $stage 'HWDash.exe') -Force
-Copy-Item (Join-Path $repoDir 'src-tauri\resources\PresentMon64.exe') $stage -Force
-Copy-Item (Join-Path $repoDir 'src-tauri\resources\PresentMon-LICENSE.txt') $stage -Force
-Copy-Item (Join-Path $repoDir 'src-tauri\resources\PresentMon-THIRD-PARTY.txt') $stage -Force
+Copy-Item (Join-Path $repoDir 'native\resources\PresentMon64.exe') $stage -Force
+Copy-Item (Join-Path $repoDir 'native\resources\PresentMon-LICENSE.txt') $stage -Force
+Copy-Item (Join-Path $repoDir 'native\resources\PresentMon-THIRD-PARTY.txt') $stage -Force
 
 Get-ChildItem $stage | ForEach-Object {
     "{0,-32} {1,10:N0} bytes  sha256={2}" -f $_.Name, $_.Length,

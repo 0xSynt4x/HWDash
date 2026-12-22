@@ -1,24 +1,29 @@
-node_modules/
-build/
-dist/
-coverage/
-.DS_Store
-*.log
-.env*
-*.tsbuildinfo
-*.zip
-src-tauri/target/
-# 便携模式运行时设置文件(与 exe 同目录)
-settings.json
-# AIDA64 注册表 dump(含本机隐私指纹,仅供本地调试)
-*.reg
-# Sidecar 构建输出
+# Rust
+native/target/
+*.pdb
+
+# .NET sidecar
 hwmon-sidecar/bin/
 hwmon-sidecar/obj/
-src-tauri/binaries/
-# 构建输出目录
-build-output/
-# 本地 AI 工作记忆与工具目录(不随仓库分发)
+tests/*/bin/
+tests/*/obj/
+
+# 打包产物
+native/dist-native/
+native/installer/*.exe
+*.zip
+
+# 运行时文件（exe 同目录）
+settings.json
+window-state.json
+widget-window-state.json
+*.log
+*.bak
+
+# 本地杂项
+.DS_Store
+.env*
+*.reg
 .workbuddy-ai/
 .freebuff/
 .kilo/

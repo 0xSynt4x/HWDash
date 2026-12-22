@@ -356,19 +356,15 @@ fn discard_pending() {
 }
 
 fn log_line(msg: &str) {
-    // exe 同目录 hwdash-native.log + hwdash-sidecar.err.log 双写：
-    // 退出诊断时两边日志要能对齐看（实机反馈只看 err.log 找不到
-    // shutdown begin，因为它只写了 native.log）。失败静默。
+    // 规范：不写磁盘。只在报错时往 exe 同目录 hwdash-error.log 写一行。
     use std::io::Write;
-    for name in ["hwdash-native.log", "hwdash-sidecar.err.log"] {
-        let path = config::exe_dir().join(name);
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            let _ = writeln!(f, "[{}] {msg}", crate::contract::now_ms());
-        }
+    let path = config::exe_dir().join("hwdash-error.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "[{}] {msg}", crate::contract::now_ms());
     }
 }
 
@@ -683,13 +679,6 @@ impl App {
 
 pub fn run() -> i32 {
     install_panic_hook();
-    log_line(&format!(
-        "[HWDash] native start v{} exe={}",
-        env!("CARGO_PKG_VERSION"),
-        std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default()
-    ));
 
     // 1. 单实例判定（建窗/读配置/启动 sidecar 之前）。
     let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, MUTEX_NAME) };
@@ -1668,7 +1657,6 @@ impl App {
             return;
         }
         self.shutting_down = true;
-        log_line("[HWDash] shutdown begin");
         // 先藏窗口、摘托盘再做清理：sidecar/ETW 清理最坏要几秒，
         // 不能让界面冻在屏幕上装死（实机反馈退出卡死）。
         unsafe {
@@ -1722,7 +1710,6 @@ impl App {
         if !self.main_hwnd.is_invalid() && unsafe { IsWindow(Some(self.main_hwnd)) }.as_bool() {
             let _ = unsafe { DestroyWindow(self.main_hwnd) };
         }
-        log_line("[HWDash] shutdown done, posting quit");
         if !self.quit_posted {
             self.quit_posted = true;
             unsafe { PostQuitMessage(0) };
@@ -1974,7 +1961,7 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
                     {
                         invalidate(app.main_hwnd);
                     }
-                    app.flush_saves(false);
+                    // 规范：不写磁盘。窗口状态只在退出/用户操作时落盘，不做定时刷盘。
                 });
             }
             Some(LRESULT(0))
@@ -2255,7 +2242,6 @@ impl App {
             let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出"));
         }
         let cmd = self.track_menu(menu, self.main_hwnd);
-        log_line(&format!("[HWDash] tray menu returned cmd={cmd}"));
         unsafe {
             let _ = DestroyMenu(menu);
         }

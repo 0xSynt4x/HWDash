@@ -1,136 +1,84 @@
-
-[中文](https://github.com/0xSynt4x/HWDash/blob/main/README.md)  [english](https://github.com/0xSynt4x/HWDash/blob/main/README-en.md)
 # HWDash
 
-HWDash 是基于 Tauri、React 和 Vite 的 Windows 硬件监控面板。应用通过随程序运行的 LibreHardwareMonitor sidecar 读取 CPU、GPU、内存、网络、磁盘和主板传感器，并由随包提供的 PresentMon 采集 FPS 与帧时间数据。
+原生 Win32 硬件监控面板，跑在副屏上实时显示 CPU / GPU / 内存 / 网络 / 存储 / 帧指标。前端为 Rust 原生窗口 + Direct2D 软件光栅渲染，**不占用显存**，无 WebView2、无浏览器内核。
 
-<img width="260" height="962" alt="image" src="https://github.com/user-attachments/assets/ff9ac4fa-e62c-4f2e-b0e8-bfdc8ba65832" />
-<img width="260" height="966" alt="image" src="https://github.com/user-attachments/assets/e45d570c-adac-42cd-9017-3f54231868bb" />
-<img width="261" height="964" alt="image" src="https://github.com/user-attachments/assets/985783b8-e47d-4f2c-b9f6-add6a70677e9" />
+## 功能
 
+- **监控卡片**：CPU（温度/电压/功耗/频率/负载/风扇）、GPU（核心与显存温度、电压/功耗/频率/PCIe/显存）、内存、网络（速率与累计流量）、存储（各盘温度与读写速率）、帧指标（FrameTime / GPU Busy / GPU Lat / CPU Busy）、UPTIME（CPU/GPU 功耗与 FPS 历史曲线）
+- **卡片分离与贴附**：卡片可拖出主面板成为独立窗口，拖回抽屉自动贴附；抽屉内拖动带磁性吸附
+- **主面板**：纵向/横向布局、滚轮缩放、托盘显隐、右键菜单（布局/主题/网卡/设置）
+- **设置**：四套主题、卡片配色自定义、卡片改名、天气城市、网卡选择，草稿预览后保存/取消
+- **天气与时钟**：标题栏显示天气、时钟、日期与连接状态灯
+- **低占用**：软件渲染显存占用 0；实测主程序内存约 16 MB，sidecar 约 52 MB（PresentMon 约 6 MB）
 
-## 当前项目特性
-
-- 实时读取 CPU、GPU、内存、网络、磁盘和主板传感器
-- 使用 PresentMon 采集前台应用 FPS 与帧指标
-- 展示 CPU、GPU、RAM、网络等核心监控模块
-- 内置功耗和 FPS 动态曲线
-- 全局 7 段数码管字体（Digital-7 Mono），数字读数清晰
-- 支持深色、浅色、Tesla、Ferrari 四种主题
-- 支持纵向和横向两种布局，滚轮缩放（0.3×–3×）
-- 设置以便携模式持久化为 `settings.json`（与 exe 同目录），可直接复制到 U 盘使用
-- 系统托盘常驻：左键唤出窗口，右键菜单提供显示/退出
-- 集成动态天气图标与时间显示，天气数据来自腾讯天气服务
-- 透明无边框窗口，适合做副屏常驻监控面板
-
-## 技术栈
-
-- Tauri 2
-- React 19
-- Vite 7
-- TypeScript
-- Tailwind CSS 4
-- Rust
-
-## 运行方式
-
-### 前置条件
-
-安装版运行要求：
+## 运行要求
 
 1. Windows 10/11 x64
-2. .NET 8 Runtime（x64）：sidecar 为框架依赖发布，机器必须预装
-3. PawnIO 可选驱动。缺少时应用会提示，部分 CPU 和主板传感器可能无法读取
+2. **.NET 8 Runtime（x64）**：sidecar 为框架依赖发布，机器必须预装
+3. PawnIO 驱动（可选）：缺少时部分 CPU 和主板传感器可能无法读取，面板状态灯会提示
+4. 管理员权限：读取硬件传感器需要，程序启动时会请求提权
 
-原生版前端不再需要 Microsoft Edge WebView2 Runtime。
+## 使用
 
-从源代码构建还需要 Node.js 18+、Rust 工具链、Windows C++ Build Tools 和 .NET 8 SDK。
+下载便携包解压到任意目录，运行 `HWDash.exe` 即可；或运行安装包（perMachine，默认装到 `Program Files\HWDash`）。
 
-### 安装依赖
+所有配置都落在 exe 同目录，不写注册表和 AppData：
 
-```bash
-npm install
+| 文件 | 内容 |
+| --- | --- |
+| `settings.json` | 主题、布局、缩放、配色、天气城市、网卡等设置 |
+| `window-state.json` | 主窗口位置与尺寸 |
+| `widget-window-state.json` | 分离卡片的位置、尺寸与贴附状态 |
+
+删除这三份文件即恢复默认。覆盖升级时它们不会被覆盖。
+
+## 架构
+
+```
+HWDash.exe            Rust 原生前端（native/）
+  Win32 窗口 + Direct2D 软件光栅 → 内存位图 → 分层窗口呈现
+  托盘、卡片拖放/贴附/吸附、设置窗口、配置读写
+        │ HTTP localhost:7453（500ms 轮询）
+hwdash-sidecar.exe    C# .NET 8 传感器服务（hwmon-sidecar/）
+  LibreHardwareMonitorLib 读取 CPU/GPU/主板/内存/硬盘/网卡传感器
+  PawnIO 驱动通信、PresentMon 帧指标采集
+PresentMon64.exe      Intel PresentMon，帧时间/FPS 数据来源
 ```
 
-在 `hwmon-sidecar/` 目录发布自包含 sidecar：
+- 前端与 sidecar 同目录部署，sidecar 由前端拉起并守护（崩溃自动重启、父进程退出自清理）
+- 锁屏或全部窗口隐藏时暂停轮询，恢复后立即刷新
+- 单实例运行，重复启动会激活已有窗口
+
+## 从源码构建
+
+前置：Rust 工具链（MSVC target）、.NET 8 SDK、NSIS（打安装包时）。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\build.ps1
+# 一键构建：前端 + sidecar + 安装包，产物在 native\dist-native\ 与 native\installer\
+powershell -ExecutionPolicy Bypass -File native\build-release.ps1
 ```
 
-### 开发模式
+分别构建：
 
-```bash
-npm run tauri dev
+```powershell
+cd native && cargo build --release --target x86_64-pc-windows-msvc
+cd hwmon-sidecar && powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-### 构建桌面应用
+## 仓库结构
 
-```bash
-npm run tauri build
+```
+native/           Rust 原生前端（窗口、渲染、卡片、设置、配置）
+  resources/      PresentMon 与许可文本
+  installer/      NSIS 安装脚本
+hwmon-sidecar/    C# 传感器服务
+tests/            sidecar 内存回归测试
+docs/migration/   数据契约与验收清单
+scripts/          资源占用测量脚本
 ```
 
-构建产物默认位于 `src-tauri/target/release/bundle/nsis/`。
+## 致谢
 
-## 数据来源
-
-硬件传感器由 LibreHardwareMonitor sidecar 采集，FPS 与帧指标由 PresentMon 通过 ETW 采集。PresentMon 随安装包发布。
-
-PawnIO 缺失或硬件没有暴露某项传感器时，相应读数可能显示缺失。
-
-## 项目结构
-
-```text
-src/
-  components/    React UI 组件与监控卡片
-  hooks/         硬件、天气、设置 hooks
-  utils/         颜色与展示辅助逻辑
-  assets/
-    fonts/       Digital-7 Mono 数码管字体
-    main.css     全局样式 + 主题变量 + Tailwind
-src-tauri/
-  src/
-    lib.rs       Tauri 入口、托盘、sidecar 管理、天气接口
-    settings.rs  便携模式 settings.json 读写
-  capabilities/  Tauri v2 权限声明
-  tauri.conf.json  应用配置（含 CSP）
-  Cargo.toml     Rust 依赖
-```
-
-## 可配置项
-
-应用当前支持以下运行时配置（右键面板任意位置打开设置）：
-
-- 主题切换（Dark / Light / Tesla / Ferrari）
-- 布局切换（纵向 / 横向）
-- CPU / GPU / 网络名称自定义（点击卡片标题直接编辑）
-- 网卡选择（右键 NETWORK 卡片）
-- 整体缩放（滚轮调整或 Settings 内拖动滑块，0.3×–3×）
-- 位置选择（预设城市或自定义经纬度，用于天气）
-
-设置和窗口位置保存为 exe 同目录的 `settings.json` 与 `window-state.json`。
-
-## 数据与隐私
-
-- 硬件与帧数据在本机采集，应用不会上传硬件读数或遥测数据
-- 天气由 Rust 后端请求腾讯天气服务，天气位置由用户设置
-- CSP 限制 WebView 直接发起的外部连接，天气和 sidecar 请求由 Rust 命令转发
-
-## 适用场景
-
-- 副屏硬件监控面板
-- 桌面实时硬件监控
-- 紧凑型常驻系统状态展示
-
-## 开发建议
-
-推荐使用以下开发环境：
-
-- VS Code
-- rust-analyzer
-- Tauri VS Code 插件
-- ESLint
-
-## License
-
-本项目使用 MIT License。
+- [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) — 硬件传感器读取
+- [PresentMon](https://github.com/GameTechDev/PresentMon) — 帧指标采集（许可文本随包附带）
+- [PawnIO](https://pawnio.eu/) — 内核驱动通信
