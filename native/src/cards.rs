@@ -1549,14 +1549,14 @@ fn storage_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32, max_h: f
         let letter = ctx.disp(&format!("SDISK{i}LETTER"), "");
         text(
             r,
-            RectF::new(cx, cy, 26.0, row_h),
+            RectF::new(cx, cy, 18.0, row_h),
             &letter,
             style(11.0, theme.accent.with_alpha(0.8), FontFamily::Mono).bold(),
         );
         let temp = ctx.num(&format!("TDISK{i}"));
         text(
             r,
-            RectF::new(cx + 27.0, cy, 30.0, row_h),
+            RectF::new(cx + 19.0, cy, 22.0, row_h),
             &ctx.disp(&format!("TDISK{i}"), "--"),
             style(
                 12.0,
@@ -1566,7 +1566,7 @@ fn storage_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32, max_h: f
         );
         text(
             r,
-            RectF::new(cx + 52.0, cy + 2.0, 14.0, row_h - 2.0),
+            RectF::new(cx + 39.0, cy + 2.0, 14.0, row_h - 2.0),
             "°C",
             style(9.0, theme.muted.with_alpha(0.6), FontFamily::Mono),
         );
@@ -1577,7 +1577,7 @@ fn storage_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32, max_h: f
         );
         text(
             r,
-            RectF::new(cx + 62.0, cy, (col_w - 66.0).max(0.0), row_h),
+            RectF::new(cx + 50.0, cy, (col_w - 54.0).max(0.0), row_h),
             &rates,
             style(10.0, theme.muted, FontFamily::Digital).align(TextAlign::Right),
         );
