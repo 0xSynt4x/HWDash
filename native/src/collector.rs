@@ -1,6 +1,7 @@
 //! Rust 采集层（替代 C# sidecar + LHM，见 docs/rust-collector-plan.md）。
 //!
 //! 第 0+1 阶段：骨架 + Windows API 项（内存/网卡/硬盘/uptime/IP/CPU 负载与频率）。
+//! 第 2 阶段：GPU（NVML 动态加载 + NVAPI 电压/核心功耗）。
 //! 产出与 sidecar `/api/hardware` 相同的键名/格式/键序（字符串值），
 //! 未实现的键按 sidecar 缺失口径填 "0"/"--"/""，帧指标键直接缺失（前端显示 --）。
 //! 通过环境变量 HWDASH_RUST_COLLECTOR=1 启用，默认仍走 sidecar。
@@ -37,8 +38,7 @@ pub fn fmt_f1(v: f64) -> String {
 pub fn fmt_f2(v: f64) -> String {
     format!("{v:.2}")
 }
-/// F3：三位小数（电压，CPU/GPU 阶段使用）。
-#[allow(dead_code)]
+/// F3：三位小数（电压）。
 pub fn fmt_f3(v: f64) -> String {
     format!("{v:.3}")
 }
@@ -99,6 +99,112 @@ pub fn nic_keep(if_type: u32, oper_status: i32) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// GPU 读数与格式化（第 2 阶段；口径对齐 sidecar GPU 段）
+// ---------------------------------------------------------------------------
+
+/// 一轮 GPU 读数。None = 该项读不到，按 sidecar 缺失口径填 "0"/"0.00"。
+#[derive(Default, Clone)]
+pub struct GpuReading {
+    /// GPU 名称（无对应快照键，仅用于多卡选择/诊断）。
+    #[allow(dead_code)]
+    pub name: String,
+    pub temp_c: Option<f64>,
+    pub mem_temp_c: Option<f64>,
+    pub util_pct: Option<f64>,
+    /// 显存占用率 %（sidecar SVMEMUSAGE = used/total，非显存控制器负载）。
+    pub vram_pct: Option<f64>,
+    pub clock_mhz: Option<f64>,
+    pub mem_clock_mhz: Option<f64>,
+    /// 整卡功耗 W（NVML GetPowerUsage）。
+    pub power_w: Option<f64>,
+    /// 核心功耗 W（NVAPI PowerTopology Gpu 域，与整卡是两个口径）。
+    pub core_power_w: Option<f64>,
+    /// PCIe 收/发 KB/s（NVML GetPcieThroughput 原始单位）。
+    pub pcie_rx_kbs: Option<f64>,
+    pub pcie_tx_kbs: Option<f64>,
+    /// 核心电压 V（NVAPI ClientVoltRailsGetStatus）。
+    pub voltage_v: Option<f64>,
+    pub fan1_rpm: Option<f64>,
+    pub fan2_rpm: Option<f64>,
+    pub vram_used_mib: Option<f64>,
+    pub vram_free_mib: Option<f64>,
+}
+
+/// sidecar 规则：值 >0 才格式化，否则 "0"（PCIe 为 "0.00"）。
+fn gpu_fmt(v: Option<f64>, f: fn(f64) -> String) -> String {
+    match v {
+        Some(x) if x > 0.0 => f(x),
+        _ => "0".into(),
+    }
+}
+
+/// GPU 15 键（键序与 sidecar 一致）。
+pub fn gpu_values(r: Option<&GpuReading>) -> Vec<(&'static str, String)> {
+    let g = |pick: fn(&GpuReading) -> Option<f64>| r.and_then(pick);
+    vec![
+        ("TGPU1", gpu_fmt(g(|r| r.temp_c), fmt_f0)),
+        (
+            "TGPU1MEM",
+            gpu_fmt(g(|r| r.mem_temp_c).filter(|t| *t < 250.0), fmt_f0),
+        ),
+        ("SGPU1UTI", gpu_fmt(g(|r| r.util_pct), fmt_f1)),
+        ("SVMEMUSAGE", gpu_fmt(g(|r| r.vram_pct), fmt_f1)),
+        ("SGPU1CLK", gpu_fmt(g(|r| r.clock_mhz), fmt_f0)),
+        ("SGPU1MEMCLK", gpu_fmt(g(|r| r.mem_clock_mhz), fmt_f0)),
+        ("PGPU1", gpu_fmt(g(|r| r.power_w), fmt_f1)),
+        ("PGPU1CORE", gpu_fmt(g(|r| r.core_power_w), fmt_f1)),
+        (
+            "SPCIE1RX",
+            match g(|r| r.pcie_rx_kbs) {
+                Some(kbs) if kbs > 0.0 => fmt_f2(kbs / 1024.0),
+                _ => "0.00".into(),
+            },
+        ),
+        (
+            "SPCIE1TX",
+            match g(|r| r.pcie_tx_kbs) {
+                Some(kbs) if kbs > 0.0 => fmt_f2(kbs / 1024.0),
+                _ => "0.00".into(),
+            },
+        ),
+        ("VGPU1", gpu_fmt(g(|r| r.voltage_v), fmt_f3)),
+        ("DGPU1", gpu_fmt(g(|r| r.fan1_rpm), fmt_f0)),
+        ("DGPU1GPU2", gpu_fmt(g(|r| r.fan2_rpm), fmt_f0)),
+        (
+            "SUSEDVMEM",
+            gpu_fmt(g(|r| r.vram_used_mib).map(|m| m.round()), fmt_f0),
+        ),
+        (
+            "SFREEVEM",
+            gpu_fmt(g(|r| r.vram_free_mib).map(|m| m.round()), fmt_f0),
+        ),
+    ]
+}
+
+/// NVAPI 结构体版本字段：(version<<16)|size（LACT/LHM 同款事实）。
+pub fn nvapi_version(size: usize, version: u32) -> u32 {
+    (version << 16) | size as u32
+}
+
+/// VoltRails 电压：偏移 0x28 低 32 位 µV + 0x2C 高 32 位 → V。
+pub fn volt_rails_volts(low_uv: u32, high_uv: u32) -> Option<f64> {
+    let uv = ((high_uv as u64) << 32) | low_uv as u64;
+    (uv > 0 && uv < 3_000_000).then(|| uv as f64 / 1_000_000.0)
+}
+
+/// PowerTopology 解析：words[0]=version, [1]=count, 每项 4 word
+/// （domain, reserved, power_mW, reserved）；取 Gpu 域(0) 功耗 W。
+pub fn power_topology_gpu_watts(words: &[u32]) -> Option<f64> {
+    let count = (*words.get(1)? as usize).min(4);
+    (0..count).find_map(|i| {
+        let base = 2 + i * 4;
+        let domain = *words.get(base)?;
+        let mw = *words.get(base + 2)?;
+        (domain == 0 && mw > 0).then(|| mw as f64 / 1000.0)
+    })
+}
+
+// ---------------------------------------------------------------------------
 // 采集器状态（差分基线；轮询线程独占）
 // ---------------------------------------------------------------------------
 
@@ -112,6 +218,8 @@ pub struct Collector {
     prev_disk: HashMap<u32, (u64, u64, Instant)>,
     /// 盘符映射缓存（物理磁盘号 → "C:"），只查一次。
     disk_letters: Option<HashMap<u32, String>>,
+    /// GPU 数据源（NVML+NVAPI，懒加载；失败后每轮重试加载）。
+    gpu: Option<win::GpuSource>,
 }
 
 impl Collector {
@@ -141,24 +249,10 @@ impl Collector {
         push("FCPU", "--".into());
         push("FCHA1", "--".into());
 
-        // ---- GPU（NVML 阶段；VGPU1 电压走 NVAPI ClientVoltRailsGetStatus，
-        // nvapi_QueryInterface 0x465F9BCF，同阶段实现）----
-        for k in [
-            "TGPU1",
-            "TGPU1MEM",
-            "SGPU1UTI",
-            "SVMEMUSAGE",
-            "SGPU1CLK",
-            "SGPU1MEMCLK",
-            "PGPU1",
-            "PGPU1CORE",
-        ] {
-            push(k, "0".into());
-        }
-        push("SPCIE1RX", "0.00".into());
-        push("SPCIE1TX", "0.00".into());
-        for k in ["VGPU1", "DGPU1", "DGPU1GPU2", "SUSEDVMEM", "SFREEVEM"] {
-            push(k, "0".into());
+        // ---- GPU（NVML + NVAPI 电压/核心功耗；无 NVIDIA 卡时全 "0"）----
+        let gpu = self.gpu_reading();
+        for (k, val) in gpu_values(gpu.as_ref()) {
+            push(k, val);
         }
 
         // ---- 内存 ----
@@ -192,6 +286,18 @@ impl Collector {
             values: v,
             fetched_at_ms: now_ms(),
         }
+    }
+
+    fn gpu_reading(&mut self) -> Option<GpuReading> {
+        if self.gpu.is_none() {
+            self.gpu = win::GpuSource::load();
+        }
+        let reading = self.gpu.as_mut().and_then(|g| g.read());
+        if reading.is_none() {
+            // 驱动重置/GPU 丢失后下轮重新加载枚举。
+            self.gpu = None;
+        }
+        reading
     }
 
     fn cpu_load_and_clock(&mut self) -> (f64, f64, f64) {
@@ -788,6 +894,344 @@ mod win {
             None => "missing",
         }
     }
+
+    // ---- GPU：NVML + NVAPI 动态加载（第 2 阶段）----
+    //
+    // 不用 nvml-wrapper crate：只需约 15 个函数，手写 FFI 与本文件现有
+    // extern 风格一致、零新依赖零体积；动态加载方式参考 Argus
+    // （LoadLibraryExW 限定 System32，防 DLL 劫持）。NVAPI 电压/功耗
+    // 拓扑结构布局参考 LACT 与 LHM 的接口事实，不复制代码。
+    // 只读：绝不调用任何 Set* 入口。模块句柄故意不卸载（进程生命周期）。
+
+    use super::GpuReading;
+    use std::ffi::c_void;
+    use windows::core::{s, w, PCSTR};
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+
+    type Dev = *mut c_void;
+    type Ret = i32;
+    const NVML_OK: Ret = 0;
+
+    unsafe fn export<F: Copy>(module: HMODULE, name: PCSTR) -> Option<F> {
+        let f = unsafe { GetProcAddress(module, name) }?;
+        debug_assert_eq!(std::mem::size_of::<F>(), std::mem::size_of_val(&f));
+        Some(unsafe { std::mem::transmute_copy(&f) })
+    }
+
+    fn load_system32(name: windows::core::PCWSTR) -> Option<HMODULE> {
+        unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct NvmlPciInfo {
+        bus_id_legacy: [u8; 16],
+        domain: u32,
+        bus: u32,
+        device: u32,
+        pci_device_id: u32,
+        pci_sub_system_id: u32,
+        bus_id: [u8; 32],
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct NvmlUtilization {
+        gpu: u32,
+        memory: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct NvmlMemory {
+        total: u64,
+        free: u64,
+        used: u64,
+    }
+    /// nvmlFieldValue_t（value 为 8 字节 union）。
+    #[repr(C)]
+    #[derive(Default)]
+    struct NvmlField {
+        id: u32,
+        scope: u32,
+        timestamp: i64,
+        latency: i64,
+        kind: i32,
+        status: i32,
+        value: u64,
+    }
+    impl NvmlField {
+        fn number(&self) -> Option<f64> {
+            if self.status != NVML_OK {
+                return None;
+            }
+            let v = match self.kind {
+                0 => f64::from_bits(self.value),
+                1 | 2 => self.value as u32 as f64,
+                3 => self.value as f64,
+                4 => self.value as i64 as f64,
+                5 => self.value as i32 as f64,
+                6 => self.value as u16 as f64,
+                _ => return None,
+            };
+            v.is_finite().then_some(v)
+        }
+    }
+    /// nvmlFanSpeedInfo_v1_t（驱动 565+）。
+    #[repr(C)]
+    struct NvmlFanSpeedInfo {
+        version: u32,
+        fan: u32,
+        speed: u32,
+    }
+
+    type Q1 = unsafe extern "C" fn(Dev, *mut u32) -> Ret;
+    type Q2 = unsafe extern "C" fn(Dev, u32, *mut u32) -> Ret;
+
+    struct Nvml {
+        device: Dev,
+        bus: u32,
+        name: String,
+        temperature: Option<Q2>,
+        clock_info: Option<Q2>,
+        power_usage: Option<Q1>,
+        utilization: Option<unsafe extern "C" fn(Dev, *mut NvmlUtilization) -> Ret>,
+        memory_info: Option<unsafe extern "C" fn(Dev, *mut NvmlMemory) -> Ret>,
+        pcie_throughput: Option<Q2>,
+        field_values: Option<unsafe extern "C" fn(Dev, i32, *mut NvmlField) -> Ret>,
+        fan_speed_rpm: Option<unsafe extern "C" fn(Dev, *mut NvmlFanSpeedInfo) -> Ret>,
+        num_fans: Option<Q1>,
+    }
+
+    impl Nvml {
+        fn load() -> Option<Self> {
+            let module = load_system32(w!("nvml.dll"))?;
+            unsafe {
+                let init: unsafe extern "C" fn() -> Ret = export(module, s!("nvmlInit_v2"))?;
+                if init() != NVML_OK {
+                    return None;
+                }
+                let count: unsafe extern "C" fn(*mut u32) -> Ret =
+                    export(module, s!("nvmlDeviceGetCount_v2"))?;
+                let by_index: unsafe extern "C" fn(u32, *mut Dev) -> Ret =
+                    export(module, s!("nvmlDeviceGetHandleByIndex_v2"))?;
+                let pci_info: unsafe extern "C" fn(Dev, *mut NvmlPciInfo) -> Ret =
+                    export(module, s!("nvmlDeviceGetPciInfo_v3"))?;
+                let get_name: Option<unsafe extern "C" fn(Dev, *mut u8, u32) -> Ret> =
+                    export(module, s!("nvmlDeviceGetName"));
+                let mut n = 0u32;
+                if count(&mut n) != NVML_OK || n == 0 || n > 64 {
+                    return None;
+                }
+                // 主卡口径：sidecar 优先 NVIDIA 独显；NVML 只枚举 NVIDIA，
+                // 取第一块（与 LHM 枚举首个 NVIDIA 前缀一致的近似）。
+                let mut device: Dev = std::ptr::null_mut();
+                if by_index(0, &mut device) != NVML_OK || device.is_null() {
+                    return None;
+                }
+                let mut pci = NvmlPciInfo::default();
+                let bus = if pci_info(device, &mut pci) == NVML_OK {
+                    pci.bus
+                } else {
+                    u32::MAX
+                };
+                let mut name = String::new();
+                if let Some(get_name) = get_name {
+                    let mut buf = [0u8; 96];
+                    if get_name(device, buf.as_mut_ptr(), buf.len() as u32) == NVML_OK {
+                        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                        name = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+                    }
+                }
+                Some(Self {
+                    device,
+                    bus,
+                    name,
+                    temperature: export(module, s!("nvmlDeviceGetTemperature")),
+                    clock_info: export(module, s!("nvmlDeviceGetClockInfo")),
+                    power_usage: export(module, s!("nvmlDeviceGetPowerUsage")),
+                    utilization: export(module, s!("nvmlDeviceGetUtilizationRates")),
+                    memory_info: export(module, s!("nvmlDeviceGetMemoryInfo")),
+                    pcie_throughput: export(module, s!("nvmlDeviceGetPcieThroughput")),
+                    field_values: export(module, s!("nvmlDeviceGetFieldValues")),
+                    fan_speed_rpm: export(module, s!("nvmlDeviceGetFanSpeedRPM")),
+                    num_fans: export(module, s!("nvmlDeviceGetNumFans")),
+                })
+            }
+        }
+
+        fn q1(&self, f: Option<Q1>) -> Option<u32> {
+            let f = f?;
+            let mut v = 0u32;
+            (unsafe { f(self.device, &mut v) } == NVML_OK).then_some(v)
+        }
+        fn q2(&self, f: Option<Q2>, arg: u32) -> Option<u32> {
+            let f = f?;
+            let mut v = 0u32;
+            (unsafe { f(self.device, arg, &mut v) } == NVML_OK).then_some(v)
+        }
+
+        fn fan_rpm(&self, fan: u32) -> Option<f64> {
+            let f = self.fan_speed_rpm?;
+            let mut info = NvmlFanSpeedInfo {
+                // NVML 结构体版本：(1<<24)|size
+                version: (1 << 24) | std::mem::size_of::<NvmlFanSpeedInfo>() as u32,
+                fan,
+                speed: 0,
+            };
+            (unsafe { f(self.device, &mut info) } == NVML_OK && info.speed < 20_000)
+                .then_some(info.speed as f64)
+        }
+    }
+
+    /// NVAPI：仅电压（ClientVoltRailsGetStatus 0x465F9BCF）与核心功耗
+    /// （ClientPowerTopologyGetStatus 0x0EDCF624）。加载/调用失败只让
+    /// VGPU1/PGPU1CORE 缺失，不影响 NVML 键。
+    struct NvApi {
+        handle: Dev,
+        volt_rails: Option<unsafe extern "C" fn(Dev, *mut u32) -> i32>,
+        power_topology: Option<unsafe extern "C" fn(Dev, *mut u32) -> i32>,
+    }
+
+    impl NvApi {
+        fn load(want_bus: u32) -> Option<Self> {
+            let module = load_system32(w!("nvapi64.dll"))?;
+            unsafe {
+                let query: unsafe extern "C" fn(u32) -> *mut c_void =
+                    export(module, s!("nvapi_QueryInterface"))?;
+                let get = |id: u32| -> Option<*mut c_void> {
+                    let p = query(id);
+                    (!p.is_null()).then_some(p)
+                };
+                let init: unsafe extern "C" fn() -> i32 = std::mem::transmute(get(0x0150_E828)?);
+                if init() != 0 {
+                    return None;
+                }
+                let enum_gpus: unsafe extern "C" fn(*mut Dev, *mut i32) -> i32 =
+                    std::mem::transmute(get(0xE5AC_921F)?);
+                let get_bus_id: Option<unsafe extern "C" fn(Dev, *mut u32) -> i32> =
+                    get(0x1BE0_B8E5).map(|p| std::mem::transmute(p));
+                let mut handles = [std::ptr::null_mut::<c_void>(); 64];
+                let mut count: i32 = 0;
+                if enum_gpus(handles.as_mut_ptr(), &mut count) != 0 || count <= 0 {
+                    return None;
+                }
+                let handles = &handles[..(count as usize).min(64)];
+                // 按 PCI bus 与 NVML 主卡匹配；匹配不到取第一块。
+                let handle = handles
+                    .iter()
+                    .copied()
+                    .find(|&h| {
+                        !h.is_null()
+                            && get_bus_id.is_some_and(|f| {
+                                let mut bus = u32::MAX;
+                                f(h, &mut bus) == 0 && bus == want_bus
+                            })
+                    })
+                    .or_else(|| handles.iter().copied().find(|h| !h.is_null()))?;
+                Some(Self {
+                    handle,
+                    volt_rails: get(0x465F_9BCF).map(|p| std::mem::transmute(p)),
+                    power_topology: get(0x0EDC_F624).map(|p| std::mem::transmute(p)),
+                })
+            }
+        }
+
+        fn voltage_v(&self) -> Option<f64> {
+            let f = self.volt_rails?;
+            // 76 字节结构体，version=(1<<16)|76，µV 在 word[10]/[11]。
+            let mut words = [0u32; 19];
+            words[0] = super::nvapi_version(76, 1);
+            (unsafe { f(self.handle, words.as_mut_ptr()) } == 0)
+                .then(|| super::volt_rails_volts(words[10], words[11]))
+                .flatten()
+        }
+
+        fn core_power_w(&self) -> Option<f64> {
+            let f = self.power_topology?;
+            // version+count+4 项×4 word = 72 字节。
+            let mut words = [0u32; 18];
+            words[0] = super::nvapi_version(72, 1);
+            (unsafe { f(self.handle, words.as_mut_ptr()) } == 0)
+                .then(|| super::power_topology_gpu_watts(&words))
+                .flatten()
+        }
+    }
+
+    pub struct GpuSource {
+        nvml: Nvml,
+        nvapi: Option<NvApi>,
+    }
+
+    impl GpuSource {
+        pub fn load() -> Option<Self> {
+            let nvml = Nvml::load()?;
+            let nvapi = NvApi::load(nvml.bus);
+            Some(Self { nvml, nvapi })
+        }
+
+        pub fn read(&mut self) -> Option<GpuReading> {
+            let n = &self.nvml;
+            let mut r = GpuReading {
+                name: n.name.clone(),
+                ..Default::default()
+            };
+            // NVML_TEMPERATURE_GPU=0；时钟 GRAPHICS=0 / MEM=2。
+            r.temp_c = n
+                .q2(n.temperature, 0)
+                .filter(|t| (1..250).contains(t))
+                .map(|t| t as f64);
+            r.clock_mhz = n.q2(n.clock_info, 0).map(|v| v as f64);
+            r.mem_clock_mhz = n.q2(n.clock_info, 2).map(|v| v as f64);
+            r.power_w = n
+                .q1(n.power_usage)
+                .filter(|mw| *mw <= 2_000_000)
+                .map(|mw| mw as f64 / 1000.0);
+            if let Some(f) = n.utilization {
+                let mut u = NvmlUtilization::default();
+                if unsafe { f(n.device, &mut u) } == NVML_OK && u.gpu <= 100 {
+                    r.util_pct = Some(u.gpu as f64);
+                }
+            }
+            if let Some(f) = n.memory_info {
+                let mut m = NvmlMemory::default();
+                if unsafe { f(n.device, &mut m) } == NVML_OK && m.total > 0 {
+                    r.vram_used_mib = Some(super::bytes_to_mib(m.used));
+                    r.vram_free_mib = Some(super::bytes_to_mib(m.free));
+                    r.vram_pct = Some(m.used as f64 / m.total as f64 * 100.0);
+                }
+            }
+            // 显存温度 field 82（NVML_FI_DEV_MEMORY_TEMP）。
+            if let Some(f) = n.field_values {
+                let mut field = NvmlField {
+                    id: 82,
+                    status: -1,
+                    ..Default::default()
+                };
+                if unsafe { f(n.device, 1, &mut field) } == NVML_OK {
+                    r.mem_temp_c = field.number().filter(|t| (1.0..250.0).contains(t));
+                }
+            }
+            // PCIe 收发 KB/s（NVML_PcieUtilCounter Rx=0/Tx=1；每次调用
+            // 驱动内部约 20ms 观察窗，500ms 轮询可接受）。
+            r.pcie_rx_kbs = n.q2(n.pcie_throughput, 0).map(|v| v as f64);
+            r.pcie_tx_kbs = n.q2(n.pcie_throughput, 1).map(|v| v as f64);
+            let fans = n.q1(n.num_fans).unwrap_or(0).min(4);
+            if fans >= 1 {
+                r.fan1_rpm = n.fan_rpm(0);
+            }
+            if fans >= 2 {
+                r.fan2_rpm = n.fan_rpm(1);
+            }
+            if let Some(api) = &self.nvapi {
+                r.voltage_v = api.voltage_v();
+                r.core_power_w = api.core_power_w();
+            }
+            // 核心项全失败视为 GPU 丢失，上层丢弃数据源下轮重枚举。
+            (r.temp_c.is_some() || r.power_w.is_some() || r.util_pct.is_some()).then_some(r)
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -823,6 +1267,16 @@ mod win {
     }
     pub fn pawnio_status() -> &'static str {
         "unknown"
+    }
+
+    pub struct GpuSource;
+    impl GpuSource {
+        pub fn load() -> Option<Self> {
+            None
+        }
+        pub fn read(&mut self) -> Option<super::GpuReading> {
+            None
+        }
     }
 }
 
@@ -915,5 +1369,64 @@ mod tests {
         assert_eq!(snap.get("TCHIP"), Some("--"));
         assert_eq!(snap.get("TDIMM1"), Some(""));
         assert_eq!(snap.get("SPCIE1RX"), Some("0.00"));
+    }
+
+    #[test]
+    fn gpu_formatting_matches_sidecar() {
+        // 无 GPU：15 键全缺失口径，键序与 sidecar 一致。
+        let none = gpu_values(None);
+        assert_eq!(none.len(), 15);
+        assert_eq!(none[0], ("TGPU1", "0".into()));
+        assert_eq!(none[8], ("SPCIE1RX", "0.00".into()));
+        assert_eq!(none[14].0, "SFREEVEM");
+
+        let r = GpuReading {
+            name: "NVIDIA GeForce RTX 5070 Ti".into(),
+            temp_c: Some(45.0),
+            mem_temp_c: Some(255.0), // 无效值过滤
+            util_pct: Some(0.0),     // sidecar: <=0 显示 "0"
+            vram_pct: Some(37.26),
+            clock_mhz: Some(2617.0),
+            mem_clock_mhz: Some(14001.0),
+            power_w: Some(42.36),
+            core_power_w: Some(13.04),
+            pcie_rx_kbs: Some(1536.0), // KB/s → 1.50 MB/s
+            pcie_tx_kbs: Some(0.0),
+            voltage_v: Some(0.9154),
+            fan1_rpm: Some(0.0), // 停转显示 "0"
+            fan2_rpm: Some(1234.0),
+            vram_used_mib: Some(6144.4),
+            vram_free_mib: Some(10240.6),
+        };
+        assert!(!r.name.is_empty());
+        let v = gpu_values(Some(&r));
+        let get = |k: &str| v.iter().find(|(n, _)| *n == k).unwrap().1.as_str();
+        assert_eq!(get("TGPU1"), "45");
+        assert_eq!(get("TGPU1MEM"), "0");
+        assert_eq!(get("SGPU1UTI"), "0");
+        assert_eq!(get("SVMEMUSAGE"), "37.3");
+        assert_eq!(get("SGPU1CLK"), "2617");
+        assert_eq!(get("PGPU1"), "42.4");
+        assert_eq!(get("PGPU1CORE"), "13.0");
+        assert_eq!(get("SPCIE1RX"), "1.50");
+        assert_eq!(get("SPCIE1TX"), "0.00");
+        assert_eq!(get("VGPU1"), "0.915");
+        assert_eq!(get("DGPU1"), "0");
+        assert_eq!(get("DGPU1GPU2"), "1234");
+        assert_eq!(get("SUSEDVMEM"), "6144");
+        assert_eq!(get("SFREEVEM"), "10241");
+    }
+
+    #[test]
+    fn nvapi_parsing() {
+        assert_eq!(nvapi_version(76, 1), (1 << 16) | 76);
+        assert_eq!(volt_rails_volts(915_000, 0), Some(0.915));
+        assert_eq!(volt_rails_volts(0, 0), None);
+        assert_eq!(volt_rails_volts(9_999_999, 0), None);
+        // version, count=2, [Gpu,0,13040,0], [Board,0,42360,0]
+        let words = [0, 2, 0, 0, 13_040, 0, 1, 0, 42_360, 0];
+        assert_eq!(power_topology_gpu_watts(&words), Some(13.04));
+        assert_eq!(power_topology_gpu_watts(&[0, 0]), None);
+        assert_eq!(power_topology_gpu_watts(&[]), None);
     }
 }
