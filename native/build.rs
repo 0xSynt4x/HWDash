@@ -7,8 +7,9 @@ fn main() {
     println!("cargo:rerun-if-changed=app.rc");
     #[cfg(windows)]
     {
-        if let Err(e) = embed_resource::compile("app.rc", embed_resource::NONE) {
-            panic!("嵌入 app.rc（manifest/图标）失败: {e:?}");
+        match embed_resource::compile("app.rc", embed_resource::NONE) {
+            embed_resource::CompilationResult::Ok => {}
+            other => panic!("嵌入 app.rc（manifest/图标）失败: {other:?}"),
         }
     }
 }
