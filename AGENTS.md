@@ -23,3 +23,10 @@
 - 一键打包：`native\build-release.ps1`（含 NSIS 安装包）
 - PresentMon 与许可文本在 `native/resources/`，图标 `native/icon.ico`
 - 验证：`cargo fmt && cargo check --target x86_64-pc-windows-msvc && cargo test`
+
+## 版本约定
+
+- 版本号唯一来源是 `native/Cargo.toml` 的 `version`，安装脚本与 CI 产物命名都读它，不要在别处写死。
+- 发版时递增：修复 +0.0.1（0.5.0 → 0.5.1），新功能 +0.1.0，破坏性变更 +1.0.0；同步更新 `native/installer/HWDash.nsi` 的 VERSION 与 `CHANGELOG.md` 新条目。
+- 用 `scripts/bump-version.ps1 -Patch|-Minor|-Major` 一键完成三处修改，不要手动逐个改。
+- CI 每次 main 构建覆盖发布到 native-preview 预发布；正式发版打 tag `v<版本>`。
