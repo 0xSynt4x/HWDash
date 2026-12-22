@@ -808,6 +808,7 @@ mod win {
             max_idle_state: u32,
             current_idle_state: u32,
         }
+        #[link(name = "powrprof")]
         extern "system" {
             fn CallNtPowerInformation(
                 level: u32,
@@ -1135,6 +1136,7 @@ mod win {
     }
 
     pub fn is_admin() -> bool {
+        #[link(name = "advapi32")]
         extern "system" {
             fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
             fn GetCurrentProcess() -> isize;
