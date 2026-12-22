@@ -199,6 +199,7 @@ dependencies = [
  "serde_json",
  "ureq",
  "windows",
+ "windows-numerics",
 ]
 
 [[package]]

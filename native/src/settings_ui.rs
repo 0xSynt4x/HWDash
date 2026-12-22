@@ -16,16 +16,35 @@ pub enum SettingsAction {
 /// 城市预设：(location_name, province, city, latitude, longitude)
 pub const CITY_PRESETS: &[(&str, &str, &str, f64, f64)] = &[];
 
-pub struct SettingsUi { _private: () }
+pub struct SettingsUi {
+    _private: (),
+}
 
 impl SettingsUi {
-    pub fn new(current: &Settings) -> Self { let _ = current; unimplemented!() }
-    pub fn draft(&self) -> &Settings { unimplemented!() }
-    pub fn draw(&mut self, renderer: &mut Renderer, rect: RectF) { let _ = (renderer, rect); unimplemented!() }
-    pub fn on_click(&mut self, x: f32, y: f32) -> SettingsAction { let _ = (x, y); unimplemented!() }
-    pub fn on_drag(&mut self, x: f32, y: f32) -> SettingsAction { let _ = (x, y); unimplemented!() }
+    pub fn new(current: &Settings) -> Self {
+        let _ = current;
+        unimplemented!()
+    }
+    pub fn draft(&self) -> &Settings {
+        unimplemented!()
+    }
+    pub fn draw(&mut self, renderer: &mut Renderer, rect: RectF) {
+        let _ = (renderer, rect);
+        unimplemented!()
+    }
+    pub fn on_click(&mut self, x: f32, y: f32) -> SettingsAction {
+        let _ = (x, y);
+        unimplemented!()
+    }
+    pub fn on_drag(&mut self, x: f32, y: f32) -> SettingsAction {
+        let _ = (x, y);
+        unimplemented!()
+    }
     /// key 为虚拟键码（VK_*）；Esc=取消，Tab=切换焦点。
-    pub fn on_key(&mut self, key: u32) -> SettingsAction { let _ = key; unimplemented!() }
+    pub fn on_key(&mut self, key: u32) -> SettingsAction {
+        let _ = key;
+        unimplemented!()
+    }
     /// 原生 EDIT 字段回填：field 为字段标识（cpu_name/gpu_name/network_name/
     /// weather_province/weather_city/hex_cpu/hex_gpu/hex_system/hex_frames/hex_history）。
     pub fn set_text_field(&mut self, field: &str, value: &str) -> SettingsAction {

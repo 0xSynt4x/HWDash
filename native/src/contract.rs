@@ -33,7 +33,12 @@ impl RectF {
         px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
     }
     pub fn inset(&self, dx: f32, dy: f32) -> Self {
-        Self::new(self.x + dx, self.y + dy, self.w - dx * 2.0, self.h - dy * 2.0)
+        Self::new(
+            self.x + dx,
+            self.y + dy,
+            self.w - dx * 2.0,
+            self.h - dy * 2.0,
+        )
     }
 }
 
@@ -142,7 +147,7 @@ impl Settings {
     /// 主面板缩放钳制（前端滚轮范围见 analysis-frontend §3.4；读盘值不钳制，绘制时钳制）。
     pub fn zoom_clamped(&self) -> f32 {
         if self.zoom.is_finite() {
-            self.zoom.clamp(0.5, 2.0) as f32
+            self.zoom.clamp(0.3, 3.0) as f32
         } else {
             1.0
         }
@@ -400,7 +405,7 @@ impl CardKind {
             CardKind::Network => "network",
             CardKind::Storage => "storage",
             CardKind::Frames => "frames",
-            CardKind::History => "history",
+            CardKind::History => "uptime",
         }
     }
     pub fn from_id(id: &str) -> Option<Self> {
@@ -463,10 +468,14 @@ impl HardwareSnapshot {
         self.get("__pawnio_status")
     }
     pub fn is_admin(&self) -> Option<bool> {
-        self.get("__admin").map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        self.get("__admin")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     }
     /// 动态键：以 prefix 开头、按出现顺序返回 (键, 值)。
-    pub fn prefixed<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
+    pub fn prefixed<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
         self.values
             .iter()
             .filter(move |(k, _)| k.starts_with(prefix))

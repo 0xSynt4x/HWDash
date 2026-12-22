@@ -17,7 +17,10 @@ pub struct Theme {
     pub bad: Color,
 }
 
-pub fn theme_for(settings: &Settings) -> Theme { let _ = settings; unimplemented!() }
+pub fn theme_for(settings: &Settings) -> Theme {
+    let _ = settings;
+    unimplemented!()
+}
 
 /// 主窗口内各卡片矩形（逻辑像素，含标题栏区之外的卡片区），供绘制与命中测试共用。
 /// size 为窗口逻辑尺寸（已除以 zoom 的画布尺寸）。

@@ -8,7 +8,9 @@ pub fn run() -> i32 {
     }
     #[cfg(not(windows))]
     {
-        eprintln!("hwdash-native 只支持 Windows（当前为非 Windows 构建，仅用于契约/配置/数据层测试）");
+        eprintln!(
+            "hwdash-native 只支持 Windows（当前为非 Windows 构建，仅用于契约/配置/数据层测试）"
+        );
         1
     }
 }
