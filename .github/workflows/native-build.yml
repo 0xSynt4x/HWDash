@@ -1,13 +1,13 @@
 name: Native build
 
-# 原生 Win32 前端（native/）+ sidecar 的 Windows 构建与打包。
+# HWDash（native/，Rust 单 exe）的 Windows 构建与打包。
+# 无 sidecar / .NET / PresentMon；PawnIO 模块已嵌入 exe，NOTICE/COPYING 随包分发。
 # 产物发布到 native-preview 预发布，下载链接固定不变，每次推送覆盖更新。
 on:
   push:
     branches: [main]
     paths:
       - "native/**"
-      - "hwmon-sidecar/**"
       - ".github/workflows/native-build.yml"
   workflow_dispatch:
 
@@ -25,12 +25,7 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: .NET 8
-        uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: "8.0.x"
-
-      - name: Build native frontend
+      - name: Build HWDash
         working-directory: native
         shell: pwsh
         run: |
@@ -46,26 +41,18 @@ jobs:
           gh release view native-preview *> $null
           if ($LASTEXITCODE -ne 0) {
             gh release create native-preview --prerelease --target $env:GITHUB_SHA `
-              --title "HWDash native preview" --notes "原生 Win32 前端构建。运行要求：.NET 8 Runtime (x64)。"
+              --title "HWDash native preview" --notes "HWDash 原生构建（Rust 单 exe，无需 .NET Runtime）。"
           }
           gh release upload native-preview build.log --clobber
-
-      - name: Publish sidecar (framework-dependent)
-        run: >
-          dotnet publish hwmon-sidecar -c Release -r win-x64 --self-contained false
-          -o native/dist-native
-          -p:PublishSingleFile=true
-          -p:IncludeNativeLibrariesForSelfExtract=false
-          -p:DebugType=None -p:DebugSymbols=false
 
       - name: Stage package
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force native/dist-native/pawnio | Out-Null
           Copy-Item native/target/x86_64-pc-windows-msvc/release/hwdash-native.exe native/dist-native/HWDash.exe
-          Copy-Item native/resources/PresentMon64.exe native/dist-native/
-          Copy-Item native/resources/PresentMon-LICENSE.txt native/dist-native/
-          Copy-Item native/resources/PresentMon-THIRD-PARTY.txt native/dist-native/
-          Get-ChildItem native/dist-native | Format-Table Name, Length
+          Copy-Item native/resources/pawnio/NOTICE.md native/dist-native/pawnio/
+          Copy-Item native/resources/pawnio/COPYING native/dist-native/pawnio/
+          Get-ChildItem native/dist-native -Recurse -File | Format-Table FullName, Length
 
       - name: Version
         id: ver
@@ -96,6 +83,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             gh release create native-preview --prerelease --target $env:GITHUB_SHA `
               --title "HWDash native preview" `
-              --notes "原生 Win32 前端构建。运行要求：.NET 8 Runtime (x64)。"
+              --notes "HWDash 原生构建（Rust 单 exe，无需 .NET Runtime）。"
           }
           gh release upload native-preview @assets --clobber
