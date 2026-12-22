@@ -5,6 +5,7 @@
 
 mod app;
 mod cards;
+mod collector;
 mod config;
 mod contract;
 mod data;

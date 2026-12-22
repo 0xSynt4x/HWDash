@@ -918,8 +918,13 @@ fn startup() -> Result<(), String> {
         }
 
         // sidecar + 轮询（天气目标随设置）。
-        app.sidecar.start();
-        app.sidecar.set_notify_hwnd(hwnd_isize(app.main_hwnd));
+        // Rust 采集层启用时不拉 sidecar（单 exe 路径，见 docs/rust-collector-plan.md）。
+        if !crate::collector::rust_collector_enabled() {
+            app.sidecar.start();
+            app.sidecar.set_notify_hwnd(hwnd_isize(app.main_hwnd));
+        } else {
+            app.state.sidecar_running = true;
+        }
         let poll = Arc::clone(&app.poll);
         app.poll_thread = spawn_poller(hwnd_isize(app.main_hwnd), poll);
         app.sync_weather_target();

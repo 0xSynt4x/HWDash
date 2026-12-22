@@ -1232,6 +1232,12 @@ pub fn spawn_poller(hwnd: isize, control: Arc<PollControl>) -> Option<std::threa
 }
 
 fn poller_loop(control: &PollControl) {
+    // Rust 采集层（HWDASH_RUST_COLLECTOR=1）：替代 HTTP 拉取，天气不变。
+    let mut collector = if crate::collector::rust_collector_enabled() {
+        Some(crate::collector::Collector::new())
+    } else {
+        None
+    };
     let mut consecutive_failures = 0u32;
     let mut next_hardware_due = Instant::now(); // 启动立即请求一次
 
@@ -1264,7 +1270,10 @@ fn poller_loop(control: &PollControl) {
             {
                 continue;
             }
-            let result = fetch_hdd_refresh();
+            let result = match &mut collector {
+                Some(c) => Ok(c.collect()),
+                None => fetch_hdd_refresh(),
+            };
             if result.is_ok() {
                 // 返回的是全量快照：等同一次成功轮询，重置退避。
                 consecutive_failures = 0;
@@ -1281,7 +1290,10 @@ fn poller_loop(control: &PollControl) {
         // 2) 硬件轮询到期。
         if Instant::now() >= next_hardware_due {
             let started = Instant::now();
-            let result = fetch_hardware();
+            let result = match &mut collector {
+                Some(c) => Ok(c.collect()),
+                None => fetch_hardware(),
+            };
             match &result {
                 Ok(_) => {
                     consecutive_failures = 0;
