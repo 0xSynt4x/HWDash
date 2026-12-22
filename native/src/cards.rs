@@ -663,7 +663,12 @@ fn stat_row(
     unit: &str,
     color: Color,
 ) {
-    let label_w = if w < 210.0 { 52.0 } else { 96.0 };
+    // 短标签（VOLT:/PWR:/CLK: 等）只占 52，给数值留宽（显存频率 pair 不截断）。
+    let label_w = if w < 210.0 || label.len() <= 6 {
+        52.0
+    } else {
+        96.0
+    };
     text(
         r,
         RectF::new(x + 4.0, y, label_w, h),
@@ -1176,9 +1181,18 @@ fn draw_gpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     // VRAM 温度（MEM 小标签）：窄卡也显示（字号缩小），不省略。
     {
         let mx = inner.x + 22.0 + used + 2.0;
+        let mem_size = if rect.w < 240.0 {
+            17.0
+        } else if rect.w < 300.0 {
+            20.0
+        } else {
+            24.0
+        };
+        // MEM 温度数字与大温度下对齐（大温度 36px）。
+        let mem_y = top_y + 36.0 - mem_size;
         text(
             r,
-            RectF::new(mx, top_y - 2.0, 34.0, 11.0),
+            RectF::new(mx, mem_y - 11.0, 34.0, 11.0),
             "MEM",
             style(9.0, theme.accent.with_alpha(0.7), FontFamily::Mono),
         );
@@ -1186,16 +1200,10 @@ fn draw_gpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
             r,
             ctx,
             mx,
-            top_y + 9.0,
+            mem_y,
             &ctx.disp("TGPU1MEM", "0"),
             value_color(theme, ctx.num("TGPU1MEM"), Metric::Temp),
-            if rect.w < 240.0 {
-                17.0
-            } else if rect.w < 300.0 {
-                20.0
-            } else {
-                24.0
-            },
+            mem_size,
         );
     }
     // 右侧两风扇（无单位文字，旧版原文）。
