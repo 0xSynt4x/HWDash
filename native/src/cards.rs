@@ -1169,43 +1169,65 @@ fn draw_gpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
 
     let temp = ctx.num("TGPU1");
     temp_bar(r, ctx, inner.x, top_y, temp);
-    let used = big_temp(
-        r,
-        ctx,
-        inner.x + 22.0,
-        top_y,
-        &ctx.disp("TGPU1", "0"),
-        value_color(theme, temp, Metric::Temp),
+    // GPU 大温度 + VRAM 温度：两组各自量宽排版，中间细分隔线，
+    // MEM 标签顶对齐、数字与大温度下对齐，°C 不与相邻元素重叠。
+    let gpu_val = ctx.disp("TGPU1", "0");
+    let gpu_style = style(
         36.0,
+        value_color(theme, temp, Metric::Temp),
+        FontFamily::Digital,
     );
-    // VRAM 温度（MEM 小标签）：窄卡也显示（字号缩小），不省略。
-    {
-        let mx = inner.x + 22.0 + used + 2.0;
-        let mem_size = if rect.w < 240.0 {
-            17.0
-        } else if rect.w < 300.0 {
-            20.0
-        } else {
-            24.0
-        };
-        // MEM 温度数字与大温度下对齐（大温度 36px）。
-        let mem_y = top_y + 36.0 - mem_size;
-        text(
-            r,
-            RectF::new(mx, mem_y - 11.0, 34.0, 11.0),
-            "MEM",
-            style(9.0, theme.accent.with_alpha(0.7), FontFamily::Mono),
-        );
-        big_temp(
-            r,
-            ctx,
-            mx,
-            mem_y,
-            &ctx.disp("TGPU1MEM", "0"),
-            value_color(theme, ctx.num("TGPU1MEM"), Metric::Temp),
-            mem_size,
-        );
-    }
+    let gpu_vw = r.measure_text(&gpu_val, &gpu_style).0;
+    let gx = inner.x + 22.0;
+    text(
+        r,
+        RectF::new(gx, top_y, gpu_vw + 4.0, 40.0),
+        &gpu_val,
+        gpu_style,
+    );
+    text(
+        r,
+        RectF::new(gx + gpu_vw + 3.0, top_y + 16.0, 24.0, 16.0),
+        "°C",
+        style(13.0, theme.muted.with_alpha(0.7), FontFamily::Mono),
+    );
+    let div_x = gx + gpu_vw + 32.0;
+    r.line(
+        div_x,
+        top_y + 2.0,
+        div_x,
+        top_y + 34.0,
+        ctx.extras.border.with_alpha(0.6),
+        1.0,
+    );
+    let mx = div_x + 10.0;
+    let mem_size = if rect.w < 240.0 { 17.0 } else { 20.0 };
+    text(
+        r,
+        RectF::new(mx, top_y, 40.0, 11.0),
+        "MEM",
+        style(9.0, theme.accent.with_alpha(0.7), FontFamily::Mono),
+    );
+    let mem_val = ctx.disp("TGPU1MEM", "0");
+    let mem_style = style(
+        mem_size,
+        value_color(theme, ctx.num("TGPU1MEM"), Metric::Temp),
+        FontFamily::Digital,
+    );
+    let mem_vw = r.measure_text(&mem_val, &mem_style).0;
+    let mem_y = top_y + 36.0 - mem_size;
+    text(
+        r,
+        RectF::new(mx, mem_y, mem_vw + 4.0, mem_size + 4.0),
+        &mem_val,
+        mem_style,
+    );
+    text(
+        r,
+        RectF::new(mx + mem_vw + 2.0, mem_y + mem_size * 0.35, 20.0, 13.0),
+        "°C",
+        style(10.0, theme.muted.with_alpha(0.7), FontFamily::Mono),
+    );
     // 右侧两风扇（无单位文字，旧版原文）。
     for (i, key) in ["DGPU1", "DGPU1GPU2"].iter().enumerate() {
         let y = top_y + 2.0 + i as f32 * 17.0;
