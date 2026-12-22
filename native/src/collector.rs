@@ -49,6 +49,12 @@ pub fn app_display_name() -> &'static str {
     }
 }
 
+/// --diag-disks 诊断报告（用户主动运行才写 diag-disks.txt，
+/// 不违反平时不写磁盘规范）。
+pub fn diag_disks_report() -> String {
+    win::diag_disks()
+}
+
 // ---------------------------------------------------------------------------
 // 格式化/换算（纯函数，单元测试覆盖；格式严格对齐 sidecar MapSensors）
 // ---------------------------------------------------------------------------
@@ -284,6 +290,24 @@ pub fn ata_smart_temp_c(data: &[u8]) -> Option<f64> {
         }
     }
     fallback
+}
+
+/// SMART 属性扇区 194/190 raw 首字节（诊断用，不做范围过滤）。
+pub fn ata_smart_raw(data: &[u8]) -> (Option<u8>, Option<u8>) {
+    let (mut a, mut b) = (None, None);
+    if let Some(sector) = data.get(..512) {
+        for i in 0..30 {
+            let off = 2 + i * 12;
+            if let Some(e) = sector.get(off..off + 12) {
+                match e[0] {
+                    194 => a = Some(e[5]),
+                    190 => b = Some(e[5]),
+                    _ => {}
+                }
+            }
+        }
+    }
+    (a, b)
 }
 
 /// DDR5 SPD5118 温度：MR49/MR50，11 位有符号、0.25°C 步进
@@ -1060,6 +1084,7 @@ mod win {
             overlapped: *mut core::ffi::c_void,
         ) -> i32;
         fn CloseHandle(handle: isize) -> i32;
+        fn GetLastError() -> u32;
         fn GetLogicalDriveStringsW(len: u32, buf: *mut u16) -> u32;
         fn GetDriveTypeW(root: *const u16) -> u32;
     }
@@ -1107,6 +1132,36 @@ mod win {
         } else {
             None
         }
+    }
+
+    /// 诊断版 IOCTL：返回 (成功, GetLastError, bytes returned)。
+    fn ioctl_diag(
+        handle: isize,
+        code: u32,
+        input: *const u8,
+        input_len: usize,
+        output: *mut u8,
+        output_len: usize,
+    ) -> (bool, u32, usize) {
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                code,
+                input as *const core::ffi::c_void,
+                input_len as u32,
+                output as *mut core::ffi::c_void,
+                output_len as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        let err = if ok == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+        (ok != 0, err, returned as usize)
     }
 
     fn u32_at(buf: &[u8], off: usize) -> u32 {
@@ -1234,14 +1289,20 @@ mod win {
                 0,
             )
         };
-        if h == -1 || h == 0 {
-            return None;
-        }
+        // 读写句柄被拒时退只读句柄（部分路径只读也能走）。
+        let h = if h == -1 || h == 0 {
+            match open_device(&format!("\\\\.\\PhysicalDrive{number}")) {
+                Some(h) => h,
+                None => return None,
+            }
+        } else {
+            h
+        };
         let temp = match bus {
             17 => nvme_health_temperature(h),
-            // 11=SATA、3=ATA、1=SCSI、8=RAID（后两者靠 SAT 兜底）。
-            11 | 3 | 1 | 8 => ata_smart_temperature(h, number),
-            _ => None,
+            // 11=SATA、3=ATA、1=SCSI、8=RAID；总线未知(0)也试 ATA
+            // 路径——总线读不到不该让温度整项缺失，SAT 可兜底。
+            _ => ata_smart_temperature(h, number),
         };
         unsafe { CloseHandle(h) };
         temp
@@ -1356,7 +1417,8 @@ mod win {
         buf[12..16].copy_from_slice(&2u32.to_le_bytes()); // 超时 2s
         buf[24..32].copy_from_slice(&(PAYLOAD as u64).to_le_bytes());
         buf[40..48].copy_from_slice(task);
-        let n = ioctl_inout(handle, 0x0004_D02C, &mut buf, 48)?;
+        let total = buf.len();
+        let n = ioctl_inout(handle, 0x0004_D02C, &mut buf, total)?;
         // CurrentTaskFile[6] 为状态寄存器，DF/ERR（0x21）置位即失败。
         if n < PAYLOAD + 512 || buf[46] & 0x21 != 0 {
             return None;
@@ -1432,7 +1494,8 @@ mod win {
                 cdb[3..10].copy_from_slice(&task[..7]);
             }
         }
-        let n = ioctl_inout(handle, 0x0004_D004, &mut buf, PAYLOAD)?;
+        let total = buf.len();
+        let n = ioctl_inout(handle, 0x0004_D004, &mut buf, total)?;
         // ScsiStatus 非 0（CHECK CONDITION 等）即失败，不解析 sense。
         if n < PAYLOAD + 512 || buf[2] != 0 {
             return None;
@@ -1475,6 +1538,163 @@ mod win {
             ),
             _ => (None, None),
         }
+    }
+
+    /// --diag-disks：逐盘逐路径打印 IOCTL 结果（临时诊断入口）。
+    pub fn diag_disks() -> String {
+        let mut out = String::new();
+        let letters = disk_letters();
+        out.push_str(&format!("admin={}\n", is_admin()));
+        for number in 0..16u32 {
+            let Some(h) = open_device(&format!("\\\\.\\PhysicalDrive{number}")) else {
+                continue;
+            };
+            let (model, bus) = disk_model_bus(h);
+            let bus_name = match bus {
+                1 => "SCSI",
+                2 => "ATAPI",
+                3 => "ATA",
+                8 => "RAID",
+                10 => "SAS",
+                11 => "SATA",
+                17 => "NVMe",
+                _ => "?",
+            };
+            out.push_str(&format!(
+                "\n== PhysicalDrive{number} {} bus={bus}({bus_name}) model={model:?}\n",
+                letters.get(&number).map(|s| s.as_str()).unwrap_or("-")
+            ));
+            // 路径1：温度属性查询（只读句柄）
+            {
+                let mut query = [0u8; 12];
+                query[0..4].copy_from_slice(&52u32.to_le_bytes());
+                let mut buf = vec![0u8; 256];
+                let (ok, err, n) = ioctl_diag(
+                    h,
+                    IOCTL_STORAGE_QUERY_PROPERTY,
+                    query.as_ptr(),
+                    12,
+                    buf.as_mut_ptr(),
+                    256,
+                );
+                out.push_str(&format!(
+                    "  property52(RO): ok={ok} err={err} returned={n} temp={:?}\n",
+                    disk_temperature(h)
+                ));
+            }
+            unsafe { CloseHandle(h) };
+            // 读写句柄（回退路径同款）
+            let w = wide(&format!("\\\\.\\PhysicalDrive{number}"));
+            let h = unsafe {
+                CreateFileW(
+                    w.as_ptr(),
+                    GENERIC_READ | 0x4000_0000,
+                    FILE_SHARE_ALL,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    0,
+                )
+            };
+            if h == -1 || h == 0 {
+                out.push_str(&format!("  open RW failed err={}\n", unsafe {
+                    GetLastError()
+                }));
+                continue;
+            }
+            let task: [u8; 8] = [0xD0, 1, 0, 0x4F, 0xC2, 0, 0xB0, 0];
+            // 路径2：PREDICT_FAILURE
+            {
+                let mut buf = vec![0u8; 4 + 512];
+                let (ok, err, n) = ioctl_diag(
+                    h,
+                    0x002D_1100,
+                    std::ptr::null(),
+                    0,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                );
+                let (a, b) = super::ata_smart_raw(&buf[4..]);
+                out.push_str(&format!(
+                    "  predict_failure: ok={ok} err={err} returned={n} predict={} raw194={a:?} raw190={b:?} temp={:?}\n",
+                    u32_at(&buf, 0), predict_failure_temp(h)));
+            }
+            // 路径3：ATA_PASS_THROUGH_EX
+            {
+                const PAYLOAD: usize = 64;
+                let mut buf = vec![0u8; PAYLOAD + 512];
+                buf[0..2].copy_from_slice(&48u16.to_le_bytes());
+                buf[2..4].copy_from_slice(&3u16.to_le_bytes());
+                buf[8..12].copy_from_slice(&512u32.to_le_bytes());
+                buf[12..16].copy_from_slice(&2u32.to_le_bytes());
+                buf[24..32].copy_from_slice(&(PAYLOAD as u64).to_le_bytes());
+                buf[40..48].copy_from_slice(&task);
+                let total = buf.len();
+                let (ok, err, n) =
+                    ioctl_diag(h, 0x0004_D02C, buf.as_ptr(), total, buf.as_mut_ptr(), total);
+                let (a, b) = super::ata_smart_raw(&buf[PAYLOAD..]);
+                out.push_str(&format!(
+                    "  ata_pass_through: ok={ok} err={err} returned={n} status_reg=0x{:02X} taskfile={:02X?} raw194={a:?} raw190={b:?}\n",
+                    buf[46], &buf[40..48]));
+            }
+            // 路径4：SMART_RCV 两种 drive number
+            for drive in [number as u8, 0] {
+                let mut buf = vec![0u8; 32 + 512];
+                buf[0..4].copy_from_slice(&512u32.to_le_bytes());
+                buf[4] = 0xD0;
+                buf[5] = 1;
+                buf[6] = 1;
+                buf[7] = 0x4F;
+                buf[8] = 0xC2;
+                buf[9] = 0xA0 | ((drive & 1) << 4);
+                buf[10] = 0xB0;
+                buf[12] = drive;
+                let total = buf.len();
+                let (ok, err, n) =
+                    ioctl_diag(h, 0x0007_C088, buf.as_ptr(), total, buf.as_mut_ptr(), total);
+                let (a, b) = super::ata_smart_raw(&buf[8..]);
+                out.push_str(&format!(
+                    "  smart_rcv(drive={drive}): ok={ok} err={err} returned={n} drv_err={} raw194={a:?} raw190={b:?}\n",
+                    buf[4]));
+            }
+            // 路径5/6：SAT16 / SAT12
+            for wide16 in [true, false] {
+                const SENSE_AT: usize = 56;
+                const PAYLOAD: usize = 128;
+                let mut buf = vec![0u8; PAYLOAD + 512];
+                buf[0..2].copy_from_slice(&(SENSE_AT as u16).to_le_bytes());
+                buf[6] = if wide16 { 16 } else { 12 };
+                buf[7] = 64;
+                buf[8] = 1;
+                buf[12..16].copy_from_slice(&512u32.to_le_bytes());
+                buf[16..20].copy_from_slice(&2u32.to_le_bytes());
+                buf[24..32].copy_from_slice(&(PAYLOAD as u64).to_le_bytes());
+                buf[32..36].copy_from_slice(&(SENSE_AT as u32).to_le_bytes());
+                {
+                    let cdb = &mut buf[36..52];
+                    cdb[1] = 4 << 1;
+                    cdb[2] = 0x0E;
+                    if wide16 {
+                        cdb[0] = 0x85;
+                        for (at, v) in [4usize, 6, 8, 10, 12, 13, 14].into_iter().zip(&task) {
+                            cdb[at] = *v;
+                        }
+                    } else {
+                        cdb[0] = 0xA1;
+                        cdb[3..10].copy_from_slice(&task[..7]);
+                    }
+                }
+                let total = buf.len();
+                let (ok, err, n) =
+                    ioctl_diag(h, 0x0004_D004, buf.as_ptr(), total, buf.as_mut_ptr(), total);
+                let (a, b) = super::ata_smart_raw(&buf[PAYLOAD..]);
+                out.push_str(&format!(
+                    "  sat{}: ok={ok} err={err} returned={n} scsi_status={} sense={:02X?} raw194={a:?} raw190={b:?}\n",
+                    if wide16 { 16 } else { 12 }, buf[2], &buf[56..72]));
+            }
+            unsafe { CloseHandle(h) };
+        }
+        out
     }
 
     pub fn is_admin() -> bool {
@@ -2640,6 +2860,9 @@ mod win {
     }
     pub fn is_admin() -> bool {
         false
+    }
+    pub fn diag_disks() -> String {
+        "diag-disks: windows only\n".into()
     }
     pub struct CpuSource;
     impl CpuSource {
