@@ -398,10 +398,18 @@ fn discard_pending() {
     }
 }
 
+/// Rust 采集层启用时显式停自己的 ETW 会话（见 frames::stop_own_session）。
+fn stop_own_etw_session() {
+    if crate::collector::rust_collector_enabled() {
+        crate::frames::stop_own_session(crate::collector::parallel_enabled());
+    }
+}
+
 fn log_line(msg: &str) {
-    // 规范：不写磁盘。只在报错时往 exe 同目录 hwdash-error.log 写一行。
+    // 规范：不写磁盘。只在报错时往 exe 同目录 hwdash-error.log 写一行
+    // （并行对照模式为 hwdash-error-parallel.log，与正式版隔离）。
     use std::io::Write;
-    let path = config::exe_dir().join("hwdash-error.log");
+    let path = config::error_log_path();
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1703,6 +1711,7 @@ impl App {
         self.poll.stop();
         self.poll.clear_hwnd();
         self.sidecar.shutdown();
+        stop_own_etw_session();
     }
 
     /// 统一退出路径（主窗关闭/托盘退出/菜单退出/WM_DESTROY 共用，防重入）：
@@ -1744,6 +1753,11 @@ impl App {
             }
             self.sidecar.shutdown();
         }
+
+        // 显式停自己的 ETW 会话（rust/parallel 名）：轮询线程 detach
+        // 时 FrameSource Drop 未必来得及跑；绝不碰正式版 hwdash-fps
+        // （sidecar 路径由 sidecar.shutdown 负责）。
+        stop_own_etw_session();
 
         if !self.main_hwnd.is_invalid() {
             unsafe {

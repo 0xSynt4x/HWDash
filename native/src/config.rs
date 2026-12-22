@@ -109,16 +109,42 @@ pub fn exe_dir() -> PathBuf {
         .clone()
 }
 
+/// 并行对照模式（HWDASH_PARALLEL=1）配置文件名加 -parallel 后缀，
+/// 与正式版隔离（同目录同时运行不互踩）；正式版文件名不变。
+pub fn parallel_file_name(base: &str, parallel: bool) -> String {
+    if !parallel {
+        return base.to_string();
+    }
+    match base.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem}-parallel.{ext}"),
+        None => format!("{base}-parallel"),
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn config_path(base: &str) -> PathBuf {
+    exe_dir().join(parallel_file_name(
+        base,
+        crate::collector::parallel_enabled(),
+    ))
+}
+
 pub fn settings_path() -> PathBuf {
-    exe_dir().join("settings.json")
+    config_path("settings.json")
 }
 
 pub fn window_state_path() -> PathBuf {
-    exe_dir().join("window-state.json")
+    config_path("window-state.json")
 }
 
 pub fn widget_state_path() -> PathBuf {
-    exe_dir().join("widget-window-state.json")
+    config_path("widget-window-state.json")
+}
+
+/// 报错日志路径（并行模式同样加后缀隔离）。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn error_log_path() -> PathBuf {
+    config_path("hwdash-error.log")
 }
 
 // ---------------------------------------------------------------------------
@@ -1672,5 +1698,27 @@ mod tests {
         let result = atomic_write_json(&path, &Settings::default());
         assert!(result.is_err(), "expected Err, got {result:?}");
         assert_eq!(dir.file_names(), vec!["settings.json"]);
+    }
+
+    #[test]
+    fn parallel_file_name_suffix() {
+        assert_eq!(parallel_file_name("settings.json", false), "settings.json");
+        assert_eq!(
+            parallel_file_name("settings.json", true),
+            "settings-parallel.json"
+        );
+        assert_eq!(
+            parallel_file_name("window-state.json", true),
+            "window-state-parallel.json"
+        );
+        assert_eq!(
+            parallel_file_name("widget-window-state.json", true),
+            "widget-window-state-parallel.json"
+        );
+        assert_eq!(
+            parallel_file_name("hwdash-error.log", true),
+            "hwdash-error-parallel.log"
+        );
+        assert_eq!(parallel_file_name("noext", true), "noext-parallel");
     }
 }

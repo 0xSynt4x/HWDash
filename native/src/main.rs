@@ -23,10 +23,72 @@ fn main() {
         print!("{report}");
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let _ = std::fs::write(dir.join("diag-disks.txt"), &report);
+                write_diag_report(&dir.join("diag-disks.txt"), &report);
             }
         }
         return;
     }
     std::process::exit(app::run());
+}
+
+/// 写 diag-disks.txt，防符号链接/reparse 点：目标已存在时只删普通
+/// 文件或链接本身（不跟随），目录等其他类型拒绝写；落盘用
+/// create_new，命名与创建之间无覆盖窗口。
+fn write_diag_report(path: &std::path::Path, report: &str) {
+    use std::io::Write;
+    match std::fs::symlink_metadata(path) {
+        Ok(md) if md.file_type().is_symlink() || md.is_file() => {
+            if std::fs::remove_file(path).is_err() {
+                return;
+            }
+        }
+        Ok(_) => return, // 目录等：不写
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        let _ = f.write_all(report.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_diag_report;
+
+    #[test]
+    fn diag_report_replaces_file_and_refuses_dir() {
+        let dir = std::env::temp_dir().join(format!("hwdash-diag-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("diag-disks.txt");
+        std::fs::write(&path, "old").unwrap();
+        write_diag_report(&path, "new");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        // 目标是目录：拒绝写、不删目录
+        let sub = dir.join("sub");
+        let _ = std::fs::create_dir_all(&sub);
+        write_diag_report(&sub, "x");
+        assert!(sub.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diag_report_does_not_follow_symlink() {
+        let dir = std::env::temp_dir().join(format!("hwdash-diag-link-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "keep").unwrap();
+        let link = dir.join("diag-disks.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_diag_report(&link, "report");
+        // 链接被替换为普通文件，目标内容未被改写
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        assert!(!link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "report");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -30,8 +30,9 @@ pub fn env_flag(value: Option<&str>) -> bool {
 
 /// 并行对照模式（HWDASH_PARALLEL=1）：与正式版同时运行逐键对比。
 /// 单实例互斥/窗口类/激活消息加后缀、强制 Rust 采集（不拉 sidecar，
-/// 无 7453 端口冲突）、标题/托盘加"对照版"标识。配置仍在 exe 同目录，
-/// 放独立文件夹即可；无此变量时行为与正式版完全一致。
+/// 无 7453 端口冲突）、标题/托盘加"对照版"标识；配置文件名加
+/// -parallel 后缀与正式版隔离（见 config.rs）。无此变量时行为与
+/// 正式版完全一致。
 pub fn parallel_enabled() -> bool {
     env_flag(std::env::var("HWDASH_PARALLEL").ok().as_deref())
 }
@@ -82,9 +83,20 @@ pub fn bytes_to_mib(bytes: u64) -> f64 {
     bytes as f64 / 1_048_576.0
 }
 
-/// 计数器差分速率：(cur-prev)/dt 秒；计数器回绕/重置（cur<prev）返回 0。
+/// 差分窗口（秒）：轮询暂停/睡眠恢复后 dt 过长，差分是长时平均而非
+/// 当前速率；dt 过短则噪声放大。超窗返回 0，调用方只更新基线。
+pub const RATE_DT_MIN_SECS: f64 = 0.05;
+pub const RATE_DT_MAX_SECS: f64 = 5.0;
+
+/// dt 是否在差分窗口内。
+pub fn rate_dt_ok(dt_secs: f64) -> bool {
+    (RATE_DT_MIN_SECS..=RATE_DT_MAX_SECS).contains(&dt_secs)
+}
+
+/// 计数器差分速率：(cur-prev)/dt 秒；计数器回绕/重置（cur<prev）或
+/// dt 超出窗口（见 rate_dt_ok）返回 0。
 pub fn counter_rate(prev: u64, cur: u64, dt_secs: f64) -> f64 {
-    if dt_secs <= 0.0 || cur < prev {
+    if !rate_dt_ok(dt_secs) || cur < prev {
         return 0.0;
     }
     (cur - prev) as f64 / dt_secs
@@ -117,6 +129,21 @@ pub fn ip_rank(octets: [u8; 4]) -> u8 {
         [100, b, ..] if (64..=127).contains(&b) => 4,
         _ => 3,
     }
+}
+
+/// 主 IP 选择：先按等级，再按 IP 字符串序（与 sidecar
+/// OrderBy(rank).ThenBy(ip.ToString(), Ordinal) 一致——字符串序而非
+/// 数值序，如 192.168.1.10 排在 192.168.1.2 前）。
+pub fn pick_primary_ip(candidates: &[[u8; 4]]) -> Option<[u8; 4]> {
+    candidates
+        .iter()
+        .min_by(|a, b| {
+            ip_rank(**a).cmp(&ip_rank(**b)).then_with(|| {
+                format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3])
+                    .cmp(&format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]))
+            })
+        })
+        .copied()
 }
 
 /// IP 是否应排除（回环/APIPA/代理 TUN 段 198.18.0.0/15）。
@@ -172,9 +199,16 @@ fn gpu_fmt(v: Option<f64>, f: fn(f64) -> String) -> String {
     }
 }
 
-/// GPU 15 键（键序与 sidecar 一致）。
+/// GPU 15 键（键序与 sidecar 一致）。无 GPU 时 15 键全 "0"（sidecar
+/// else 分支 TryAdd "0"，含 SPCIE1RX/TX）；有 GPU 但 PCIe 无数据/为 0
+/// 时才是 "0.00"（F2 口径）。
 pub fn gpu_values(r: Option<&GpuReading>) -> Vec<(&'static str, String)> {
     let g = |pick: fn(&GpuReading) -> Option<f64>| r.and_then(pick);
+    let pcie_fmt = |v: Option<f64>| match (r, v) {
+        (None, _) => "0".into(),
+        (_, Some(kbs)) if kbs > 0.0 => fmt_f2(kbs / 1024.0),
+        _ => "0.00".into(),
+    };
     vec![
         ("TGPU1", gpu_fmt(g(|r| r.temp_c), fmt_f0)),
         (
@@ -187,30 +221,20 @@ pub fn gpu_values(r: Option<&GpuReading>) -> Vec<(&'static str, String)> {
         ("SGPU1MEMCLK", gpu_fmt(g(|r| r.mem_clock_mhz), fmt_f0)),
         ("PGPU1", gpu_fmt(g(|r| r.power_w), fmt_f1)),
         ("PGPU1CORE", gpu_fmt(g(|r| r.core_power_w), fmt_f1)),
-        (
-            "SPCIE1RX",
-            match g(|r| r.pcie_rx_kbs) {
-                Some(kbs) if kbs > 0.0 => fmt_f2(kbs / 1024.0),
-                _ => "0.00".into(),
-            },
-        ),
-        (
-            "SPCIE1TX",
-            match g(|r| r.pcie_tx_kbs) {
-                Some(kbs) if kbs > 0.0 => fmt_f2(kbs / 1024.0),
-                _ => "0.00".into(),
-            },
-        ),
+        ("SPCIE1RX", pcie_fmt(g(|r| r.pcie_rx_kbs))),
+        ("SPCIE1TX", pcie_fmt(g(|r| r.pcie_tx_kbs))),
         ("VGPU1", gpu_fmt(g(|r| r.voltage_v), fmt_f3)),
         ("DGPU1", gpu_fmt(g(|r| r.fan1_rpm), fmt_f0)),
         ("DGPU1GPU2", gpu_fmt(g(|r| r.fan2_rpm), fmt_f0)),
+        // 显存 MB：sidecar Math.Round 为银行家舍入（ToEven），
+        // 不能用 f64::round（半值远离零）。
         (
             "SUSEDVMEM",
-            gpu_fmt(g(|r| r.vram_used_mib).map(|m| m.round()), fmt_f0),
+            gpu_fmt(g(|r| r.vram_used_mib).map(|m| m.round_ties_even()), fmt_f0),
         ),
         (
             "SFREEVEM",
-            gpu_fmt(g(|r| r.vram_free_mib).map(|m| m.round()), fmt_f0),
+            gpu_fmt(g(|r| r.vram_free_mib).map(|m| m.round_ties_even()), fmt_f0),
         ),
     ]
 }
@@ -234,7 +258,8 @@ pub fn power_topology_gpu_watts(words: &[u32]) -> Option<f64> {
         let base = 2 + i * 4;
         let domain = *words.get(base)?;
         let mw = *words.get(base + 2)?;
-        (domain == 0 && mw > 0).then(|| mw as f64 / 1000.0)
+        // 合理性钳制：核心功耗与整卡同上限（2000W），垃圾值视为无数据。
+        (domain == 0 && mw > 0 && mw <= 2_000_000).then(|| mw as f64 / 1000.0)
     })
 }
 
@@ -249,7 +274,7 @@ pub fn thermal_sensors_mem_temp(name: &str, temps: &[i32]) -> Option<f64> {
             .map(|v| *v as f64 / 256.0)
             .filter(|t| (1.0..250.0).contains(t))
     };
-    let blackwell = name.contains("RTX 50") || name.contains("RTX PRO Blackwell");
+    let blackwell = name.contains("RTX 50") || name.contains("Blackwell");
     if blackwell {
         return at(2);
     }
@@ -274,6 +299,12 @@ pub fn nvme_health_temp_c(data: &[u8]) -> Option<f64> {
 /// 优先，其次 190（Airflow_Temperature_Cel），取 raw 首字节。
 pub fn ata_smart_temp_c(data: &[u8]) -> Option<f64> {
     let sector = data.get(..512)?;
+    // SMART READ DATA 扇区校验和：512 字节和 ≡ 0 (mod 256)，末字节
+    // 为校验字节。校验不过说明不是完整 SMART 扇区（桥/驱动回填
+    // 垃圾），不解析。
+    if sector.iter().fold(0u8, |acc, b| acc.wrapping_add(*b)) != 0 {
+        return None;
+    }
     let mut fallback = None;
     for i in 0..30 {
         let off = 2 + i * 12;
@@ -513,35 +544,119 @@ pub fn ite_fan_rpm(count: u16) -> Option<f64> {
     }
 }
 
+/// PawnIO 函数名白名单：现用入口全集。PawnModule::call 只允许这些
+/// 只读/选择类入口，白名单外一律拒绝（防误调用写类入口）。
+pub const PAWN_FUNCTIONS: &[&[u8]] = &[
+    b"ioctl_find_bars",
+    b"ioctl_identity",
+    b"ioctl_piix4_port_sel",
+    b"ioctl_pio_inb",
+    b"ioctl_pio_outb",
+    b"ioctl_read_msr",
+    b"ioctl_read_pm_table",
+    b"ioctl_read_smn",
+    b"ioctl_resolve_pm_table",
+    b"ioctl_select_slot",
+    b"ioctl_smbus_xfer",
+    b"ioctl_superio_inb",
+    b"ioctl_superio_inw",
+    b"ioctl_superio_outb",
+    b"ioctl_update_pm_table",
+];
+
+pub fn pawn_function_allowed(function: &[u8]) -> bool {
+    PAWN_FUNCTIONS.contains(&function)
+}
+
+/// DMI 主板型号是否为已验证通道语义的 X870 AORUS ELITE 系列
+/// （如 "X870 AORUS ELITE WIFI7"）。X870E 等相邻型号不算。
+pub fn dmi_board_matches(product: &str) -> bool {
+    product.to_ascii_uppercase().contains("X870 AORUS ELITE")
+}
+
+/// 硬盘温度读取路径（按盘缓存成功路径，30s 刷新时优先复用）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum DiskTempPath {
+    /// StorageDeviceTemperatureProperty 属性查询。
+    Property,
+    /// NVMe SMART/Health 日志。
+    NvmeHealth,
+    /// IOCTL_STORAGE_PREDICT_FAILURE。
+    PredictFailure,
+    /// ATA pass-through EX。
+    AtaPassThrough,
+    /// SMART_RCV_DRIVE_DATA。
+    SmartRcv,
+    /// SAT 16（SCSI pass-through ATA CDB）。
+    Sat16,
+    /// SAT 12。
+    Sat12,
+}
+
+/// 该总线是否允许发 ATA pass-through 类命令（ATA/SAT/SMART_RCV）。
+/// 未知(0)/USB(7) 不发——桥芯片对 ATA 命令反应不可控；只走标准
+/// 存储 IOCTL（属性查询/PREDICT_FAILURE）。NVMe(17) 走健康日志。
+pub fn bus_allows_ata_passthrough(bus: u32) -> bool {
+    // 1=SCSI 2=ATAPI 3=ATA 8=RAID 10=SAS 11=SATA
+    matches!(bus, 1 | 2 | 3 | 8 | 10 | 11)
+}
+
 // ---------------------------------------------------------------------------
 // 采集器状态（差分基线；轮询线程独占）
 // ---------------------------------------------------------------------------
 
+/// 硬盘温度缓存项：值（None=失败负缓存）+ 成功路径 + 刷新时刻。
+struct DiskTempCache {
+    temp_c: Option<f64>,
+    path: Option<DiskTempPath>,
+    at: Instant,
+}
+
 #[derive(Default)]
 pub struct Collector {
-    /// 上一轮每逻辑处理器 (idle, kernel, user) 100ns 计数。
+    /// 上一轮每逻辑处理器 (idle, kernel, user) 100ns 计数 + 时刻。
     prev_cpu: Vec<(u64, u64, u64)>,
+    prev_cpu_at: Option<Instant>,
     /// 上一轮网卡累计字节：InterfaceIndex → (in, out, 时刻)。
     prev_nic: HashMap<u32, (u64, u64, Instant)>,
     /// 上一轮硬盘累计字节：物理磁盘号 → (read, write, 时刻)。
     prev_disk: HashMap<u32, (u64, u64, Instant)>,
-    /// 盘符映射缓存（物理磁盘号 → "C:"），只查一次。
+    /// 盘符映射缓存（物理磁盘号 → "C:"）。非空只查一次；空表不
+    /// 永久缓存，限频重试（启动早期卷未就绪时不至于整会话无盘符）。
     disk_letters: Option<HashMap<u32, String>>,
-    /// GPU 数据源（NVML+NVAPI，懒加载；失败后每轮重试加载）。
+    disk_letters_attempt: Option<Instant>,
+    /// 硬盘温度缓存（物理磁盘号 → 项），30s 刷新，perf 保持 2Hz。
+    disk_temps: HashMap<u32, DiskTempCache>,
+    /// GPU 数据源（NVML+NVAPI，懒加载；加载失败/核心全失败退避重试）。
     gpu: Option<win::GpuSource>,
+    gpu_attempt: Option<Instant>,
+    gpu_retry_after: std::time::Duration,
     /// CPU 数据源（PawnIO，懒加载；失败 30s 后重试）。
     cpu: Option<win::CpuSource>,
     cpu_attempt: Option<Instant>,
-    /// 主板数据源（PawnIO LpcIO/IT8696E，懒加载；失败 30s 后重试）。
+    /// 主板数据源（PawnIO LpcIO/IT8696E，懒加载；失败退避重试，
+    /// 非目标芯片拉长到 5 分钟）。
     board: Option<win::BoardSource>,
     board_attempt: Option<Instant>,
+    board_retry_after: std::time::Duration,
+    /// DMI 主板型号门槛：None=未判定/读不到（保持现状套通道语义），
+    /// Some(false)=明确不是 X870 AORUS ELITE 系列（主板键缺失）。
+    board_dmi_ok: Option<bool>,
     /// 内存条温度数据源（SMBus SPD5118/TSOD，懒加载；失败 30s 后重试）。
     dimm: Option<win::DimmSource>,
     dimm_attempt: Option<Instant>,
-    /// 上一轮内存条温度（SMBus 偶发争用时沿用，避免闪烁为空）。
-    dimm_last: Vec<f64>,
-    /// PawnIO 状态灯（随 CPU/主板数据源加载结果更新）。
-    pawnio: &'static str,
+    /// 上次实际 SMBus 读取时刻（读取降频 2s，缓存沿用）。
+    dimm_read_at: Option<Instant>,
+    /// 每槽位上次成功温度 + 时刻（定长占位不左移；10s 过期）。
+    dimm_last: Vec<Option<f64>>,
+    dimm_last_at: Vec<Option<Instant>>,
+    /// PawnIO 状态灯三路证据（CPU/主板/DIMM 取或，不互相覆盖）：
+    /// CPU 路 Some(true)=已装、Some(false)=缺失、None=未知；
+    /// 主板/DIMM 路 true=已装（失败原因不明，不作缺失证据）。
+    pawnio_cpu: Option<bool>,
+    pawnio_board: bool,
+    pawnio_dimm: bool,
     /// 帧指标 ETW 数据源（替代 PresentMon，懒启动；Drop 停会话）。
     frames: Option<crate::frames::FrameSource>,
 }
@@ -549,8 +664,21 @@ pub struct Collector {
 impl Collector {
     pub fn new() -> Self {
         Self {
-            pawnio: "unknown",
+            gpu_retry_after: std::time::Duration::from_secs(30),
+            board_retry_after: std::time::Duration::from_secs(30),
             ..Self::default()
+        }
+    }
+
+    /// PawnIO 状态灯：任一路证明已装即 "installed"；无已装证据且
+    /// CPU 路明确缺失才 "missing"；其余 "unknown"。
+    fn pawnio_status(&self) -> &'static str {
+        if self.pawnio_cpu == Some(true) || self.pawnio_board || self.pawnio_dimm {
+            "installed"
+        } else if self.pawnio_cpu == Some(false) {
+            "missing"
+        } else {
+            "unknown"
         }
     }
 
@@ -569,9 +697,21 @@ impl Collector {
             "TCPU",
             pick(|r| r.temp_c).map(fmt_f0).unwrap_or_else(|| "0".into()),
         );
-        let (cpu_uti, cpu_max, cpu_clk) = self.cpu_load_and_clock();
-        push("SCPUUTI", fmt_f1(cpu_uti));
-        push("SCPUMAX", fmt_f1(cpu_max));
+        let (cpu_load, cpu_clk) = self.cpu_load_and_clock();
+        // 无数据（首轮/超窗/读不到）填 "0"，与 sidecar 缺失口径一致；
+        // 有数据时哪怕为 0 也按 F1 格式化。
+        push(
+            "SCPUUTI",
+            cpu_load
+                .map(|(uti, _)| fmt_f1(uti))
+                .unwrap_or_else(|| "0".into()),
+        );
+        push(
+            "SCPUMAX",
+            cpu_load
+                .map(|(_, max)| fmt_f1(max))
+                .unwrap_or_else(|| "0".into()),
+        );
         // 请求频率优先 PawnIO 逐核最大；无驱动时回退 Windows 当前频率。
         push(
             "SCPUCLK",
@@ -631,8 +771,10 @@ impl Collector {
             push(
                 &format!("TDIMM{i}"),
                 dimm.get(i - 1)
-                    .filter(|t| **t > 0.0)
-                    .map(|t| fmt_f1(*t))
+                    .copied()
+                    .flatten()
+                    .filter(|t| *t > 0.0)
+                    .map(fmt_f1)
                     .unwrap_or_default(),
             );
         }
@@ -664,7 +806,7 @@ impl Collector {
 
         // ---- 状态灯 ----
         push("__admin", if is_admin() { "true" } else { "false" }.into());
-        push("__pawnio_status", self.pawnio.into());
+        push("__pawnio_status", self.pawnio_status().into());
 
         HardwareSnapshot {
             values: v,
@@ -681,27 +823,45 @@ impl Collector {
             self.cpu_attempt = Some(Instant::now());
             let (source, status) = win::CpuSource::load();
             self.cpu = source;
-            self.pawnio = status;
+            self.pawnio_cpu = match status {
+                "installed" => Some(true),
+                "missing" => Some(false),
+                _ => None,
+            };
         }
         self.cpu.as_mut().and_then(|c| c.read())
     }
 
     fn board_reading(&mut self) -> Option<BoardReading> {
+        // DMI 型号门槛：明确不是已验证型号则不套通道语义（键缺失）；
+        // DMI 读不到保持现状。数据源未加载前每轮判定，加载后不再
+        // 复查（避免运行中途键消失）。
+        if self.board.is_none() && self.board_dmi_ok.is_none() {
+            self.board_dmi_ok = win::board_model_matches();
+        }
+        if self.board_dmi_ok == Some(false) {
+            return None;
+        }
         if self.board.is_none()
             && self
                 .board_attempt
-                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(30))
+                .is_none_or(|at| at.elapsed() >= self.board_retry_after)
         {
             self.board_attempt = Some(Instant::now());
-            self.board = win::BoardSource::load();
+            let (source, non_target) = win::BoardSource::load();
+            self.board = source;
+            // 非目标芯片（在位但不是 IT8696E）短时间内不会变，
+            // 退避拉长到 5 分钟，避免每 30s 反复解锁探测。
+            self.board_retry_after =
+                std::time::Duration::from_secs(if non_target { 300 } else { 30 });
             if self.board.is_some() {
-                self.pawnio = "installed";
+                self.pawnio_board = true;
             }
         }
         self.board.as_mut().and_then(|b| b.read())
     }
 
-    fn dimm_temps(&mut self) -> Vec<f64> {
+    fn dimm_temps(&mut self) -> Vec<Option<f64>> {
         if self.dimm.is_none()
             && self
                 .dimm_attempt
@@ -710,36 +870,84 @@ impl Collector {
             self.dimm_attempt = Some(Instant::now());
             self.dimm = win::DimmSource::load();
             if self.dimm.is_some() {
-                self.pawnio = "installed";
+                self.pawnio_dimm = true;
+                // 新数据源槽位布局可能不同，旧缓存作废。
+                self.dimm_last.clear();
+                self.dimm_last_at.clear();
+                self.dimm_read_at = None;
             }
         }
-        if let Some(d) = self.dimm.as_mut() {
-            let temps = d.read();
-            if !temps.is_empty() {
-                self.dimm_last = temps;
+        // SMBus 读取降频到 2s 一次，间隔内沿用缓存。
+        let due = self
+            .dimm_read_at
+            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(2));
+        if due {
+            if let Some(d) = self.dimm.as_mut() {
+                self.dimm_read_at = Some(Instant::now());
+                let temps = d.read();
+                if !temps.is_empty() {
+                    // 定长槽位占位：逐槽更新，失败槽保留旧值（10s 过期）。
+                    if self.dimm_last.len() != temps.len() {
+                        self.dimm_last = vec![None; temps.len()];
+                        self.dimm_last_at = vec![None; temps.len()];
+                    }
+                    let now = Instant::now();
+                    for (i, t) in temps.iter().enumerate() {
+                        if t.is_some() {
+                            self.dimm_last[i] = *t;
+                            self.dimm_last_at[i] = Some(now);
+                        }
+                    }
+                }
             }
         }
-        self.dimm_last.clone()
+        // 10s 未成功更新的槽位过期为空，不无限沿用旧温度。
+        self.dimm_last
+            .iter()
+            .zip(self.dimm_last_at.iter())
+            .map(|(t, at)| {
+                at.filter(|at| at.elapsed() < std::time::Duration::from_secs(10))
+                    .and(*t)
+            })
+            .collect()
     }
 
     fn gpu_reading(&mut self) -> Option<GpuReading> {
-        if self.gpu.is_none() {
+        if self.gpu.is_none()
+            && self
+                .gpu_attempt
+                .is_none_or(|at| at.elapsed() >= self.gpu_retry_after)
+        {
+            self.gpu_attempt = Some(Instant::now());
             self.gpu = win::GpuSource::load();
+            // 加载失败（无 NVIDIA 卡/驱动未就绪）30s 后重试，
+            // 不每轮重载 DLL 枚举。
+            self.gpu_retry_after = std::time::Duration::from_secs(30);
         }
         let reading = self.gpu.as_mut().and_then(|g| g.read());
-        if reading.is_none() {
-            // 驱动重置/GPU 丢失后下轮重新加载枚举。
+        if reading.is_none() && self.gpu.is_some() {
+            // 核心项全失败（驱动重置/GPU 丢失）：丢弃数据源，
+            // 5s 退避后重新加载枚举，不每轮重载。
             self.gpu = None;
+            self.gpu_attempt = Some(Instant::now());
+            self.gpu_retry_after = std::time::Duration::from_secs(5);
         }
         reading
     }
 
-    fn cpu_load_and_clock(&mut self) -> (f64, f64, f64) {
+    /// CPU 负载 (总, 单核最高) + Windows 当前频率。首轮/计数器变化/
+    /// dt 超窗（暂停恢复的长时平均）返回 None 负载，只更新基线。
+    fn cpu_load_and_clock(&mut self) -> (Option<(f64, f64)>, f64) {
         let cur = cpu_times();
         let clock = cpu_clock_mhz();
-        if cur.is_empty() || self.prev_cpu.len() != cur.len() {
+        let now = Instant::now();
+        let dt_ok = self
+            .prev_cpu_at
+            .is_some_and(|at| rate_dt_ok(now.duration_since(at).as_secs_f64()));
+        if cur.is_empty() || self.prev_cpu.len() != cur.len() || !dt_ok {
             self.prev_cpu = cur;
-            return (0.0, 0.0, clock);
+            self.prev_cpu_at = Some(now);
+            return (None, clock);
         }
         let mut total_idle = 0u64;
         let mut total_all = 0u64;
@@ -755,13 +963,23 @@ impl Collector {
             max_uti = max_uti.max(cpu_usage_percent(idle, total));
         }
         self.prev_cpu = cur;
-        (cpu_usage_percent(total_idle, total_all), max_uti, clock)
+        self.prev_cpu_at = Some(now);
+        if total_all == 0 {
+            return (None, clock);
+        }
+        (
+            Some((cpu_usage_percent(total_idle, total_all), max_uti)),
+            clock,
+        )
     }
 
     fn nics(&mut self) -> Vec<(String, String)> {
         let mut rows = nic_rows();
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         let now = Instant::now();
+        // 基线只保留当前网卡集合，消失的接口不残留旧基线。
+        self.prev_nic
+            .retain(|index, _| rows.iter().any(|r| r.index == *index));
         let mut out = Vec::new();
         for (i, row) in rows.iter().enumerate() {
             let idx = i + 1;
@@ -794,7 +1012,16 @@ impl Collector {
     }
 
     fn disks(&mut self) -> Vec<(String, String)> {
-        if self.disk_letters.is_none() {
+        // 盘符映射：非空缓存只查一次；空表限频（10s）重试。
+        let letters_due = match &self.disk_letters {
+            None => true,
+            Some(map) if map.is_empty() => self
+                .disk_letters_attempt
+                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(10)),
+            Some(_) => false,
+        };
+        if letters_due {
+            self.disk_letters_attempt = Some(Instant::now());
             self.disk_letters = Some(disk_letters());
         }
         let letters = self.disk_letters.clone().unwrap_or_default();
@@ -809,6 +1036,11 @@ impl Collector {
             (true, true) => a.model.cmp(&b.model),
         });
         let now = Instant::now();
+        // 基线/温度缓存只保留当前磁盘集合。
+        self.prev_disk
+            .retain(|number, _| disks.iter().any(|d| d.number == *number));
+        self.disk_temps
+            .retain(|number, _| disks.iter().any(|d| d.number == *number));
         let mut out = Vec::new();
         for (i, d) in disks.iter().take(8).enumerate() {
             let idx = i + 1;
@@ -826,11 +1058,31 @@ impl Collector {
             if let (Some(r), Some(w)) = (d.read_bytes, d.write_bytes) {
                 self.prev_disk.insert(d.number, (r, w, now));
             }
+            // 温度 30s 刷新（成功路径+值缓存，失败负缓存同周期），
+            // perf 速率保持每轮 2Hz。
+            let temp_c = match self.disk_temps.get(&d.number) {
+                Some(cache) if cache.at.elapsed() < std::time::Duration::from_secs(30) => {
+                    cache.temp_c
+                }
+                cached => {
+                    let preferred = cached.and_then(|c| c.path);
+                    let (temp_c, path) = win::disk_temperature_for(d.number, d.bus, preferred);
+                    self.disk_temps.insert(
+                        d.number,
+                        DiskTempCache {
+                            temp_c,
+                            path,
+                            at: Instant::now(),
+                        },
+                    );
+                    temp_c
+                }
+            };
             out.push((format!("SDISK{idx}NAME"), d.model.clone()));
             out.push((format!("SDISK{idx}LETTER"), d.letter.clone()));
             out.push((
                 format!("TDISK{idx}"),
-                d.temp_c.map(fmt_f0).unwrap_or_else(|| "--".into()),
+                temp_c.map(fmt_f0).unwrap_or_else(|| "--".into()),
             ));
             out.push((format!("SDISK{idx}R"), fmt_f1(r_mbs)));
             out.push((format!("SDISK{idx}W"), fmt_f1(w_mbs)));
@@ -850,7 +1102,8 @@ struct DiskRow {
     number: u32,
     model: String,
     letter: String,
-    temp_c: Option<f64>,
+    /// STORAGE_BUS_TYPE（温度路径选择用，见 bus_allows_ata_passthrough）。
+    bus: u32,
     read_bytes: Option<u64>,
     write_bytes: Option<u64>,
 }
@@ -1030,14 +1283,30 @@ mod win {
     pub fn primary_ip() -> String {
         unsafe {
             let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+            // 缓冲按 usize 分配保证 IP_ADAPTER_ADDRESSES 对齐要求；
+            // ERROR_BUFFER_OVERFLOW(111) 时按返回的新尺寸重试（适配器
+            // 集合在两次调用间变化），最多 4 次。
             let mut size: u32 = 0;
-            let _ = GetAdaptersAddresses(AF_INET.0 as u32, flags, None, None, &mut size);
-            if size == 0 {
-                return "127.0.0.1".into();
+            let mut buf: Vec<usize> = Vec::new();
+            let mut addrs: *mut IP_ADAPTER_ADDRESSES_LH = std::ptr::null_mut();
+            for _ in 0..4 {
+                let ret = GetAdaptersAddresses(
+                    AF_INET.0 as u32,
+                    flags,
+                    None,
+                    if buf.is_empty() { None } else { Some(addrs) },
+                    &mut size,
+                );
+                if ret == 0 && !buf.is_empty() {
+                    break;
+                }
+                if ret != 111 || size == 0 {
+                    return "127.0.0.1".into();
+                }
+                buf = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+                addrs = buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
             }
-            let mut buf = vec![0u8; size as usize];
-            let addrs = buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
-            if GetAdaptersAddresses(AF_INET.0 as u32, flags, None, Some(addrs), &mut size) != 0 {
+            if buf.is_empty() {
                 return "127.0.0.1".into();
             }
             let mut candidates: Vec<[u8; 4]> = Vec::new();
@@ -1059,9 +1328,7 @@ mod win {
                 }
                 cur = (*cur).Next;
             }
-            candidates.sort_by_key(|o| (super::ip_rank(*o), *o));
-            candidates
-                .first()
+            super::pick_primary_ip(&candidates)
                 .map(|o| format!("{}.{}.{}.{}", o[0], o[1], o[2], o[3]))
                 .unwrap_or_else(|| "127.0.0.1".into())
         }
@@ -1140,7 +1407,8 @@ mod win {
                 std::ptr::null_mut(),
             )
         };
-        if ok != 0 {
+        // returned 超出输出缓冲视为驱动异常，不信任该长度。
+        if ok != 0 && (returned as usize) <= output.len() {
             Some(returned as usize)
         } else {
             None
@@ -1174,7 +1442,7 @@ mod win {
         } else {
             0
         };
-        (ok != 0, err, returned as usize)
+        (ok != 0, err, (returned as usize).min(output_len))
     }
 
     fn u32_at(buf: &[u8], off: usize) -> u32 {
@@ -1216,10 +1484,11 @@ mod win {
             let mut out = vec![0u8; 1024];
             if let Some(n) = ioctl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut out) {
                 if n >= 8 {
-                    let count = u32_at(&out, 0);
+                    // count 与 returned 长度双钳制（每项 24B，头 8B）。
+                    let count = (u32_at(&out, 0) as usize).min((n - 8) / 24).min(64);
                     // VOLUME_DISK_EXTENTS: NumberOfDiskExtents u32 + 对齐填充，
                     // DISK_EXTENT{ DiskNumber u32, 填充, StartingOffset i64, ExtentLength i64 } 24B。
-                    for i in 0..count as usize {
+                    for i in 0..count {
                         let off = 8 + i * 24;
                         if off + 4 <= n {
                             map.entry(u32_at(&out, off))
@@ -1240,7 +1509,8 @@ mod win {
                 continue;
             };
             let (model, bus) = disk_model_bus(h);
-            let temp_c = disk_temperature(h).or_else(|| disk_temperature_fallback(number, bus));
+            // 温度不在此每轮读：上层按盘 30s 缓存刷新
+            // （disk_temperature_for），perf 保持 2Hz。
             let (read_bytes, write_bytes) = disk_perf(h);
             unsafe { CloseHandle(h) };
             if model.is_empty() && read_bytes.is_none() {
@@ -1250,7 +1520,7 @@ mod win {
                 number,
                 model,
                 letter: String::new(),
-                temp_c,
+                bus,
                 read_bytes,
                 write_bytes,
             });
@@ -1286,10 +1556,34 @@ mod win {
         )
     }
 
-    /// 温度属性查询被 miniport 拒绝时的回退（实机四块盘全拒，LHM 亦不
-    /// 走属性查询）：NVMe 读 SMART/Health 日志，SATA/ATA 读 SMART 属性。
-    /// 需读写句柄（管理员已有），单独打开不影响只读主句柄。
-    fn disk_temperature_fallback(number: u32, bus: u32) -> Option<f64> {
+    /// 硬盘温度（上层 30s 缓存刷新时调用）：优先复用上次成功路径，
+    /// 失败再走全链；返回 (温度, 成功路径)。路径集合按总线：
+    /// NVMe=属性查询→健康日志；ATA 类总线=属性查询→PREDICT_FAILURE
+    /// →ATA pass-through→SMART_RCV→SAT16/12（实机 AMD SATA 顺序，
+    /// LHM/Argus 同）；未知/USB 等总线只走标准存储 IOCTL，不发
+    /// ATA pass-through 类命令。
+    pub fn disk_temperature_for(
+        number: u32,
+        bus: u32,
+        preferred: Option<super::DiskTempPath>,
+    ) -> (Option<f64>, Option<super::DiskTempPath>) {
+        use super::DiskTempPath as Path;
+        let chain: &[Path] = if bus == 17 {
+            &[Path::Property, Path::NvmeHealth]
+        } else if super::bus_allows_ata_passthrough(bus) {
+            &[
+                Path::Property,
+                Path::PredictFailure,
+                Path::AtaPassThrough,
+                Path::SmartRcv,
+                Path::Sat16,
+                Path::Sat12,
+            ]
+        } else {
+            &[Path::Property, Path::PredictFailure]
+        };
+        // 需读写句柄（管理员已有），单独打开不影响只读主句柄；
+        // 读写被拒时退只读句柄（部分路径只读也能走）。
         let w = wide(&format!("\\\\.\\PhysicalDrive{number}"));
         let h = unsafe {
             CreateFileW(
@@ -1302,23 +1596,40 @@ mod win {
                 0,
             )
         };
-        // 读写句柄被拒时退只读句柄（部分路径只读也能走）。
         let h = if h == -1 || h == 0 {
             match open_device(&format!("\\\\.\\PhysicalDrive{number}")) {
                 Some(h) => h,
-                None => return None,
+                None => return (None, None),
             }
         } else {
             h
         };
-        let temp = match bus {
-            17 => nvme_health_temperature(h),
-            // 11=SATA、3=ATA、1=SCSI、8=RAID；总线未知(0)也试 ATA
-            // 路径——总线读不到不该让温度整项缺失，SAT 可兜底。
-            _ => ata_smart_temperature(h, number),
+        let task: [u8; 8] = [0xD0, 1, 0, 0x4F, 0xC2, 0, 0xB0, 0];
+        let try_path = |path: Path| -> Option<f64> {
+            match path {
+                Path::Property => disk_temperature(h),
+                Path::NvmeHealth => nvme_health_temperature(h),
+                Path::PredictFailure => predict_failure_temp(h),
+                Path::AtaPassThrough => ata_pass_through_temp(h, &task),
+                Path::SmartRcv => smart_rcv_temp(h, number),
+                Path::Sat16 => sat_temp(h, &task, true),
+                Path::Sat12 => sat_temp(h, &task, false),
+            }
         };
+        let mut result = (None, None);
+        // 成功路径优先，其余按链序补试（跳过已试的优先路径）。
+        let order = preferred
+            .filter(|p| chain.contains(p))
+            .into_iter()
+            .chain(chain.iter().copied().filter(|p| Some(*p) != preferred));
+        for path in order {
+            if let Some(temp) = try_path(path) {
+                result = (Some(temp), Some(path));
+                break;
+            }
+        }
         unsafe { CloseHandle(h) };
-        temp
+        result
     }
 
     /// NVMe 协议查询读 Health 日志（log page 02h，512B 复合温度）。
@@ -1352,7 +1663,7 @@ mod win {
                     std::ptr::null_mut(),
                 )
             };
-            if ok == 0 || (returned as usize) < 8 + 40 + 512 {
+            if ok == 0 || (returned as usize) < 8 + 40 + 512 || (returned as usize) > buf.len() {
                 continue;
             }
             // 返回描述符：Version/Size 各 4B，协议数据仍在 +8 起，
@@ -1388,21 +1699,6 @@ mod win {
         } else {
             None
         }
-    }
-
-    /// ATA SMART 属性扇区温度，多路径回退。SMART READ DATA 任务文件：
-    /// Features D0h、Count 1、LBA Mid/High 4Fh/C2h（SMART 签名）、命令 B0h。
-    /// 实机（AMD SATA）SMART_RCV_DRIVE_DATA 单独一条读不到，LHM/Argus
-    /// 均走 ATA pass-through，故顺序：PREDICT_FAILURE（Windows 标准，
-    /// Argus 首选）→ ATA_PASS_THROUGH_EX（LHM 同款）→ SMART_RCV_DRIVE_DATA
-    /// → SAT 16/12（SCSI pass-through 兜底，RAID/USB 桥）。
-    fn ata_smart_temperature(handle: isize, number: u32) -> Option<f64> {
-        let task: [u8; 8] = [0xD0, 1, 0, 0x4F, 0xC2, 0, 0xB0, 0];
-        predict_failure_temp(handle)
-            .or_else(|| ata_pass_through_temp(handle, &task))
-            .or_else(|| smart_rcv_temp(handle, number))
-            .or_else(|| sat_temp(handle, &task, true))
-            .or_else(|| sat_temp(handle, &task, false))
     }
 
     /// IOCTL_STORAGE_PREDICT_FAILURE（0x2D1100）：STORAGE_PREDICT_FAILURE
@@ -1710,6 +2006,64 @@ mod win {
         out
     }
 
+    /// DMI 主板型号门槛：读注册表 BIOS 键的 BaseBoardProduct
+    /// （固件 DMI 数据的系统镜像）。Some(true)=X870 AORUS ELITE
+    /// 系列（套已验证通道语义）；Some(false)=明确是别的型号；
+    /// None=读不到（上层保持现状）。
+    pub fn board_model_matches() -> Option<bool> {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegOpenKeyExW(
+                key: isize,
+                sub_key: *const u16,
+                options: u32,
+                access: u32,
+                result: *mut isize,
+            ) -> i32;
+            fn RegQueryValueExW(
+                key: isize,
+                value_name: *const u16,
+                reserved: *mut u32,
+                value_type: *mut u32,
+                data: *mut u8,
+                data_len: *mut u32,
+            ) -> i32;
+            fn RegCloseKey(key: isize) -> i32;
+        }
+        const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+        const KEY_READ: u32 = 0x2_0019;
+        let sub_key = wide(r"HARDWARE\DESCRIPTION\System\BIOS");
+        let value_name = wide("BaseBoardProduct");
+        unsafe {
+            let mut key: isize = 0;
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub_key.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+                return None;
+            }
+            let mut buf = vec![0u16; 256];
+            let mut len = (buf.len() * 2) as u32;
+            let mut value_type: u32 = 0;
+            let status = RegQueryValueExW(
+                key,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut value_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut len,
+            );
+            RegCloseKey(key);
+            // REG_SZ=1；len 为字节数（含结尾 NUL）。
+            if status != 0 || value_type != 1 || len < 2 {
+                return None;
+            }
+            let units = ((len as usize) / 2).min(buf.len());
+            let product = wide_to_string(&buf[..units]);
+            if product.is_empty() {
+                return None;
+            }
+            Some(super::dmi_board_matches(&product))
+        }
+    }
+
     pub fn is_admin() -> bool {
         #[link(name = "advapi32")]
         extern "system" {
@@ -1804,7 +2158,12 @@ mod win {
         }
 
         fn call(&self, function: &[u8], input: &[u64], output: &mut [u64]) -> bool {
-            if function.len() >= 32 || input.len() > 16 || output.len() > 512 {
+            // 函数名白名单（现用入口全集），白名单外拒绝。
+            if !super::pawn_function_allowed(function)
+                || function.len() >= 32
+                || input.len() > 16
+                || output.len() > 512
+            {
                 return false;
             }
             let mut request = vec![0u64; 4 + input.len()];
@@ -1977,6 +2336,8 @@ mod win {
         zen: PawnModule,
         smu: Option<PawnModule>,
         smu_version: Option<u32>,
+        /// SMU open/resolve/未知版本失败时刻（30s 退避重试）。
+        smu_attempt: Option<Instant>,
         processors: Vec<(u16, u8)>,
         bus_mhz: f64,
         prev_energy: Option<(u32, Instant)>,
@@ -2018,6 +2379,7 @@ mod win {
                     zen,
                     smu: None,
                     smu_version: None,
+                    smu_attempt: None,
                     processors,
                     bus_mhz,
                     prev_energy: None,
@@ -2094,21 +2456,38 @@ mod win {
         }
 
         fn smu_voltage(&mut self) -> Option<f64> {
+            // open/resolve 失败或版本未知：30s 退避，不每轮重试；
+            // 版本仅已知表版本才缓存（未知版本不套布局、也不缓存，
+            // 退避后重新 resolve，驱动/固件变化后可恢复）。
             if self.smu.is_none() {
-                self.smu = PawnModule::open(RYZEN_SMU_BIN);
-            }
-            let module = self.smu.as_ref()?;
-            if self.smu_version.is_none() {
-                let mut info = [0u64; 2];
-                if module.call(b"ioctl_resolve_pm_table", &[], &mut info)
-                    && info[0] <= u32::MAX as u64
+                if self
+                    .smu_attempt
+                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30))
                 {
-                    self.smu_version = Some(info[0] as u32);
-                } else {
-                    self.smu = None;
+                    return None;
+                }
+                self.smu_attempt = Some(Instant::now());
+                self.smu = PawnModule::open(RYZEN_SMU_BIN);
+                if self.smu.is_none() {
                     return None;
                 }
             }
+            if self.smu_version.is_none() {
+                let module = self.smu.as_ref()?;
+                let mut info = [0u64; 2];
+                let resolved = module.call(b"ioctl_resolve_pm_table", &[], &mut info)
+                    && info[0] <= u32::MAX as u64;
+                let version = resolved.then_some(info[0] as u32);
+                match version.filter(|v| super::smu_table_bytes(*v).is_some()) {
+                    Some(v) => self.smu_version = Some(v),
+                    None => {
+                        self.smu = None;
+                        self.smu_attempt = Some(Instant::now());
+                        return None;
+                    }
+                }
+            }
+            let module = self.smu.as_ref()?;
             let version = self.smu_version?;
             let bytes = super::smu_table_bytes(version)?;
             // SMU 邮箱偶发拒绝（ERROR_INTERNAL_ERROR）延时 10ms 重试一次。
@@ -2149,21 +2528,37 @@ mod win {
         base: u16,
     }
 
+    enum Detect {
+        Found(BoardSource),
+        /// 槽位有 ITE 芯片但不是 IT8696E。
+        NonTarget,
+        Absent,
+    }
+
     impl BoardSource {
-        pub fn load() -> Option<Self> {
-            let _lock = BusLock::acquire(r"Global\Access_ISABUS.HTP.Method")?;
+        /// 返回 (数据源, 是否非目标芯片)。非目标 = 槽位有 ITE 芯片
+        /// 但不是 IT8696E，上层据此拉长退避（5 分钟）。
+        pub fn load() -> (Option<Self>, bool) {
+            let Some(_lock) = BusLock::acquire(r"Global\Access_ISABUS.HTP.Method") else {
+                return (None, false);
+            };
+            let mut non_target = false;
             for (slot, port) in [(0u64, 0x2eu16), (1, 0x4e)] {
-                if let Some(source) = Self::detect(slot, port) {
-                    return Some(source);
+                match Self::detect(slot, port) {
+                    Detect::Found(source) => return (Some(source), false),
+                    Detect::NonTarget => non_target = true,
+                    Detect::Absent => {}
                 }
             }
-            None
+            (None, non_target)
         }
 
-        fn detect(slot: u64, port: u16) -> Option<Self> {
-            let module = PawnModule::open(LPCIO_BIN)?;
+        fn detect(slot: u64, port: u16) -> Detect {
+            let Some(module) = PawnModule::open(LPCIO_BIN) else {
+                return Detect::Absent;
+            };
             if !module.call(b"ioctl_select_slot", &[slot], &mut []) {
-                return None;
+                return Detect::Absent;
             }
             let config_word = |reg: u8| {
                 module
@@ -2186,16 +2581,44 @@ mod win {
             let keyed = !left_in_config;
             if keyed {
                 let last = if port == 0x2e { 0x55 } else { 0xaa };
-                if ![0x87u8, 0x01, 0x55, last].iter().all(|&b| port_write(b)) {
-                    return None;
+                let mut sent = 0usize;
+                for b in [0x87u8, 0x01, 0x55, last] {
+                    if !port_write(b) {
+                        break;
+                    }
+                    sent += 1;
+                }
+                if sent < 4 {
+                    // 解锁中途失败：芯片可能已进配置模式，尝试退出；
+                    // 一字节都没发出去则什么都不写。
+                    if sent > 0 {
+                        let _ = config_write(0x02, 0x02);
+                    }
+                    return Detect::Absent;
                 }
             }
-            // 无论成败都恢复 LDN 并退出配置模式（keyed 时）。
-            let saved_ldn = config_read(0x07);
-            let result = (|| {
-                if config_word(0x20)? != IT8696E_ID {
-                    return None;
+            // ID 未确认（读不到/非 ITE）不写恢复/退出寄存器——端口上
+            // 可能是别的设备，乱写会打扰它。
+            let Some(id) = config_word(0x20).filter(|id| matches!(id >> 8, 0x86 | 0x87)) else {
+                return Detect::Absent;
+            };
+            if id != IT8696E_ID {
+                // 非目标 ITE 芯片：我们解锁的就退出配置模式
+                // （固件留下的不动），LDN 未改无需恢复。
+                if keyed {
+                    let _ = config_write(0x02, 0x02);
                 }
+                return Detect::NonTarget;
+            }
+            // 目标芯片确认后才读 saved_ldn；读不到不改 LDN、拒绝该槽
+            // （只退出我们解锁的配置模式）。
+            let Some(saved_ldn) = config_read(0x07) else {
+                if keyed {
+                    let _ = config_write(0x02, 0x02);
+                }
+                return Detect::Absent;
+            };
+            let result = (|| {
                 if !module.call(b"ioctl_find_bars", &[], &mut []) || !config_write(0x07, 0x04) {
                     return None;
                 }
@@ -2215,20 +2638,25 @@ mod win {
                 }
                 Some(base)
             })();
-            let mut restored = true;
-            if let Some(ldn) = saved_ldn {
-                restored &= config_write(0x07, ldn);
-            }
+            // 恢复 LDN 并退出配置模式（keyed 时）；恢复失败拒绝该槽。
+            let mut restored = config_write(0x07, saved_ldn);
             if keyed {
                 // ITE 经配置寄存器 0x02 bit1 退出配置模式。
                 restored &= config_write(0x02, 0x02);
             }
-            let base = result.filter(|_| restored)?;
+            let Some(base) = result.filter(|_| restored) else {
+                return Detect::Absent;
+            };
             let source = Self { module, base };
             // HWM 厂商 ID 校验（0x90/0x7f，LHM 同口径）+ 监控使能位。
-            let vendor = source.hwm_byte(0x58)?;
-            let config = source.hwm_byte(0x00)?;
-            (matches!(vendor, 0x90 | 0x7f) && config & 0x10 != 0).then_some(source)
+            let vendor = source.hwm_byte(0x58);
+            let config = source.hwm_byte(0x00);
+            match (vendor, config) {
+                (Some(v), Some(c)) if matches!(v, 0x90 | 0x7f) && c & 0x10 != 0 => {
+                    Detect::Found(source)
+                }
+                _ => Detect::Absent,
+            }
         }
 
         /// HWM 寄存器读：base+5 写索引、base+6 读数据（只写选择器）。
@@ -2252,12 +2680,12 @@ mod win {
                 return None;
             }
             let mut r = super::BoardReading::default();
-            // 电压 VIN 寄存器 0x20..（索引 0..8 对应 0x20..0x28）。
-            for (i, &(ri, rf)) in super::IT8696E_X870_DIVIDERS.iter().enumerate() {
-                r.voltages[i] = self
-                    .hwm_byte(0x20 + i as u8)
-                    .and_then(|raw| super::ite_voltage(raw, ri, rf));
-            }
+            // 只读 VIN0（Vcore，寄存器 0x20）：其余 8 路电压无快照键，
+            // 是死数据，不每轮读（结构保留供校准扩展）。
+            let (ri, rf) = super::IT8696E_X870_DIVIDERS[0];
+            r.voltages[0] = self
+                .hwm_byte(0x20)
+                .and_then(|raw| super::ite_voltage(raw, ri, rf));
             r.vcore_v = r.voltages[0];
             // 温度基址 0x29：索引 1=PCH(TCHIP)、4=VRM(TVRM)。
             r.chip_c = self.hwm_byte(0x29 + 1).and_then(super::ite_temperature);
@@ -2614,16 +3042,44 @@ mod win {
     pub struct GpuSource {
         nvml: Nvml,
         nvapi: Option<NvApi>,
+        /// NVAPI 加载/热掩码探测失败时刻（30s 限频重试）。
+        nvapi_attempt: Option<Instant>,
     }
 
     impl GpuSource {
         pub fn load() -> Option<Self> {
             let nvml = Nvml::load()?;
             let nvapi = NvApi::load(nvml.bus, nvml.name.clone());
-            Some(Self { nvml, nvapi })
+            Some(Self {
+                nvml,
+                nvapi,
+                nvapi_attempt: Some(Instant::now()),
+            })
+        }
+
+        /// NVAPI 缺失或热传感器掩码为 0 时限频（30s）重试加载/
+        /// 重探掩码，不每轮重载；重载失败保留旧 NVAPI（电压/核心
+        /// 功耗可能仍可用）。
+        fn ensure_nvapi(&mut self) {
+            let need = match &self.nvapi {
+                None => true,
+                Some(api) => api.thermal_mask == 0,
+            };
+            if !need
+                || self
+                    .nvapi_attempt
+                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30))
+            {
+                return;
+            }
+            self.nvapi_attempt = Some(Instant::now());
+            if let Some(api) = NvApi::load(self.nvml.bus, self.nvml.name.clone()) {
+                self.nvapi = Some(api);
+            }
         }
 
         pub fn read(&mut self) -> Option<GpuReading> {
+            self.ensure_nvapi();
             let n = &self.nvml;
             let mut r = GpuReading {
                 name: n.name.clone(),
@@ -2634,8 +3090,15 @@ mod win {
                 .q2(n.temperature, 0)
                 .filter(|t| (1..250).contains(t))
                 .map(|t| t as f64);
-            r.clock_mhz = n.q2(n.clock_info, 0).map(|v| v as f64);
-            r.mem_clock_mhz = n.q2(n.clock_info, 2).map(|v| v as f64);
+            // 时钟合理性钳制：核心 ≤10GHz、显存 ≤40GHz，垃圾值弃。
+            r.clock_mhz = n
+                .q2(n.clock_info, 0)
+                .filter(|v| *v <= 10_000)
+                .map(|v| v as f64);
+            r.mem_clock_mhz = n
+                .q2(n.clock_info, 2)
+                .filter(|v| *v <= 40_000)
+                .map(|v| v as f64);
             r.power_w = n
                 .q1(n.power_usage)
                 .filter(|mw| *mw <= 2_000_000)
@@ -2651,7 +3114,7 @@ mod win {
                 if unsafe { f(n.device, &mut m) } == NVML_OK && m.total > 0 {
                     r.vram_used_mib = Some(super::bytes_to_mib(m.used));
                     r.vram_free_mib = Some(super::bytes_to_mib(m.free));
-                    r.vram_pct = Some(m.used as f64 / m.total as f64 * 100.0);
+                    r.vram_pct = Some((m.used as f64 / m.total as f64 * 100.0).clamp(0.0, 100.0));
                 }
             }
             // 显存温度：NVAPI 热传感器为主路径（见 NvApi），NVML
@@ -2684,7 +3147,7 @@ mod win {
             }
             if let Some(api) = &self.nvapi {
                 r.voltage_v = api.voltage_v();
-                r.core_power_w = api.core_power_w();
+                r.core_power_w = api.core_power_w().filter(|w| *w > 0.0 && *w <= 2000.0);
             }
             // 核心项全失败视为 GPU 丢失，上层丢弃数据源下轮重枚举。
             (r.temp_c.is_some() || r.power_w.is_some() || r.util_pct.is_some()).then_some(r)
@@ -2812,7 +3275,10 @@ mod win {
             self.intel || self.module.read(b"ioctl_piix4_port_sel", &[u64::MAX]) == Some(0)
         }
 
-        pub fn read(&mut self) -> Vec<f64> {
+        /// 每槽位定长占位：失败槽为 None，不左移（TDIMM 序号与
+        /// 物理槽位对应不漂移）。整轮不可读（锁/端口）返回空表，
+        /// 上层沿用缓存至过期。
+        pub fn read(&mut self) -> Vec<Option<f64>> {
             let Some(_lock) = BusLock::acquire(r"Global\Access_SMBUS.HTP.Method") else {
                 return Vec::new();
             };
@@ -2821,7 +3287,7 @@ mod win {
             }
             self.sensors
                 .iter()
-                .filter_map(|&(address, hub)| {
+                .map(|&(address, hub)| {
                     if hub {
                         // MR26 bit0 = 温度传感器关断；MR49/50 温度 word。
                         if self.bus_read(address, 0x1a, 2)? & 1 != 0 {
@@ -2871,6 +3337,16 @@ mod win {
     pub fn disk_rows() -> Vec<DiskRow> {
         Vec::new()
     }
+    pub fn disk_temperature_for(
+        _number: u32,
+        _bus: u32,
+        _preferred: Option<super::DiskTempPath>,
+    ) -> (Option<f64>, Option<super::DiskTempPath>) {
+        (None, None)
+    }
+    pub fn board_model_matches() -> Option<bool> {
+        None
+    }
     pub fn is_admin() -> bool {
         false
     }
@@ -2899,8 +3375,8 @@ mod win {
 
     pub struct BoardSource;
     impl BoardSource {
-        pub fn load() -> Option<Self> {
-            None
+        pub fn load() -> (Option<Self>, bool) {
+            (None, false)
         }
         pub fn read(&mut self) -> Option<super::BoardReading> {
             None
@@ -2912,7 +3388,7 @@ mod win {
         pub fn load() -> Option<Self> {
             None
         }
-        pub fn read(&mut self) -> Vec<f64> {
+        pub fn read(&mut self) -> Vec<Option<f64>> {
             Vec::new()
         }
     }
@@ -2957,6 +3433,12 @@ mod tests {
         assert_eq!(counter_rate(100, 300, 2.0), 100.0);
         assert_eq!(counter_rate(300, 100, 2.0), 0.0); // 回绕
         assert_eq!(counter_rate(100, 300, 0.0), 0.0);
+        // dt 窗口 0.05–5s：超窗（暂停恢复长时平均/过短）填 0
+        assert_eq!(counter_rate(100, 300, 0.04), 0.0);
+        assert_eq!(counter_rate(100, 300, 5.0), 40.0);
+        assert_eq!(counter_rate(100, 300, 60.0), 0.0);
+        assert!(rate_dt_ok(0.05) && rate_dt_ok(5.0));
+        assert!(!rate_dt_ok(0.049) && !rate_dt_ok(5.01));
         assert_eq!(cpu_usage_percent(50, 100), 50.0);
         assert_eq!(cpu_usage_percent(0, 100), 100.0);
         assert_eq!(cpu_usage_percent(150, 100), 0.0);
@@ -2974,6 +3456,17 @@ mod tests {
         assert!(ip_excluded([169, 254, 1, 1]));
         assert!(ip_excluded([198, 18, 0, 1]));
         assert!(!ip_excluded([192, 168, 1, 2]));
+        // 同级按字符串序（sidecar ThenBy Ordinal）：.10 在 .2 前
+        assert_eq!(
+            pick_primary_ip(&[[192, 168, 1, 2], [192, 168, 1, 10]]),
+            Some([192, 168, 1, 10])
+        );
+        // 等级优先于字符串序
+        assert_eq!(
+            pick_primary_ip(&[[10, 0, 0, 2], [192, 168, 1, 2]]),
+            Some([192, 168, 1, 2])
+        );
+        assert_eq!(pick_primary_ip(&[]), None);
     }
 
     #[test]
@@ -3018,7 +3511,12 @@ mod tests {
         assert_eq!(snap.get("VCPU"), Some("--"));
         assert_eq!(snap.get("TCHIP"), Some("--"));
         assert_eq!(snap.get("TDIMM1"), Some(""));
-        assert_eq!(snap.get("SPCIE1RX"), Some("0.00"));
+        // 无 GPU 时 SPCIE 为 "0"（sidecar else 分支），非 "0.00"
+        assert_eq!(snap.get("SPCIE1RX"), Some("0"));
+        assert_eq!(snap.get("SPCIE1TX"), Some("0"));
+        // 首轮无 CPU 负载数据填 "0"
+        assert_eq!(snap.get("SCPUUTI"), Some("0"));
+        assert_eq!(snap.get("SCPUMAX"), Some("0"));
     }
 
     #[test]
@@ -3027,7 +3525,7 @@ mod tests {
         let none = gpu_values(None);
         assert_eq!(none.len(), 15);
         assert_eq!(none[0], ("TGPU1", "0".into()));
-        assert_eq!(none[8], ("SPCIE1RX", "0.00".into()));
+        assert_eq!(none[8], ("SPCIE1RX", "0".into()));
         assert_eq!(none[14].0, "SFREEVEM");
 
         let r = GpuReading {
@@ -3065,6 +3563,14 @@ mod tests {
         assert_eq!(get("DGPU1GPU2"), "1234");
         assert_eq!(get("SUSEDVMEM"), "6144");
         assert_eq!(get("SFREEVEM"), "10241");
+        // 银行家舍入：6144.5→6144（偶数），6145.5→6146
+        let mut r2 = r.clone();
+        r2.vram_used_mib = Some(6144.5);
+        r2.vram_free_mib = Some(6145.5);
+        let v2 = gpu_values(Some(&r2));
+        let get2 = |k: &str| v2.iter().find(|(n, _)| *n == k).unwrap().1.as_str();
+        assert_eq!(get2("SUSEDVMEM"), "6144");
+        assert_eq!(get2("SFREEVEM"), "6146");
     }
 
     #[test]
@@ -3132,6 +3638,11 @@ mod tests {
             Some(44.0)
         );
         assert_eq!(thermal_sensors_mem_temp("RTX 5070 Ti", &[0; 32]), None);
+        // 含 Blackwell 子串即按 Blackwell 索引（工作站卡名）
+        assert_eq!(
+            thermal_sensors_mem_temp("NVIDIA RTX PRO 6000 Blackwell Workstation Edition", &temps),
+            Some(56.0)
+        );
 
         // NVMe 健康日志：42°C = 315.15K，u16 小端在偏移 1。
         let mut log = vec![0u8; 512];
@@ -3139,11 +3650,15 @@ mod tests {
         assert_eq!(nvme_health_temp_c(&log).map(|t| t.round()), Some(42.0));
         assert_eq!(nvme_health_temp_c(&[0u8; 512]), None);
 
-        // ATA SMART：属性 194 raw=36。
+        // ATA SMART：属性 194 raw=36，末字节补校验和使总和 ≡0。
         let mut sector = vec![0u8; 512];
         sector[2] = 194;
         sector[2 + 5] = 36;
+        sector[511] = 0u8.wrapping_sub(sector[..511].iter().fold(0u8, |a, b| a.wrapping_add(*b)));
         assert_eq!(ata_smart_temp_c(&sector), Some(36.0));
+        // 校验和不对的扇区不解析
+        sector[511] = sector[511].wrapping_add(1);
+        assert_eq!(ata_smart_temp_c(&sector), None);
         assert_eq!(ata_smart_temp_c(&[0u8; 512]), None);
 
         // SPD5118：36.75°C = 147 个 0.25 步进，word = 147<<2。
@@ -3190,7 +3705,48 @@ mod tests {
         // version, count=2, [Gpu,0,13040,0], [Board,0,42360,0]
         let words = [0, 2, 0, 0, 13_040, 0, 1, 0, 42_360, 0];
         assert_eq!(power_topology_gpu_watts(&words), Some(13.04));
+        // 核心功耗垃圾值（>2000W）钳制为无数据
+        assert_eq!(power_topology_gpu_watts(&[0, 1, 0, 0, 9_999_999, 0]), None);
         assert_eq!(power_topology_gpu_watts(&[0, 0]), None);
         assert_eq!(power_topology_gpu_watts(&[]), None);
+    }
+
+    #[test]
+    fn pawn_whitelist_dmi_and_bus_rules() {
+        assert!(pawn_function_allowed(b"ioctl_read_msr"));
+        assert!(pawn_function_allowed(b"ioctl_superio_outb"));
+        assert!(!pawn_function_allowed(b"ioctl_write_msr"));
+        assert!(!pawn_function_allowed(b""));
+        assert_eq!(PAWN_FUNCTIONS.len(), 15);
+
+        assert!(dmi_board_matches("X870 AORUS ELITE WIFI7"));
+        assert!(dmi_board_matches("x870 aorus elite wifi7 ice"));
+        assert!(!dmi_board_matches("X870E AORUS MASTER"));
+        assert!(!dmi_board_matches("B650 AORUS ELITE AX"));
+        assert!(!dmi_board_matches(""));
+
+        // 未知/USB/NVMe 不发 ATA pass-through，ATA 类总线可发
+        assert!(!bus_allows_ata_passthrough(0));
+        assert!(!bus_allows_ata_passthrough(7));
+        assert!(!bus_allows_ata_passthrough(17));
+        assert!(bus_allows_ata_passthrough(11));
+        assert!(bus_allows_ata_passthrough(3));
+    }
+
+    #[test]
+    fn pawnio_status_or_of_three_sources() {
+        let mut c = Collector::new();
+        assert_eq!(c.pawnio_status(), "unknown");
+        c.pawnio_cpu = Some(false);
+        assert_eq!(c.pawnio_status(), "missing");
+        // 主板/DIMM 任一路证明已装即 installed，不被 CPU 路覆盖回退
+        c.pawnio_board = true;
+        assert_eq!(c.pawnio_status(), "installed");
+        c.pawnio_board = false;
+        c.pawnio_dimm = true;
+        assert_eq!(c.pawnio_status(), "installed");
+        c.pawnio_cpu = Some(true);
+        c.pawnio_dimm = false;
+        assert_eq!(c.pawnio_status(), "installed");
     }
 }

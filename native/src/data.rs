@@ -1241,6 +1241,41 @@ pub fn spawn_poller(hwnd: isize, control: Arc<PollControl>) -> Option<std::threa
     }
 }
 
+/// Rust 采集一轮，panic 隔离：collect panic 时重建 Collector 并
+/// 退避（连续 panic 指数退避上限 30s），轮询线程不死、面板其余
+/// 功能照常。返回 (结果, 退避时长)；退避为零表示正常。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn collect_guarded(
+    collector: &mut Option<crate::collector::Collector>,
+    consecutive_panics: &mut u32,
+) -> (Result<HardwareSnapshot, String>, Duration) {
+    let Some(c) = collector.as_mut() else {
+        return (Err("collector unavailable".to_string()), Duration::ZERO);
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.collect())) {
+        Ok(snap) => {
+            *consecutive_panics = 0;
+            (Ok(snap), Duration::ZERO)
+        }
+        Err(_) => {
+            *consecutive_panics = consecutive_panics.saturating_add(1);
+            log_line(&format!(
+                "[HWDash] collector panicked ({} in a row); rebuilding collector",
+                *consecutive_panics
+            ));
+            *collector = Some(crate::collector::Collector::new());
+            let secs = 1u64
+                .checked_shl((*consecutive_panics - 1).min(5))
+                .unwrap_or(32)
+                .min(30);
+            (
+                Err("collector panicked; rebuilt".to_string()),
+                Duration::from_secs(secs),
+            )
+        }
+    }
+}
+
 fn poller_loop(control: &PollControl) {
     // Rust 采集层（HWDASH_RUST_COLLECTOR=1）：替代 HTTP 拉取，天气不变。
     let mut collector = if crate::collector::rust_collector_enabled() {
@@ -1248,6 +1283,7 @@ fn poller_loop(control: &PollControl) {
     } else {
         None
     };
+    let mut collector_panics = 0u32;
     let mut consecutive_failures = 0u32;
     let mut next_hardware_due = Instant::now(); // 启动立即请求一次
 
@@ -1280,9 +1316,10 @@ fn poller_loop(control: &PollControl) {
             {
                 continue;
             }
-            let result = match &mut collector {
-                Some(c) => Ok(c.collect()),
-                None => fetch_hdd_refresh(),
+            let (result, panic_backoff) = if collector.is_some() {
+                collect_guarded(&mut collector, &mut collector_panics)
+            } else {
+                (fetch_hdd_refresh(), Duration::ZERO)
             };
             if result.is_ok() {
                 // 返回的是全量快照：等同一次成功轮询，重置退避。
@@ -1292,17 +1329,19 @@ fn poller_loop(control: &PollControl) {
                 note_poll_failure(&mut consecutive_failures);
             }
             control.post(WM_APP_HARDWARE, AppMsg::HddRefresh(result));
-            // 无论成败，常规轮询至少等一个节奏，避免紧跟一次重复请求。
-            next_hardware_due = Instant::now() + POLL_INTERVAL;
+            // 无论成败，常规轮询至少等一个节奏，避免紧跟一次重复请求；
+            // collector panic 时按退避延后。
+            next_hardware_due = Instant::now() + POLL_INTERVAL.max(panic_backoff);
             continue;
         }
 
         // 2) 硬件轮询到期。
         if Instant::now() >= next_hardware_due {
             let started = Instant::now();
-            let result = match &mut collector {
-                Some(c) => Ok(c.collect()),
-                None => fetch_hardware(),
+            let (result, panic_backoff) = if collector.is_some() {
+                collect_guarded(&mut collector, &mut collector_panics)
+            } else {
+                (fetch_hardware(), Duration::ZERO)
             };
             match &result {
                 Ok(_) => {
@@ -1313,7 +1352,8 @@ fn poller_loop(control: &PollControl) {
                 }
                 Err(_) => {
                     note_poll_failure(&mut consecutive_failures);
-                    next_hardware_due = Instant::now() + poll_failure_backoff(consecutive_failures);
+                    next_hardware_due = Instant::now()
+                        + poll_failure_backoff(consecutive_failures).max(panic_backoff);
                 }
             }
             control.post(WM_APP_HARDWARE, AppMsg::Hardware(result));
