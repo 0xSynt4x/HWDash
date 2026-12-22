@@ -24,6 +24,8 @@ Copy-Item (Join-Path $nativeDir 'target\x86_64-pc-windows-msvc\release\hwdash-na
     (Join-Path $stage 'HWDash.exe') -Force
 Copy-Item (Join-Path $nativeDir 'resources\pawnio\NOTICE.md') (Join-Path $stage 'pawnio') -Force
 Copy-Item (Join-Path $nativeDir 'resources\pawnio\COPYING') (Join-Path $stage 'pawnio') -Force
+# PawnIO 官方安装器随包（下载+哈希校验，二进制不进仓库）
+& (Join-Path $nativeDir '..\scripts\fetch-pawnio.ps1') -OutDir (Join-Path $stage 'pawnio')
 
 Get-ChildItem $stage -Recurse -File | ForEach-Object {
     "{0,-32} {1,10:N0} bytes  sha256={2}" -f $_.Name, $_.Length,

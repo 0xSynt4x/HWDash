@@ -4,10 +4,17 @@
 //! - Microsoft-Windows-DXGI Present_Start/Stop（42/43）、
 //!   Microsoft-Windows-D3D9 Present_Start/Stop（1/2）：帧的 Present 起止。
 //! - Microsoft-Windows-DxgKrnl QueuePacket_Start（0xb2）/Stop（0xb4）：
-//!   GPU 队列包提交/完成，用于拼 GPU Busy/Latency。
-//! ETW 消费用 ferrisetw（StartTrace/EnableTraceEx2/ProcessTrace 封装，
-//! 属性按名 TDH 解析）；时间戳为系统时间 100ns 单位（ferrisetw 未开
-//! RAW_TIMESTAMP），差分精度足够帧指标使用。
+//!   HWS 硬件队列的提交/完成（PresentMon 仅对 HwQueue 用队列包时长
+//!   作 GPU 工作代理）；普通上下文的 GPU 工作走 DmaPacket_Start
+//!   （0xaf，入队）/DmaPacket_Info（0xb1，DMA_COMPLETED 中断，
+//!   PresentMon 用它而非 DmaPacket_Stop 作完成界）。2026-12-23
+//!   实机（5070 Ti）：QueuePacket 只有 WAIT 变体 Start_2（0xf4）、
+//!   无 Start/Stop，DmaPacket Start/Info 各约 508/5s——只接队列包
+//!   时 GPU Busy/Latency 恒 0。
+//! ETW 消费手写（StartTrace/OpenTrace/ProcessTrace/EnableTraceEx2，
+//! 属性按名 TDH 解析；不用 ferrisetw，其封装在实机上三 provider
+//! 全零事件）；会话 ClientContext=2，事件时间戳为系统时间
+//! （FILETIME 100ns），时效判定同钟（now_100ns）。
 //!
 //! 口径对齐 sidecar PresentMonBridge：只统计前台窗口进程（主进程无帧
 //! 时找子孙进程中帧数最多者，Chromium/Electron 渲染子进程场景）；
@@ -20,9 +27,10 @@
 //! - MsCPUBusy：CPUStart（上一帧 Present_Stop）到本帧 Present_Start。
 //! - MsGPULatency：CPUStart 到本帧第一段 GPU 执行开始。
 //! - MsGPUBusy：本帧 GPU 执行区间并集时长（至少一个引擎在跑的时间）。
-//! GPU 执行区间由队列包推算：同一 hContext 队列 FIFO，包的执行区间
-//! 取 [max(提交时刻, 同队列上一包完成时刻), 完成时刻]（PresentMon
-//! GpuTrace 同款近似：队首包视为正在执行）。
+//! GPU 执行区间由包推算：同一 hContext 队列 FIFO，包的执行区间
+//! 取 [max(提交/入队时刻, 同队列上一包完成时刻), 完成时刻]
+//! （PresentMon GpuTrace 同款近似：队首包视为正在执行）。队列包与
+//! DMA 包分开记队列（序号空间不同，混记会误匹配完成）。
 //!
 //! 规范：不写磁盘；正式版与并行对照版会话名隔离（见 session_name），
 //! 启动前停同名孤儿会话，退出（Drop）停自己的会话，绝不误停对方的。
@@ -55,6 +63,42 @@ pub fn session_name(parallel: bool) -> &'static str {
     }
 }
 
+/// --diag 会话名：带 PID 唯一名，与正式版/对照版固定名隔离，
+/// diag 启动/退出绝不触碰运行中实例的会话。
+pub fn diag_session_name(parallel: bool, pid: u32) -> String {
+    format!("{}-diag-{pid}", session_name(parallel))
+}
+
+/// 每会话唯一 GUID 字节（Wnode.Guid 与 EnableTraceEx2 SourceId
+/// 共用同一值）。ETW 会话按 GUID 唯一：固定 GUID 时 diag 与运行中
+/// 正式版即使会话名不同也 StartTrace rc=183 冲突（2026-12-23
+/// 实机）。以进程/尝试序号/时刻混合生成，正式/并行/diag 及同
+/// 进程重启互不冲突；版本/变体位按 RFC4122 v4 形态置位。
+fn session_guid_bytes(pid: u32, attempt: u32, nanos: u128, parallel: bool) -> [u8; 16] {
+    let mut x = (nanos as u64)
+        ^ ((nanos >> 64) as u64).rotate_left(23)
+        ^ (pid as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (attempt as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+        ^ if parallel {
+            0x4857_4441_5348_4650
+        } else {
+            0x5352_5553_5445_5457
+        };
+    let mut out = [0u8; 16];
+    for chunk in out.chunks_mut(8) {
+        // splitmix64
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+    }
+    out[6] = (out[6] & 0x0f) | 0x40;
+    out[8] = (out[8] & 0x3f) | 0x80;
+    out
+}
+
 /// shutdown 已显式停会话标志：置位后 ensure_started 不再重启
 /// （轮询线程 detach 退出竞态下不把会话重新拉起来）。
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -68,7 +112,7 @@ pub fn stop_own_session(parallel: bool) {
     ETW_STOPPED.store(true, std::sync::atomic::Ordering::SeqCst);
     #[cfg(windows)]
     {
-        let _ = ferrisetw::trace::stop_trace_by_name(session_name(parallel));
+        win::stop_trace_by_name(session_name(parallel));
     }
     #[cfg(not(windows))]
     let _ = parallel;
@@ -82,6 +126,10 @@ pub struct FrameRow {
     pub gpu_busy_ms: f64,
     pub gpu_latency_ms: f64,
     pub cpu_busy_ms: f64,
+    /// 帧窗口 [cpu_start, finalize_ts]（100ns）：查询时同 pid 无
+    /// 区间则用全局 DMA 区间回退计算 GPU Busy/Latency。
+    pub cpu_start: i64,
+    pub finalize_ts: i64,
 }
 
 /// 查询结果五键（已按 sidecar 口径格式化：F1 或 "0"）。
@@ -173,6 +221,8 @@ struct PidState {
     last_update: i64,
     /// 最新已定稿帧的 Present_Start（查询时效判定）。
     last_frame_ts: Option<i64>,
+    /// 最近 DXGI/D3D9 Present_Start（内核 Present/Flip 去重用）。
+    last_runtime_present: Option<i64>,
 }
 
 impl PidState {
@@ -197,27 +247,28 @@ impl PidState {
         }
     }
 
-    /// 定稿待定帧：GPU Busy 取 [cpu_start, 定稿时刻] 内、且开始时刻
-    /// 不晚于 present_start 的执行区间并集（之后开始的算下一帧的活）；
-    /// GPU Latency 取 cpu_start 后第一段执行的开始偏移。
+    /// 定稿待定帧：GPU Busy 取与 [cpu_start, 定稿时刻] 重叠的执行
+    /// 区间并集（裁剪到窗口内）；GPU Latency 取窗口内第一段执行的
+    /// 开始偏移。按重叠而非开始时刻归帧：内核 Present 帧的
+    /// cpu_start=上一帧 Present 时刻，本帧 GPU 工作可能更早就开始
+    /// （长帧/桌面合成），按开始时刻过滤会整段丢弃（2026-12-23
+    /// 实机 dma 区间齐全但 GPU Busy 恒 0 的嫌疑之一）。PresentMon
+    /// 同款思路：自上一帧完成以来累计的包时长归本帧，跨界尾巴
+    /// 切分给下一帧。
     fn finalize_pending(&mut self, finalize_ts: i64) {
         let Some(p) = self.pending.take() else {
             return;
         };
-        // 按开始时刻归帧：上一帧 GPU 尾巴（开始早于 cpu_start）不算
-        // 本帧，Present 之后才开始的算下一帧。
         let clipped: Vec<(i64, i64)> = self
             .intervals
             .iter()
-            .filter(|(s, _)| *s >= p.cpu_start && *s <= p.present_start)
-            .map(|(s, e)| (*s, (*e).min(finalize_ts)))
+            .filter(|(s, e)| *e > p.cpu_start && *s < finalize_ts)
+            .map(|(s, e)| ((*s).max(p.cpu_start), (*e).min(finalize_ts)))
             .collect();
         let gpu_busy_ms = union_ms(&clipped);
-        let gpu_latency_ms = self
-            .intervals
+        let gpu_latency_ms = clipped
             .iter()
             .map(|(s, _)| *s)
-            .filter(|s| *s >= p.cpu_start && *s <= p.present_start)
             .min()
             .map(|s| (s - p.cpu_start) as f64 / 10_000.0)
             .unwrap_or(0.0);
@@ -227,24 +278,37 @@ impl PidState {
                 gpu_busy_ms,
                 gpu_latency_ms,
                 cpu_busy_ms: p.cpu_busy_ms,
+                cpu_start: p.cpu_start,
+                finalize_ts,
             },
             p.present_start,
         );
-        // 已定稿帧之前的区间不再需要（下一帧 cpu_start 更晚）。
-        while let Some(&(_, e)) = self.intervals.front() {
-            if e <= p.cpu_start {
-                self.intervals.pop_front();
-            } else {
-                break;
-            }
+        // 窗口内已计的区间移除；跨过定稿时刻的尾巴切分保留给
+        // 下一帧（开始时刻钳到定稿时刻防重复计）。
+        self.intervals.retain(|(_, e)| *e > finalize_ts);
+        for (s, _) in self.intervals.iter_mut() {
+            *s = (*s).max(finalize_ts);
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PacketFlag {
+    Work,
+    Present,
+    /// WAIT/SIGNAL 监控包：只作队列阻塞，不计 GPU 工作、不定稿帧。
+    Wait,
+}
+
 struct CtxQueue {
     pid: u32,
-    /// 已提交未完成包 (submit_sequence, submit_ts, is_present)。
-    queue: VecDeque<(u32, i64, bool)>,
+    /// 已提交未完成包 (submit_sequence, submit_ts, flag)。
+    queue: VecDeque<(u32, i64, PacketFlag)>,
+    /// 已完成但尚未交付 PidState 的执行区间：归属 pid 未知、或
+    /// 该 pid 还没 Present 建状态时暂存，学到 pid/帧出现后交付，
+    /// 不直接丢弃（旧逻辑 pid 无状态即丢，桌面 dwm 上下文在会话
+    /// 开始前已存在、归属靠后续 QueuePacket 才学到，区间全丢）。
+    done: VecDeque<(i64, i64)>,
     last_complete: i64,
     /// 最近提交/完成时刻（淘汰判定）。
     last_update: i64,
@@ -254,7 +318,29 @@ struct CtxQueue {
 #[derive(Default)]
 pub struct Aggregator {
     pids: HashMap<u32, PidState>,
-    contexts: HashMap<u64, CtxQueue>,
+    /// (hContext, is_dma) 分开：QueuePacket SubmitSequence 与
+    /// DmaPacket ulQueueSubmitSequence 是不同序号空间。
+    contexts: HashMap<(u64, bool), CtxQueue>,
+    /// hContext → 归属 pid。只由 Context_Start 头 pid、或
+    /// QueuePacket（含 WAIT 变体）头 pid 建立（PresentMon 同款：
+    /// EnqueueQueuePacket 在上下文无归属时用头 pid 补登记）。
+    /// DmaPacket 头 pid 不可信（调度/中断上下文发出，PresentMon
+    /// EnqueueDmaPacket 根本不传 pid），绝不覆盖已有映射——旧
+    /// 逻辑每包用 DMA 头 pid 覆盖，区间归到错误 pid 后因无帧
+    /// 状态被丢，GPU Busy/Latency 恒 0（2026-12-23 实机
+    /// dma_start=dma_stop=608 但五键 GPU 两项为 0）。
+    context_pids: HashMap<u64, u32>,
+    /// --diag 计数：DMA 完成 seq 匹配成功数、生成区间总数、
+    /// 已交付 PidState 区间数（差值=暂存/被淘汰）。
+    dma_matched: u64,
+    intervals_total: u64,
+    intervals_delivered: u64,
+    /// 全局 GPU 执行区间（所有上下文，不分 pid）：帧 pid 与区间
+    /// pid 对不上时（2026-12-23 实机 delivered=0）查询回退用
+    /// 帧窗口内全局区间并集算 GPU Busy/Latency。
+    global_intervals: VecDeque<(i64, i64)>,
+    /// 最近一次查询 GPU Busy 来源：0=none 1=pid 2=global 3=mixed。
+    last_busy_source: std::cell::Cell<u8>,
 }
 
 impl Aggregator {
@@ -282,7 +368,11 @@ impl Aggregator {
 
     /// DXGI/D3D9 Present_Start。
     pub fn on_present_start(&mut self, pid: u32, ts: i64) {
+        self.pid_state(pid, ts);
+        // 该 pid 上下文暂存的已完成区间先交付，上一帧定稿才有数。
+        self.deliver_pending_for_pid(pid, ts);
         let st = self.pid_state(pid, ts);
+        st.last_runtime_present = Some(ts);
         // 上一帧还没等到 present 包完成就来了下一帧：先定稿上一帧。
         st.finalize_pending(ts);
         let between_ms = st
@@ -311,7 +401,103 @@ impl Aggregator {
         }
     }
 
-    /// DxgKrnl QueuePacket_Start：队列包提交。
+    /// DxgKrnl Present_Info/Flip_Info/Blit_Info：桌面 DWM、OpenGL/
+    /// Vulkan 等无 DXGI Present 的帧源（PresentMon 同款兜底）。
+    /// 该 pid 近 2 秒有 DXGI/D3D9 Present 时跳过防双计。
+    pub fn on_kernel_present(&mut self, pid: u32, ts: i64) {
+        if self
+            .pids
+            .get(&pid)
+            .and_then(|st| st.last_runtime_present)
+            .is_some_and(|last| ts - last < QUERY_STALE_100NS && last - ts < QUERY_STALE_100NS)
+        {
+            return;
+        }
+        self.on_present_start(pid, ts);
+        // 内核事件无 Start/Stop 对：cpu_start 记同一时刻，
+        // 下一帧 CPU Busy = 帧间隔（桌面口径近似）。
+        if let Some(st) = self.pids.get_mut(&pid) {
+            st.last_runtime_present = None;
+            st.cpu_start = Some(ts);
+        }
+    }
+
+    /// Context_Start：记 hContext 归属 pid（权威来源，可覆盖；
+    /// DCStart 头 pid 是采集进程，调用方传 0 不覆盖）。
+    pub fn on_context_start(&mut self, h_context: u64, pid: u32) {
+        if pid != 0 {
+            self.learn_context_pid(h_context, pid, true);
+        }
+    }
+
+    /// 登记上下文归属并交付暂存区间。authoritative=false 时仅在
+    /// 尚无映射时登记（QueuePacket 头 pid 补登记，PresentMon
+    /// EnqueueQueuePacket 同款），不覆盖已有映射。
+    fn learn_context_pid(&mut self, h_context: u64, pid: u32, authoritative: bool) {
+        if pid == 0 {
+            return;
+        }
+        if !authoritative && self.context_pids.contains_key(&h_context) {
+            return;
+        }
+        if self.context_pids.len() >= MAX_CONTEXTS * 2
+            && !self.context_pids.contains_key(&h_context)
+        {
+            self.context_pids.clear();
+        }
+        self.context_pids.insert(h_context, pid);
+        for is_dma in [false, true] {
+            if let Some(ctx) = self.contexts.get_mut(&(h_context, is_dma)) {
+                ctx.pid = pid;
+            }
+            self.deliver_context(h_context, is_dma);
+        }
+    }
+
+    /// QueuePacket 路径的 pid 解析：已有映射优先，头 pid 只补登记。
+    fn resolve_pid(&mut self, h_context: u64, header_pid: u32) -> u32 {
+        if let Some(&pid) = self.context_pids.get(&h_context) {
+            return pid;
+        }
+        self.learn_context_pid(h_context, header_pid, false);
+        header_pid
+    }
+
+    /// 把某上下文暂存的已完成区间交付给归属 pid 的帧状态；
+    /// pid 未知或该 pid 尚无帧状态时继续暂存（按保留窗修剪）。
+    fn deliver_context(&mut self, h_context: u64, is_dma: bool) {
+        let key = (h_context, is_dma);
+        let Some(ctx) = self.contexts.get_mut(&key) else {
+            return;
+        };
+        if ctx.pid == 0 || ctx.done.is_empty() || !self.pids.contains_key(&ctx.pid) {
+            return;
+        }
+        let pid = ctx.pid;
+        let done: Vec<(i64, i64)> = ctx.done.drain(..).collect();
+        self.intervals_delivered += done.len() as u64;
+        if let Some(st) = self.pids.get_mut(&pid) {
+            st.intervals.extend(done);
+        }
+    }
+
+    /// 帧出现后交付该 pid 全部上下文的暂存区间，并修剪过期暂存。
+    fn deliver_pending_for_pid(&mut self, pid: u32, ts: i64) {
+        let keys: Vec<(u64, bool)> = self
+            .contexts
+            .iter()
+            .filter(|(_, ctx)| ctx.pid == pid && !ctx.done.is_empty())
+            .map(|(k, _)| *k)
+            .collect();
+        for (h_context, is_dma) in keys {
+            self.deliver_context(h_context, is_dma);
+        }
+        if let Some(st) = self.pids.get_mut(&pid) {
+            st.intervals.retain(|(s, _)| ts - s <= INTERVAL_KEEP_100NS);
+        }
+    }
+
+    /// DxgKrnl QueuePacket_Start：队列包提交（HWS 硬件队列路径）。
     pub fn on_queue_submit(
         &mut self,
         pid: u32,
@@ -320,7 +506,42 @@ impl Aggregator {
         is_present: bool,
         ts: i64,
     ) {
-        if !self.contexts.contains_key(&h_context) && self.contexts.len() >= MAX_CONTEXTS {
+        let pid = self.resolve_pid(h_context, pid);
+        let flag = if is_present {
+            PacketFlag::Present
+        } else {
+            PacketFlag::Work
+        };
+        self.submit_packet(pid, h_context, false, submit_sequence, flag, ts);
+    }
+
+    /// QueuePacket_Start_2/_3：WAIT/SIGNAL 监控包，只作阻塞。
+    pub fn on_queue_wait(&mut self, pid: u32, h_context: u64, submit_sequence: u32, ts: i64) {
+        let pid = self.resolve_pid(h_context, pid);
+        self.submit_packet(pid, h_context, false, submit_sequence, PacketFlag::Wait, ts);
+    }
+
+    /// DmaPacket_Start：DMA 包入队到节点（普通上下文 GPU 工作源，
+    /// PresentMon EnqueueDmaPacket 同款；seq=0 为抢占/通知包，
+    /// 调用方已过滤）。头 pid 不可信（调度上下文发出），只认
+    /// Context_Start/QueuePacket 建立的映射，未知则 pid=0 暂存
+    /// 区间待学到归属后交付。
+    pub fn on_dma_enqueue(&mut self, _header_pid: u32, h_context: u64, sequence: u32, ts: i64) {
+        let pid = self.context_pids.get(&h_context).copied().unwrap_or(0);
+        self.submit_packet(pid, h_context, true, sequence, PacketFlag::Work, ts);
+    }
+
+    fn submit_packet(
+        &mut self,
+        pid: u32,
+        h_context: u64,
+        is_dma: bool,
+        submit_sequence: u32,
+        flag: PacketFlag,
+        ts: i64,
+    ) {
+        let key = (h_context, is_dma);
+        if !self.contexts.contains_key(&key) && self.contexts.len() >= MAX_CONTEXTS {
             // 淘汰最久未活动的上下文（完成事件丢失的僵尸队列）。
             if let Some(oldest) = self
                 .contexts
@@ -331,25 +552,39 @@ impl Aggregator {
                 self.contexts.remove(&oldest);
             }
         }
-        let ctx = self.contexts.entry(h_context).or_insert_with(|| CtxQueue {
+        let ctx = self.contexts.entry(key).or_insert_with(|| CtxQueue {
             pid,
             queue: VecDeque::new(),
+            done: VecDeque::new(),
             last_complete: 0,
             last_update: ts,
         });
-        ctx.pid = pid;
+        if pid != 0 && ctx.pid == 0 {
+            ctx.pid = pid;
+        }
+        // 暂存区间过期修剪（归属长期学不到不无界堆积）。
+        ctx.done.retain(|(s, _)| ts - s <= INTERVAL_KEEP_100NS);
         ctx.last_update = ts;
-        ctx.queue.push_back((submit_sequence, ts, is_present));
+        ctx.queue.push_back((submit_sequence, ts, flag));
         // 队列异常堆积（完成事件丢失）时丢最旧的，防无界增长。
         while ctx.queue.len() > 1024 {
             ctx.queue.pop_front();
         }
     }
 
-    /// DxgKrnl QueuePacket_Stop：队列包完成，推算执行区间；
-    /// present 包完成则定稿对应进程的待定帧。
+    /// DxgKrnl QueuePacket_Stop：队列包完成。
     pub fn on_queue_complete(&mut self, h_context: u64, submit_sequence: u32, ts: i64) {
-        let Some(ctx) = self.contexts.get_mut(&h_context) else {
+        self.complete_packet(h_context, false, submit_sequence, ts);
+    }
+
+    /// DmaPacket_Info：DMA_COMPLETED 中断，包完成（PresentMon
+    /// CompleteDmaPacket 同款，不用 DmaPacket_Stop）。
+    pub fn on_dma_complete(&mut self, h_context: u64, sequence: u32, ts: i64) {
+        self.complete_packet(h_context, true, sequence, ts);
+    }
+
+    fn complete_packet(&mut self, h_context: u64, is_dma: bool, submit_sequence: u32, ts: i64) {
+        let Some(ctx) = self.contexts.get_mut(&(h_context, is_dma)) else {
             return;
         };
         let pid = ctx.pid;
@@ -360,6 +595,9 @@ impl Aggregator {
         let Some(pos) = pos else {
             return;
         };
+        if is_dma {
+            self.dma_matched += 1;
+        }
         ctx.last_update = ts;
         // FIFO：该包及之前未完成的包都视为此刻完成（完成事件可能合并）。
         // 记下完成 present 包的提交时刻：定稿必须按包对应——旧帧的
@@ -367,33 +605,36 @@ impl Aggregator {
         let mut present_submits: Vec<i64> = Vec::new();
         let mut done_intervals: Vec<(i64, i64)> = Vec::new();
         for _ in 0..=pos {
-            let Some((_, submit_ts, is_present)) = ctx.queue.pop_front() else {
+            let Some((_, submit_ts, flag)) = ctx.queue.pop_front() else {
                 break;
             };
             let start = submit_ts.max(ctx.last_complete);
-            // present 包是翻转本身，不计入 GPU Busy（工作包才算）。
-            if ts > start && !is_present {
+            // present/WAIT 包不是 GPU 工作，不计入 GPU Busy。
+            if ts > start && flag == PacketFlag::Work {
                 done_intervals.push((start, ts));
             }
-            if is_present {
+            if flag == PacketFlag::Present {
                 present_submits.push(submit_ts);
             }
             ctx.last_complete = ts;
         }
         if !done_intervals.is_empty() {
-            // 只喂已跟踪进程，不建状态/不刷新活动时刻（同 Stop）。
-            if let Some(st) = self.pids.get_mut(&pid) {
-                st.intervals.extend(done_intervals);
-                while let Some(&(s, _)) = st.intervals.front() {
-                    if ts - s > INTERVAL_KEEP_100NS {
-                        st.intervals.pop_front();
-                    } else {
-                        break;
-                    }
-                }
+            // 先暂存到上下文再交付：pid 未知/无帧状态时不丢，
+            // 学到归属或帧出现时 deliver（见 deliver_context）。
+            self.intervals_total += done_intervals.len() as u64;
+            self.global_intervals.extend(done_intervals.iter().copied());
+            self.global_intervals
+                .retain(|(s, _)| ts - s <= INTERVAL_KEEP_100NS);
+            while self.global_intervals.len() > 16384 {
+                self.global_intervals.pop_front();
             }
+            if let Some(ctx) = self.contexts.get_mut(&(h_context, is_dma)) {
+                ctx.done.extend(done_intervals);
+                ctx.done.retain(|(s, _)| ts - s <= INTERVAL_KEEP_100NS);
+            }
+            self.deliver_context(h_context, is_dma);
         }
-        if !present_submits.is_empty() {
+        if pid != 0 && !present_submits.is_empty() {
             if let Some(st) = self.pids.get_mut(&pid) {
                 // present 包在 Present 调用内提交，提交时刻不早于
                 // 对应帧的 Present_Start；提交早于待定帧开始的包
@@ -414,14 +655,31 @@ impl Aggregator {
         st.ring.len() >= 2
             && st
                 .last_frame_ts
-                .is_some_and(|ts| now_ts - ts <= QUERY_STALE_100NS)
+                // now<ts 为时钟微偏/事件时间戳略超前，按新鲜处理，
+                // 不能因负差绝对值大误判过期。
+                .is_some_and(|ts| {
+                    now_ts - ts <= QUERY_STALE_100NS && ts - now_ts <= QUERY_STALE_100NS
+                })
     }
 
     /// 按 sidecar Query 口径查询前台进程五键。
     /// descendants 为前台进程子孙 PID（调用方枚举，仅主进程无帧时用）。
     /// now_ts 为当前时刻（100ns，与事件时间戳同钟）：最新帧超过
     /// 2 秒视为无帧回 "0"。
+    #[cfg(test)]
     pub fn query(&self, fg_pid: u32, descendants: &[u32], now_ts: i64) -> FrameValues {
+        self.query_with_dwm(fg_pid, descendants, None, now_ts)
+    }
+
+    /// query + dwm 回退：前台与子孙都无帧时用 dwm.exe 帧
+    /// （桌面静止/拖窗口时 Present 来自 dwm，旧 PresentMon 口径）。
+    pub fn query_with_dwm(
+        &self,
+        fg_pid: u32,
+        descendants: &[u32],
+        dwm_pid: Option<u32>,
+        now_ts: i64,
+    ) -> FrameValues {
         let ring = match self.pids.get(&fg_pid) {
             Some(st) if Self::fresh(st, now_ts) => Some(&st.ring),
             _ => descendants
@@ -429,7 +687,13 @@ impl Aggregator {
                 .filter_map(|p| self.pids.get(p))
                 .filter(|st| Self::fresh(st, now_ts))
                 .max_by_key(|st| st.ring.len())
-                .map(|st| &st.ring),
+                .map(|st| &st.ring)
+                .or_else(|| {
+                    dwm_pid
+                        .and_then(|p| self.pids.get(&p))
+                        .filter(|st| Self::fresh(st, now_ts))
+                        .map(|st| &st.ring)
+                }),
         };
         let Some(ring) = ring.filter(|r| r.len() >= 2) else {
             return FrameValues::zero();
@@ -451,13 +715,128 @@ impl Aggregator {
         let avg = |f: fn(&FrameRow) -> f64| {
             window.iter().map(|fr| f(fr)).sum::<f64>() / frame_count as f64
         };
+        // GPU Busy/Latency：同 pid 区间优先（帧定稿时已算）；窗口
+        // 内无同 pid 区间时用全局 DMA 区间回退——pid 归因在实机
+        // 上完全对不上（delivered=0），不能让两项恒 0。全局口径：
+        // Busy=查询窗口内全局区间并集/帧数，Latency=每帧 cpu_start
+        // 到其后第一段全局区间开始的平均。含其他进程 GPU 工作，
+        // 桌面/单游戏场景近似成立，来源在 diag 标明。
+        let pid_busy = avg(|fr| fr.gpu_busy_ms);
+        let (gpu_busy_ms, gpu_latency_ms) = if pid_busy > 0.0 {
+            self.last_busy_source.set(1);
+            (pid_busy, avg(|fr| fr.gpu_latency_ms))
+        } else {
+            let win_start = window.iter().map(|fr| fr.cpu_start).min().unwrap_or(0);
+            let win_end = window.iter().map(|fr| fr.finalize_ts).max().unwrap_or(0);
+            let clipped: Vec<(i64, i64)> = self
+                .global_intervals
+                .iter()
+                .filter(|(s, e)| *e > win_start && *s < win_end)
+                .map(|(s, e)| ((*s).max(win_start), (*e).min(win_end)))
+                .collect();
+            let busy = union_ms(&clipped) / frame_count as f64;
+            if busy > 0.0 {
+                self.last_busy_source.set(2);
+                let mut lat_sum = 0.0;
+                let mut lat_n = 0usize;
+                for fr in &window {
+                    if let Some(s) = self
+                        .global_intervals
+                        .iter()
+                        .map(|(s, _)| *s)
+                        .filter(|s| *s >= fr.cpu_start && *s < fr.finalize_ts)
+                        .min()
+                    {
+                        lat_sum += (s - fr.cpu_start) as f64 / 10_000.0;
+                        lat_n += 1;
+                    }
+                }
+                (
+                    busy,
+                    if lat_n > 0 {
+                        lat_sum / lat_n as f64
+                    } else {
+                        0.0
+                    },
+                )
+            } else {
+                self.last_busy_source.set(0);
+                (0.0, 0.0)
+            }
+        };
         FrameValues {
             fps: fmt_metric(frame_count as f64 * 1000.0 / acc),
             frametime: fmt_metric(window[0].between_ms),
-            gpu_busy: fmt_metric(avg(|fr| fr.gpu_busy_ms)),
-            gpu_latency: fmt_metric(avg(|fr| fr.gpu_latency_ms)),
+            gpu_busy: fmt_metric(gpu_busy_ms),
+            gpu_latency: fmt_metric(gpu_latency_ms),
             cpu_busy: fmt_metric(avg(|fr| fr.cpu_busy_ms)),
         }
+    }
+
+    /// --diag 统计：(跟踪进程数, 总帧数, 最新帧时间戳)。
+    pub fn stats(&self) -> (usize, usize, Option<i64>) {
+        (
+            self.pids.len(),
+            self.pids.values().map(|st| st.ring.len()).sum(),
+            self.pids.values().filter_map(|st| st.last_frame_ts).max(),
+        )
+    }
+
+    /// --diag 归因统计：DMA seq 匹配数、区间生成/交付/暂存数、
+    /// 已知归属上下文数，以及按 pid 的帧数/区间数/暂存数 top。
+    /// 定位 GPU Busy=0 时看：matched>0 而 total=0 是区间生成问题；
+    /// total>0 而 delivered=0 是归因/交付问题；delivered>0 而
+    /// 五键仍 0 是归帧窗口问题（对照 pid_top 里帧与区间是否同 pid）。
+    pub fn diag_stats(&self) -> String {
+        let pending: usize = self.contexts.values().map(|c| c.done.len()).sum();
+        let mut rows: Vec<(u32, usize, usize, usize)> = self
+            .pids
+            .iter()
+            .map(|(pid, st)| {
+                let pend: usize = self
+                    .contexts
+                    .values()
+                    .filter(|c| c.pid == *pid)
+                    .map(|c| c.done.len())
+                    .sum();
+                (*pid, st.ring.len(), st.intervals.len(), pend)
+            })
+            .collect();
+        // 有暂存区间但无帧状态的 pid 也列出（归因错位一眼可见）。
+        for ctx in self.contexts.values() {
+            if ctx.pid != 0 && !ctx.done.is_empty() && !self.pids.contains_key(&ctx.pid) {
+                match rows.iter_mut().find(|r| r.0 == ctx.pid) {
+                    Some(r) => r.3 += ctx.done.len(),
+                    None => rows.push((ctx.pid, 0, 0, ctx.done.len())),
+                }
+            }
+        }
+        rows.sort_by_key(|r| std::cmp::Reverse((r.1, r.2 + r.3)));
+        rows.truncate(8);
+        let top = rows
+            .iter()
+            .map(|(pid, frames, intervals, pend)| {
+                format!("{pid}:frames={frames},intervals={intervals},pending={pend}")
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "agg dma_matched={} intervals_total={} intervals_delivered={} intervals_pending={} global_intervals={} busy_source={} context_pids={} contexts={}\npid_top [{}]",
+            self.dma_matched,
+            self.intervals_total,
+            self.intervals_delivered,
+            pending,
+            self.global_intervals.len(),
+            match self.last_busy_source.get() {
+                1 => "pid",
+                2 => "global",
+                3 => "mixed",
+                _ => "none",
+            },
+            self.context_pids.len(),
+            self.contexts.len(),
+            top
+        )
     }
 
     /// 前台主进程是否有足够的新鲜帧（决定调用方要不要枚举子孙进程）。
@@ -475,22 +854,113 @@ impl Aggregator {
 #[cfg(windows)]
 mod win {
     use super::{session_name, Aggregator, FrameValues};
-    use ferrisetw::parser::Parser;
-    use ferrisetw::provider::{EventFilter, Provider};
-    use ferrisetw::schema_locator::SchemaLocator;
-    use ferrisetw::trace::{stop_trace_by_name, UserTrace};
-    use ferrisetw::EventRecord;
+    use std::ffi::c_void;
     use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard};
     use std::time::{Duration, Instant};
+    use windows::core::{GUID, PCWSTR, PWSTR};
+    use windows::Win32::System::Diagnostics::Etw::{
+        CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace, StartTraceW,
+        TdhGetProperty, CONTROLTRACE_HANDLE, ENABLE_TRACE_PARAMETERS,
+        ENABLE_TRACE_PARAMETERS_VERSION_2, EVENT_ENABLE_PROPERTY_IGNORE_KEYWORD_0,
+        EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_TYPE_EVENT_ID, EVENT_RECORD,
+        EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
+        EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE,
+        PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROPERTY_DATA_DESCRIPTOR,
+        WNODE_FLAG_TRACED_GUID,
+    };
 
-    /// 聚合器锁：毒化后接管内部状态继续（回调 panic 不让帧采集
-    /// 永久失效）。
+    /// 回调入口原始事件计数（--diag 定位用）。计数在回调最前面，
+    /// 不受聚合/解析成败影响。
+    struct EventCounters {
+        dxgi_raw: AtomicU64,
+        d3d9_raw: AtomicU64,
+        dxgkrnl_raw: AtomicU64,
+        present_start: AtomicU64,
+        present_stop: AtomicU64,
+        queue_parse_fail: AtomicU64,
+        queue_start: AtomicU64,
+        queue_stop: AtomicU64,
+        dma_start: AtomicU64,
+        dma_stop: AtomicU64,
+        kernel_present: AtomicU64,
+        /// 事件 ID 直方图（diag 实机确认真实 ID；dxgi/d3d9 全量，
+        /// dxgkrnl 只计相关 ID 防 30 万事件刷爆）。
+        dxgi_ids: [AtomicU64; 128],
+        d3d9_ids: [AtomicU64; 128],
+        dxgkrnl_ids: [AtomicU64; 512],
+    }
+
+    impl Default for EventCounters {
+        fn default() -> Self {
+            Self {
+                dxgi_raw: AtomicU64::new(0),
+                d3d9_raw: AtomicU64::new(0),
+                dxgkrnl_raw: AtomicU64::new(0),
+                present_start: AtomicU64::new(0),
+                present_stop: AtomicU64::new(0),
+                queue_parse_fail: AtomicU64::new(0),
+                queue_start: AtomicU64::new(0),
+                queue_stop: AtomicU64::new(0),
+                dma_start: AtomicU64::new(0),
+                dma_stop: AtomicU64::new(0),
+                kernel_present: AtomicU64::new(0),
+                dxgi_ids: std::array::from_fn(|_| AtomicU64::new(0)),
+                d3d9_ids: std::array::from_fn(|_| AtomicU64::new(0)),
+                dxgkrnl_ids: std::array::from_fn(|_| AtomicU64::new(0)),
+            }
+        }
+    }
+
+    fn histogram(ids: &[AtomicU64]) -> String {
+        let mut rows: Vec<(usize, u64)> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i, c.load(Ordering::Relaxed)))
+            .filter(|(_, c)| *c > 0)
+            .collect();
+        rows.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+        rows.truncate(12);
+        rows.iter()
+            .map(|(i, c)| format!("{i}:{c}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    impl EventCounters {
+        fn total(&self) -> u64 {
+            self.dxgi_raw.load(Ordering::Relaxed)
+                + self.d3d9_raw.load(Ordering::Relaxed)
+                + self.dxgkrnl_raw.load(Ordering::Relaxed)
+        }
+        fn describe(&self) -> String {
+            format!(
+                "events dxgi={} d3d9={} dxgkrnl={} present_start={} present_stop={} queue_start={} queue_stop={} dma_start={} dma_stop={} kernel_present={} queue_parse_fail={}\nids dxgi[{}] d3d9[{}] dxgkrnl[{}]",
+                self.dxgi_raw.load(Ordering::Relaxed),
+                self.d3d9_raw.load(Ordering::Relaxed),
+                self.dxgkrnl_raw.load(Ordering::Relaxed),
+                self.present_start.load(Ordering::Relaxed),
+                self.present_stop.load(Ordering::Relaxed),
+                self.queue_start.load(Ordering::Relaxed),
+                self.queue_stop.load(Ordering::Relaxed),
+                self.dma_start.load(Ordering::Relaxed),
+                self.dma_stop.load(Ordering::Relaxed),
+                self.kernel_present.load(Ordering::Relaxed),
+                self.queue_parse_fail.load(Ordering::Relaxed),
+                histogram(&self.dxgi_ids),
+                histogram(&self.d3d9_ids),
+                histogram(&self.dxgkrnl_ids),
+            )
+        }
+    }
+
     fn lock_agg(agg: &Mutex<Aggregator>) -> MutexGuard<'_, Aggregator> {
         agg.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 当前时刻 100ns（FILETIME 纪元，与 ETW 事件时间戳同钟）。
+    /// 当前时刻 100ns（FILETIME 纪元，与 ETW 事件时间戳同钟：
+    /// 会话 ClientContext=2 系统时间）。
     fn now_100ns() -> i64 {
         #[repr(C)]
         #[derive(Default)]
@@ -507,26 +977,481 @@ mod win {
     }
 
     // Provider GUID（PresentMon ETW 定义，接口事实）。
-    const DXGI_GUID: &str = "ca11c036-0102-4a2d-a6ad-f03cfed5d3c9";
-    const D3D9_GUID: &str = "783aca0a-790e-4d7f-8451-aa850511c6b9";
-    const DXGKRNL_GUID: &str = "802ec45a-1e99-4b83-9920-87c98277ba9d";
+    const DXGI_GUID: GUID = GUID::from_values(
+        0xca11c036,
+        0x0102,
+        0x4a2d,
+        [0xa6, 0xad, 0xf0, 0x3c, 0xfe, 0xd5, 0xd3, 0xc9],
+    );
+    const D3D9_GUID: GUID = GUID::from_values(
+        0x783aca0a,
+        0x790e,
+        0x4d7f,
+        [0x84, 0x51, 0xaa, 0x85, 0x05, 0x11, 0xc6, 0xb9],
+    );
+    const DXGKRNL_GUID: GUID = GUID::from_values(
+        0x802ec45a,
+        0x1e99,
+        0x4b83,
+        [0x99, 0x20, 0x87, 0xc9, 0x82, 0x77, 0xba, 0x9d],
+    );
 
-    // 事件 ID。
     const DXGI_PRESENT_START: u16 = 42;
     const DXGI_PRESENT_STOP: u16 = 43;
     const D3D9_PRESENT_START: u16 = 1;
     const D3D9_PRESENT_STOP: u16 = 2;
     const DXGK_QUEUE_PACKET_START: u16 = 0xb2;
+    const DXGK_QUEUE_PACKET_START_2: u16 = 0xf4; // WAIT 包
+    const DXGK_QUEUE_PACKET_START_3: u16 = 0xf5; // SIGNAL 包
     const DXGK_QUEUE_PACKET_STOP: u16 = 0xb4;
+    const DXGK_DMA_PACKET_START: u16 = 0xaf;
+    const DXGK_DMA_PACKET_INFO: u16 = 0xb1;
+    const DXGK_CONTEXT_START: u16 = 0x1e;
+    const DXGK_CONTEXT_DCSTART: u16 = 0x20;
+    const DXGK_PRESENT_INFO: u16 = 0xb8;
+    const DXGK_FLIP_INFO: u16 = 0xa8;
+    const DXGK_BLIT_INFO: u16 = 0xa6;
+    const DXGI_PRESENT_MPO_START: u16 = 0x37;
+    const DXGI_PRESENT_MPO_STOP: u16 = 0x38;
+
+    fn guid_from_bytes(b: [u8; 16]) -> GUID {
+        GUID::from_values(
+            u32::from_le_bytes(b[0..4].try_into().unwrap()),
+            u16::from_le_bytes(b[4..6].try_into().unwrap()),
+            u16::from_le_bytes(b[6..8].try_into().unwrap()),
+            b[8..16].try_into().unwrap(),
+        )
+    }
+
+    struct CallbackCtx {
+        agg: Arc<Mutex<Aggregator>>,
+        counters: Arc<EventCounters>,
+    }
+
+    /// TDH 按名取标量属性（QueuePacket 的 hContext 等）。
+    unsafe fn tdh_scalar<T: Copy>(record: *const EVENT_RECORD, name: &[u16]) -> Option<T> {
+        let desc = PROPERTY_DATA_DESCRIPTOR {
+            PropertyName: name.as_ptr() as u64,
+            ArrayIndex: u32::MAX,
+            Reserved: 0,
+        };
+        let mut buf = [0u8; 8];
+        let size = std::mem::size_of::<T>();
+        let rc = TdhGetProperty(record, None, &[desc], &mut buf[..size]);
+        if rc != 0 {
+            return None;
+        }
+        Some(std::ptr::read_unaligned(buf.as_ptr().cast::<T>()))
+    }
+
+    unsafe extern "system" fn event_callback(record: *mut EVENT_RECORD) {
+        if record.is_null() {
+            return;
+        }
+        let ctx = (*record).UserContext.cast::<CallbackCtx>();
+        if ctx.is_null() {
+            return;
+        }
+        let ctx = &*ctx;
+        let header = &(*record).EventHeader;
+        let provider = header.ProviderId;
+        let id = header.EventDescriptor.Id;
+        let pid = header.ProcessId;
+        let ts = header.TimeStamp;
+        // 回调 panic 隔离：不穿 FFI、不毒化后续采集。
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if provider == DXGI_GUID || provider == D3D9_GUID {
+                if provider == DXGI_GUID {
+                    ctx.counters.dxgi_raw.fetch_add(1, Ordering::Relaxed);
+                    if let Some(c) = ctx.counters.dxgi_ids.get(id as usize) {
+                        c.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    ctx.counters.d3d9_raw.fetch_add(1, Ordering::Relaxed);
+                    if let Some(c) = ctx.counters.d3d9_ids.get(id as usize) {
+                        c.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let mut agg = lock_agg(&ctx.agg);
+                match (provider == DXGI_GUID, id) {
+                    (true, DXGI_PRESENT_START)
+                    | (true, DXGI_PRESENT_MPO_START)
+                    | (false, D3D9_PRESENT_START) => {
+                        ctx.counters.present_start.fetch_add(1, Ordering::Relaxed);
+                        agg.on_present_start(pid, ts);
+                    }
+                    (true, DXGI_PRESENT_STOP)
+                    | (true, DXGI_PRESENT_MPO_STOP)
+                    | (false, D3D9_PRESENT_STOP) => {
+                        ctx.counters.present_stop.fetch_add(1, Ordering::Relaxed);
+                        agg.on_present_stop(pid, ts);
+                    }
+                    _ => {}
+                }
+            } else if provider == DXGKRNL_GUID {
+                ctx.counters.dxgkrnl_raw.fetch_add(1, Ordering::Relaxed);
+                if let Some(c) = ctx.counters.dxgkrnl_ids.get(id as usize) {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+                if matches!(id, DXGK_PRESENT_INFO | DXGK_FLIP_INFO | DXGK_BLIT_INFO) {
+                    ctx.counters.kernel_present.fetch_add(1, Ordering::Relaxed);
+                    lock_agg(&ctx.agg).on_kernel_present(pid, ts);
+                    return;
+                }
+                if matches!(id, DXGK_CONTEXT_START | DXGK_CONTEXT_DCSTART) {
+                    if let Some(h_context) = tdh_scalar::<u64>(record, &wide("hContext")) {
+                        // DCStart 头 pid 是采集进程而非归属进程，传 0。
+                        let owner = if id == DXGK_CONTEXT_START { pid } else { 0 };
+                        lock_agg(&ctx.agg).on_context_start(h_context, owner);
+                    }
+                    return;
+                }
+                if matches!(id, DXGK_DMA_PACKET_START | DXGK_DMA_PACKET_INFO) {
+                    let is_start = id == DXGK_DMA_PACKET_START;
+                    if is_start {
+                        ctx.counters.dma_start.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        ctx.counters.dma_stop.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let h_context: Option<u64> = tdh_scalar(record, &wide("hContext"));
+                    let seq: Option<u32> = tdh_scalar(record, &wide("ulQueueSubmitSequence"));
+                    let (Some(h_context), Some(seq)) = (h_context, seq) else {
+                        ctx.counters
+                            .queue_parse_fail
+                            .fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
+                    // seq=0 为抢占/通知包，无 GPU 工作（PresentMon 同款）。
+                    if seq == 0 {
+                        return;
+                    }
+                    let mut agg = lock_agg(&ctx.agg);
+                    if is_start {
+                        agg.on_dma_enqueue(pid, h_context, seq, ts);
+                    } else {
+                        agg.on_dma_complete(h_context, seq, ts);
+                    }
+                    return;
+                }
+                let is_queue_start = matches!(
+                    id,
+                    DXGK_QUEUE_PACKET_START | DXGK_QUEUE_PACKET_START_2 | DXGK_QUEUE_PACKET_START_3
+                );
+                if !is_queue_start && id != DXGK_QUEUE_PACKET_STOP {
+                    return;
+                }
+                if is_queue_start {
+                    ctx.counters.queue_start.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    ctx.counters.queue_stop.fetch_add(1, Ordering::Relaxed);
+                }
+                let h_context: Option<u64> = tdh_scalar(record, &wide("hContext"));
+                let seq: Option<u32> = tdh_scalar(record, &wide("SubmitSequence"));
+                let (Some(h_context), Some(seq)) = (h_context, seq) else {
+                    ctx.counters
+                        .queue_parse_fail
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                let mut agg = lock_agg(&ctx.agg);
+                if id == DXGK_QUEUE_PACKET_START {
+                    let is_present: i32 = tdh_scalar(record, &wide("bPresent")).unwrap_or(0);
+                    agg.on_queue_submit(pid, h_context, seq, is_present != 0, ts);
+                } else if is_queue_start {
+                    // WAIT/SIGNAL 监控包只作阻塞，不计工作。
+                    agg.on_queue_wait(pid, h_context, seq, ts);
+                } else {
+                    agg.on_queue_complete(h_context, seq, ts);
+                }
+            }
+        }));
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// EnableTraceEx2 + 事件 ID 过滤器（PresentMon FilteredProvider
+    /// 同款：Version2、IGNORE_KEYWORD_0、FilterIn ID 列表）。
+    /// 过滤器启用失败时回退无过滤启用（keyword 已收窄，量可控）。
+    unsafe fn enable_filtered(
+        control: CONTROLTRACE_HANDLE,
+        guid: &GUID,
+        any_keyword: u64,
+        ids: &[u16],
+        source_id: GUID,
+    ) -> windows::Win32::Foundation::WIN32_ERROR {
+        // EVENT_FILTER_EVENT_ID 布局：BOOLEAN FilterIn / UCHAR
+        // Reserved / USHORT Count / USHORT Events[]，events 在
+        // 偏移 4。filter_in 写 i32 会把 Count 顶到偏移 6，内核
+        // 在偏移 2 读到 Count=0，过滤器形同虚设（64k 事件/5s
+        // 且 QueuePacket 不进，2026-12-23 实机）。
+        #[repr(C)]
+        struct FilterIds {
+            filter_in: u8,
+            reserved: u8,
+            count: u16,
+            events: [u16; 32],
+        }
+        debug_assert_eq!(std::mem::offset_of!(FilterIds, events), 4);
+        let mut filter = FilterIds {
+            filter_in: 1,
+            reserved: 0,
+            count: ids.len() as u16,
+            events: [0; 32],
+        };
+        filter.events[..ids.len()].copy_from_slice(ids);
+        let mut desc = EVENT_FILTER_DESCRIPTOR {
+            Ptr: &mut filter as *mut FilterIds as u64,
+            Size: (std::mem::offset_of!(FilterIds, events) + ids.len() * std::mem::size_of::<u16>())
+                as u32,
+            Type: EVENT_FILTER_TYPE_EVENT_ID,
+        };
+        let params = ENABLE_TRACE_PARAMETERS {
+            Version: ENABLE_TRACE_PARAMETERS_VERSION_2,
+            EnableProperty: EVENT_ENABLE_PROPERTY_IGNORE_KEYWORD_0,
+            ControlFlags: 0,
+            // PresentMon 同款：SourceId = 会话 GUID。
+            SourceId: source_id,
+            EnableFilterDesc: &mut desc,
+            FilterDescCount: 1,
+        };
+        let rc = EnableTraceEx2(control, guid, 1, 5, any_keyword, 0, 0, Some(&params));
+        if rc.0 != 0 {
+            return EnableTraceEx2(control, guid, 1, 5, any_keyword, 0, 0, None);
+        }
+        rc
+    }
+
+    /// 手写 ETW 实时会话（不用 ferrisetw：其 EventFilter/SourceId/
+    /// ProcessTrace 起始时间/ClientContext=QPC 等封装细节在实机上
+    /// 表现为三 provider 全零事件，2026-12-23）。参数对照
+    /// PresentMon/GPUView：StartTrace → OpenTrace+ProcessTrace 线程
+    /// → EnableTraceEx2（level 5、无事件过滤器、无 EnableParameters）；
+    /// keyword 取宽口径（DXGI/D3D9 0xf、DxgKrnl 全位），回调内按
+    /// provider+事件 ID 过滤；ClientContext=2 系统时间与
+    /// now_100ns 同钟。
+    struct EtwSession {
+        control: CONTROLTRACE_HANDLE,
+        process: PROCESSTRACE_HANDLE,
+        thread: Option<std::thread::JoinHandle<()>>,
+        ctx: *mut CallbackCtx,
+        name: String,
+    }
+
+    // 句柄只在本结构内使用，stop 时序保证线程先退出再释放 ctx。
+    unsafe impl Send for EtwSession {}
+
+    impl EtwSession {
+        fn start(
+            name: &str,
+            session_guid: GUID,
+            agg: Arc<Mutex<Aggregator>>,
+            counters: Arc<EventCounters>,
+        ) -> Result<Self, (Option<u32>, String)> {
+            unsafe {
+                // EVENT_TRACE_PROPERTIES 后跟会话名缓冲。
+                #[repr(C)]
+                struct Props {
+                    props: EVENT_TRACE_PROPERTIES,
+                    name: [u16; 128],
+                }
+                let mut boxed = Box::new(Props {
+                    props: EVENT_TRACE_PROPERTIES::default(),
+                    name: [0; 128],
+                });
+                let name_w = wide(name);
+                if name_w.len() > boxed.name.len() {
+                    return Err((None, "session name too long".into()));
+                }
+                boxed.name[..name_w.len()].copy_from_slice(&name_w);
+                boxed.props.Wnode.BufferSize = std::mem::size_of::<Props>() as u32;
+                boxed.props.Wnode.Guid = session_guid;
+                boxed.props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+                boxed.props.Wnode.ClientContext = 2; // 系统时间 100ns
+                boxed.props.BufferSize = 64; // KB
+                boxed.props.MinimumBuffers = 8;
+                boxed.props.MaximumBuffers = 64;
+                boxed.props.LogFileMode =
+                    EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING;
+                boxed.props.FlushTimer = 1;
+                boxed.props.LoggerNameOffset = std::mem::offset_of!(Props, name) as u32;
+                let mut control = CONTROLTRACE_HANDLE { Value: 0 };
+                let rc = StartTraceW(&mut control, PCWSTR(name_w.as_ptr()), &mut boxed.props);
+                if rc.0 != 0 {
+                    return Err((Some(rc.0), format!("StartTraceW rc={}", rc.0)));
+                }
+                // OpenTrace（实时消费）+ ProcessTrace 线程先行，
+                // 再 EnableTraceEx2（PresentMon 顺序）。
+                let ctx = Box::into_raw(Box::new(CallbackCtx { agg, counters }));
+                let mut logfile: EVENT_TRACE_LOGFILEW = std::mem::zeroed();
+                logfile.LoggerName = PWSTR(name_w.as_ptr().cast_mut());
+                logfile.Anonymous1.ProcessTraceMode =
+                    PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+                logfile.Anonymous2.EventRecordCallback = Some(event_callback);
+                logfile.Context = ctx.cast::<c_void>();
+                let process = OpenTraceW(&mut logfile);
+                if process.Value == u64::MAX {
+                    let _ = stop_by_handle(control, name);
+                    drop(Box::from_raw(ctx));
+                    return Err((None, "OpenTraceW failed".into()));
+                }
+                let thread = std::thread::spawn(move || {
+                    let handle = PROCESSTRACE_HANDLE {
+                        Value: process.Value,
+                    };
+                    let _ = ProcessTrace(&[handle], None, None);
+                });
+                // keyword 按 PresentMon FilteredProvider 口径：any =
+                // 所需事件 keyword（去 Performance 高位后）并集，
+                // all = 交集（DxgKrnl 为 0）。DxgKrnl：Present 类
+                // 0x8000001 | QueuePacket/DmaPacket 0x1 |
+                // Context/HwQueue 0x840 = 0x8000841。只给 Base 0x1
+                // 时 QueuePacket 不进（实机 queue_start=0），须与
+                // PresentMon 的事件集+keyword 并集一致。事件 ID
+                // 过滤器在内核层只放行所需 ID，量可控。
+                for (guid, any, ids) in [
+                    (
+                        DXGI_GUID,
+                        0x2u64,
+                        &[
+                            DXGI_PRESENT_START,
+                            DXGI_PRESENT_STOP,
+                            DXGI_PRESENT_MPO_START,
+                            DXGI_PRESENT_MPO_STOP,
+                        ][..],
+                    ),
+                    (
+                        D3D9_GUID,
+                        0x2u64,
+                        &[D3D9_PRESENT_START, D3D9_PRESENT_STOP][..],
+                    ),
+                    (
+                        DXGKRNL_GUID,
+                        0x800_0841u64,
+                        &[
+                            // PresentMon mTrackDisplay + mTrackGPU 事件集
+                            0xab, // PresentHistory_Start
+                            DXGK_BLIT_INFO,
+                            0x1f5, // BlitCancel_Info
+                            DXGK_FLIP_INFO,
+                            0x10a, // IndependentFlip_Info
+                            0xfc,  // FlipMultiPlaneOverlay_Info
+                            0x17e, // HSyncDPCMultiPlane_Info
+                            0x111, // VSyncDPCMultiPlane_Info
+                            0x74,  // MMIOFlip_Info
+                            0x103, // MMIOFlipMultiPlaneOverlay_Info
+                            DXGK_PRESENT_INFO,
+                            0xac, // PresentHistory_Info
+                            0xd7, // PresentHistoryDetailed_Start
+                            DXGK_QUEUE_PACKET_START,
+                            DXGK_QUEUE_PACKET_START_2,
+                            DXGK_QUEUE_PACKET_START_3,
+                            DXGK_QUEUE_PACKET_STOP,
+                            0x11,  // VSyncDPC_Info
+                            0x20,  // Context_DCStart
+                            0x1e,  // Context_Start
+                            0x1f,  // Context_Stop
+                            0x1d,  // Device_DCStart
+                            0x1b,  // Device_Start
+                            0x1c,  // Device_Stop
+                            0x1a8, // HwQueue_DCStart
+                            0x1a6, // HwQueue_Start
+                            0x1a7, // HwQueue_Stop
+                            0xb1,  // DmaPacket_Info
+                            0xaf,  // DmaPacket_Start
+                        ][..],
+                    ),
+                ] {
+                    let rc = enable_filtered(control, &guid, any, ids, session_guid);
+                    if rc.0 != 0 {
+                        let mut session = EtwSession {
+                            control,
+                            process,
+                            thread: Some(thread),
+                            ctx,
+                            name: name.to_string(),
+                        };
+                        session.stop();
+                        return Err((Some(rc.0), format!("EnableTraceEx2 rc={}", rc.0)));
+                    }
+                }
+                Ok(EtwSession {
+                    control,
+                    process,
+                    thread: Some(thread),
+                    ctx,
+                    name: name.to_string(),
+                })
+            }
+        }
+
+        fn stop(&mut self) {
+            unsafe {
+                let _ = stop_by_handle(self.control, &self.name);
+                if let Some(thread) = self.thread.take() {
+                    let _ = thread.join();
+                }
+                let _ = CloseTrace(self.process);
+                if !self.ctx.is_null() {
+                    drop(Box::from_raw(self.ctx));
+                    self.ctx = std::ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    impl Drop for EtwSession {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    unsafe fn stop_by_handle(control: CONTROLTRACE_HANDLE, name: &str) -> u32 {
+        #[repr(C)]
+        struct Props {
+            props: EVENT_TRACE_PROPERTIES,
+            name: [u16; 128],
+        }
+        let mut boxed = Box::new(Props {
+            props: EVENT_TRACE_PROPERTIES::default(),
+            name: [0; 128],
+        });
+        boxed.props.Wnode.BufferSize = std::mem::size_of::<Props>() as u32;
+        boxed.props.LoggerNameOffset = std::mem::offset_of!(Props, name) as u32;
+        let name_w = wide(name);
+        ControlTraceW(
+            control,
+            PCWSTR(name_w.as_ptr()),
+            &mut boxed.props,
+            EVENT_TRACE_CONTROL_STOP,
+        )
+        .0
+    }
+
+    /// 按名停会话（孤儿清理/shutdown；只停自己的名字）。
+    pub fn stop_trace_by_name(name: &str) {
+        unsafe {
+            let _ = stop_by_handle(CONTROLTRACE_HANDLE { Value: 0 }, name);
+        }
+    }
 
     /// ETW 帧数据源：懒启动、失败限频重试、Drop 停会话。
     pub struct FrameSource {
         agg: Arc<Mutex<Aggregator>>,
-        trace: Option<UserTrace>,
+        trace: Option<EtwSession>,
         attempt: Option<Instant>,
         parallel: bool,
-        /// 子孙 PID 缓存（前台 PID, 时刻, 列表），2 秒内复用（sidecar 同款）。
+        active_name: Option<String>,
+        last_error: Option<String>,
+        failures: u32,
+        counters: Arc<EventCounters>,
+        started_at: Option<Instant>,
+        events_at_start: u64,
+        restarts: u32,
         descendant_cache: Option<(u32, Instant, Vec<u32>)>,
+        /// --diag 专用会话名（带 PID 唯一名），不停同名会话。
+        diag_name: Option<String>,
     }
 
     impl FrameSource {
@@ -536,118 +1461,112 @@ mod win {
                 trace: None,
                 attempt: None,
                 parallel,
+                active_name: None,
+                last_error: None,
+                failures: 0,
+                counters: Arc::new(EventCounters::default()),
+                started_at: None,
+                events_at_start: 0,
+                restarts: 0,
                 descendant_cache: None,
+                diag_name: None,
             }
+        }
+
+        pub fn new_diag(parallel: bool) -> Self {
+            let mut source = Self::new(parallel);
+            source.diag_name = Some(super::diag_session_name(parallel, std::process::id()));
+            source
         }
 
         fn ensure_started(&mut self) {
-            if self.trace.is_some() || super::ETW_STOPPED.load(std::sync::atomic::Ordering::SeqCst)
-            {
+            if super::ETW_STOPPED.load(Ordering::SeqCst) {
                 return;
             }
-            if self
-                .attempt
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
-            {
+            if self.trace.is_some() {
+                // 自愈：启动后 12 秒仍零原始事件判定会话已死，
+                // 丢弃用唯一名重启。
+                let dead = self.started_at.is_some_and(|at| {
+                    at.elapsed() >= Duration::from_secs(12)
+                        && self.counters.total() == self.events_at_start
+                });
+                if !dead {
+                    return;
+                }
+                self.trace = None;
+                self.active_name = None;
+                self.started_at = None;
+                self.failures = self.failures.max(1);
+                self.restarts = self.restarts.saturating_add(1);
+                self.attempt = None;
+            }
+            let backoff = Duration::from_secs((2u64 << self.failures.min(3)).min(10));
+            if self.attempt.is_some_and(|at| at.elapsed() < backoff) {
                 return;
             }
             self.attempt = Some(Instant::now());
-            let name = session_name(self.parallel);
-            // 停同名孤儿会话（上次被强杀残留会空转采集）；只停自己的名字，
-            // 绝不碰正式版 hwdash-fps。无会话时报错忽略。
-            let _ = stop_trace_by_name(name);
-
-            let agg = Arc::clone(&self.agg);
-            let present_cb = move |record: &EventRecord, _schema: &SchemaLocator| {
-                // 回调 panic 隔离：不穿 FFI、不毒化后续采集。
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    let pid = record.process_id();
-                    let ts = record.raw_timestamp();
-                    let mut agg = lock_agg(&agg);
-                    match record.event_id() {
-                        DXGI_PRESENT_START | D3D9_PRESENT_START => agg.on_present_start(pid, ts),
-                        DXGI_PRESENT_STOP | D3D9_PRESENT_STOP => agg.on_present_stop(pid, ts),
-                        _ => {}
-                    }
-                }));
+            let base_name: String = if let Some(diag) = &self.diag_name {
+                diag.clone()
+            } else if self.failures == 0 {
+                session_name(self.parallel).to_string()
+            } else {
+                format!("{}-{}", session_name(self.parallel), std::process::id())
             };
-            let agg = Arc::clone(&self.agg);
-            let queue_cb = move |record: &EventRecord, schema_locator: &SchemaLocator| {
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    let ts = record.raw_timestamp();
-                    let Ok(schema) = schema_locator.event_schema(record) else {
-                        return;
-                    };
-                    let parser = Parser::create(record, &schema);
-                    let Ok(h_context) = parser.try_parse::<u64>("hContext") else {
-                        return;
-                    };
-                    let Ok(seq) = parser.try_parse::<u32>("SubmitSequence") else {
-                        return;
-                    };
-                    let mut agg = lock_agg(&agg);
-                    match record.event_id() {
-                        DXGK_QUEUE_PACKET_START => {
-                            // bPresent 为 BOOL(i32)；解析失败按非 present 处理。
-                            let is_present = parser.try_parse::<i32>("bPresent").unwrap_or(0) != 0;
-                            agg.on_queue_submit(
-                                record.process_id(),
-                                h_context,
-                                seq,
-                                is_present,
-                                ts,
-                            );
+            // rc=183（ERROR_ALREADY_EXISTS：同名或同 GUID 会话已
+            // 存在）时换唯一名 + 新 GUID 立即重试，最多 4 次；
+            // 每会话 GUID 本就唯一，183 多为同名孤儿未清干净。
+            let mut last_err = String::new();
+            for retry in 0..4u32 {
+                let name = if retry == 0 {
+                    base_name.clone()
+                } else {
+                    format!("{base_name}-{}-{retry}", std::process::id())
+                };
+                // 停同名孤儿（只停自己的名字）；diag 唯一名与
+                // 重试唯一名跳过，绝不干扰运行中正式版。
+                if self.diag_name.is_none() && retry == 0 {
+                    stop_trace_by_name(&name);
+                }
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let guid = guid_from_bytes(super::session_guid_bytes(
+                    std::process::id(),
+                    self.failures.wrapping_add(retry),
+                    nanos,
+                    self.parallel,
+                ));
+                match EtwSession::start(
+                    &name,
+                    guid,
+                    Arc::clone(&self.agg),
+                    Arc::clone(&self.counters),
+                ) {
+                    Ok(trace) => {
+                        self.trace = Some(trace);
+                        self.active_name = Some(name);
+                        self.last_error = None;
+                        self.started_at = Some(Instant::now());
+                        self.events_at_start = self.counters.total();
+                        if self.restarts == 0 {
+                            self.failures = 0;
                         }
-                        DXGK_QUEUE_PACKET_STOP => agg.on_queue_complete(h_context, seq, ts),
-                        _ => {}
+                        return;
                     }
-                }));
-            };
-
-            // keyword：DXGI/D3D9 Present 事件 keyword 低位 0x2；
-            // DxgKrnl 队列包 Base(0x1)（不用 Performance 位，PresentMon
-            // 明确警告其有性能副作用）。level 5=Verbose 全收。
-            let dxgi = Provider::by_guid(DXGI_GUID)
-                .any(0x2)
-                .level(5)
-                .add_filter(EventFilter::ByEventIds(vec![
-                    DXGI_PRESENT_START,
-                    DXGI_PRESENT_STOP,
-                ]))
-                .add_callback(present_cb.clone())
-                .build();
-            let d3d9 = Provider::by_guid(D3D9_GUID)
-                .any(0x2)
-                .level(5)
-                .add_filter(EventFilter::ByEventIds(vec![
-                    D3D9_PRESENT_START,
-                    D3D9_PRESENT_STOP,
-                ]))
-                .add_callback(present_cb)
-                .build();
-            let dxgkrnl = Provider::by_guid(DXGKRNL_GUID)
-                .any(0x1)
-                .level(5)
-                .add_filter(EventFilter::ByEventIds(vec![
-                    DXGK_QUEUE_PACKET_START,
-                    DXGK_QUEUE_PACKET_STOP,
-                ]))
-                .add_callback(queue_cb)
-                .build();
-
-            match UserTrace::new()
-                .named(name.to_string())
-                .enable(dxgi)
-                .enable(d3d9)
-                .enable(dxgkrnl)
-                .start_and_process()
-            {
-                Ok(trace) => self.trace = Some(trace),
-                Err(_) => self.trace = None,
+                    Err((rc, e)) => {
+                        last_err = e;
+                        if rc != Some(183) {
+                            break;
+                        }
+                    }
+                }
             }
+            self.trace = None;
+            self.last_error = Some(last_err);
+            self.failures = self.failures.saturating_add(1);
         }
 
-        /// 查询前台进程五键（无前台/无帧回落全 "0"，sidecar 口径）。
         pub fn query(&mut self) -> FrameValues {
             self.ensure_started();
             let Some(fg_pid) = foreground_pid() else {
@@ -660,7 +1579,8 @@ mod win {
             } else {
                 Vec::new()
             };
-            lock_agg(&self.agg).query(fg_pid, &descendants, now_ts)
+            let dwm = dwm_pid();
+            lock_agg(&self.agg).query_with_dwm(fg_pid, &descendants, dwm, now_ts)
         }
 
         fn descendants(&mut self, root: u32) -> Vec<u32> {
@@ -675,13 +1595,50 @@ mod win {
         }
     }
 
-    impl Drop for FrameSource {
-        fn drop(&mut self) {
-            // 停自己的 ETW 会话（名字隔离，不误停正式版 hwdash-fps）。
-            if let Some(trace) = self.trace.take() {
-                let _ = trace.stop();
-            }
+    impl FrameSource {
+        fn diag(&mut self) -> String {
+            let mut out = String::new();
+            out.push_str(
+                "hint=run diag with a game in foreground; desktop idle may have no Present events\n",
+            );
+            out.push_str(&format!(
+                "session={} parallel={} etw_stopped={}\n",
+                self.diag_name
+                    .as_deref()
+                    .unwrap_or_else(|| session_name(self.parallel)),
+                self.parallel,
+                super::ETW_STOPPED.load(Ordering::SeqCst)
+            ));
+            let v1 = self.query();
+            std::thread::sleep(Duration::from_millis(5000));
+            let v2 = self.query();
+            out.push_str(&format!(
+                "trace_started={} active_name={:?} failures={} restarts={} last_error={:?}\n",
+                self.trace.is_some(),
+                self.active_name,
+                self.failures,
+                self.restarts,
+                self.last_error
+            ));
+            out.push_str(&format!("{}\n", self.counters.describe()));
+            out.push_str(&format!("fg_pid={:?}\n", foreground_pid()));
+            let (pids, frames, last_ts) = lock_agg(&self.agg).stats();
+            let age_ms = last_ts.map(|ts| (now_100ns() - ts) as f64 / 10_000.0);
+            out.push_str(&format!(
+                "tracked_pids={pids} ring_frames={frames} last_frame_age_ms={age_ms:?}\n"
+            ));
+            out.push_str(&format!("{}\n", lock_agg(&self.agg).diag_stats()));
+            out.push_str(&format!(
+                "values_t0={:?}\nvalues_t1={:?}\n",
+                v1.pairs(),
+                v2.pairs()
+            ));
+            out
         }
+    }
+
+    pub fn diag_frames(parallel: bool) -> String {
+        FrameSource::new_diag(parallel).diag()
     }
 
     fn foreground_pid() -> Option<u32> {
@@ -699,7 +1656,41 @@ mod win {
         }
     }
 
-    /// ToolHelp 快照枚举子孙进程（sidecar GetDescendantPids 同款）。
+    /// dwm.exe PID（桌面帧回退；ToolHelp 按名找，找不到 None）。
+    fn dwm_pid() -> Option<u32> {
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut found = None;
+            if Process32FirstW(snapshot, &mut entry).is_ok() {
+                loop {
+                    let name: String = entry
+                        .szExeFile
+                        .iter()
+                        .take_while(|&&c| c != 0)
+                        .map(|&c| c as u8 as char)
+                        .collect();
+                    if name.eq_ignore_ascii_case("dwm.exe") {
+                        found = Some(entry.th32ProcessID);
+                        break;
+                    }
+                    if Process32NextW(snapshot, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(snapshot);
+            found
+        }
+    }
+
     fn descendant_pids(root: u32) -> Vec<u32> {
         use windows::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -741,6 +1732,20 @@ mod win {
 #[cfg(windows)]
 pub use win::FrameSource;
 
+/// --diag 帧段：以带 PID 唯一会话名启动 ETW（不干扰运行中正式版），
+/// 等约 5s 后报告状态与五键；建议游戏前台时运行。
+pub fn diag_frames(parallel: bool) -> String {
+    #[cfg(windows)]
+    {
+        win::diag_frames(parallel)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = parallel;
+        "frames: windows only\n".into()
+    }
+}
+
 #[cfg(not(windows))]
 pub struct FrameSource;
 
@@ -771,11 +1776,26 @@ mod tests {
     }
 
     #[test]
+    fn session_guid_unique_per_session() {
+        let a = super::session_guid_bytes(100, 0, 1_000_000, false);
+        assert_ne!(a, super::session_guid_bytes(101, 0, 1_000_000, false));
+        assert_ne!(a, super::session_guid_bytes(100, 1, 1_000_000, false));
+        assert_ne!(a, super::session_guid_bytes(100, 0, 1_000_001, false));
+        assert_ne!(a, super::session_guid_bytes(100, 0, 1_000_000, true));
+        assert_eq!(a[6] >> 4, 4);
+        assert_eq!(a[8] >> 6, 2);
+    }
+
+    #[test]
     fn session_names_isolated() {
         assert_eq!(session_name(false), "hwdash-fps-rust");
         assert_eq!(session_name(true), "hwdash-fps-rust-parallel");
         assert_ne!(session_name(false), "hwdash-fps");
         assert_ne!(session_name(true), "hwdash-fps");
+        // diag 名带 PID 且与两固定名都不同，不会互相停会话
+        assert_eq!(diag_session_name(false, 123), "hwdash-fps-rust-diag-123");
+        assert_ne!(diag_session_name(false, 123), session_name(false));
+        assert_ne!(diag_session_name(true, 123), session_name(true));
     }
 
     #[test]
@@ -810,9 +1830,13 @@ mod tests {
         assert_eq!(v.fps, "100.0");
         assert_eq!(v.frametime, "10.0");
         assert_eq!(v.cpu_busy, "9.5"); // present_start - prev present_stop
-                                       // 本帧窗口内工作区间长 2ms，开始于 CPUStart 后 0.5ms。
+                                       // 本帧工作区间 [cpu_start+5ms, present_start+3ms] 长 2ms；
+                                       // CPUStart=上一帧 Present_Stop（cpu_start-5.5ms），
+                                       // Latency=10.5ms（旧按开始时刻归帧时该区间被
+                                       // present_start 上界排除、靠上一帧区间凑出 0.5，
+                                       // 是错位一帧的假象）。
         assert_eq!(v.gpu_busy, "2.0");
-        assert_eq!(v.gpu_latency, "0.5");
+        assert_eq!(v.gpu_latency, "10.5");
     }
 
     /// GPU 工作在 Present 之前提交并开始执行（典型游戏帧）。
@@ -881,6 +1905,25 @@ mod tests {
     }
 
     #[test]
+    fn kernel_present_and_dwm_fallback() {
+        let mut agg = Aggregator::new();
+        // dwm(3) 内核 Present 每 16ms；前台 explorer(1) 无帧。
+        for frame in 0..150i64 {
+            agg.on_kernel_present(3, frame * 16 * MS);
+        }
+        let v = agg.query_with_dwm(1, &[], Some(3), 2400 * MS);
+        assert_eq!(v.frametime, "16.0");
+        // 有 DXGI Present 的 pid 内核事件不双计
+        let mut agg2 = Aggregator::new();
+        for frame in 0..150i64 {
+            agg2.on_present_start(5, frame * 10 * MS);
+            agg2.on_present_stop(5, frame * 10 * MS + MS);
+            agg2.on_kernel_present(5, frame * 10 * MS + MS);
+        }
+        assert_eq!(agg2.query(5, &[], 1500 * MS).frametime, "10.0");
+    }
+
+    #[test]
     fn pid_state_only_created_by_present_start() {
         let mut agg = Aggregator::new();
         agg.on_present_stop(55, 10 * MS);
@@ -891,6 +1934,102 @@ mod tests {
         assert!(!agg.pids.contains_key(&56));
     }
 
+    /// 普通上下文（非 HWS）：GPU 工作走 DmaPacket 入队/完成，
+    /// QueuePacket 只有 WAIT 包。复刻 2026-12-23 实机事件形态。
+    #[test]
+    fn aggregator_dma_busy_and_latency() {
+        let mut agg = Aggregator::new();
+        let pid = 11;
+        let ctx = 0x5000u64;
+        for frame in 0..150i64 {
+            let cpu_start = frame * 10 * MS;
+            let present_start = cpu_start + 4 * MS;
+            // WAIT 包（不计工作）+ DMA 工作包 cpu_start+1ms 入队、
+            // present_start+2ms 完成（5ms）。
+            agg.on_queue_wait(pid, ctx, (frame * 2) as u32, cpu_start);
+            // DMA 头 pid 是调度上下文（如 System=4），不可信：
+            // 归因靠 WAIT 包登记的映射，头 pid 不得覆盖。
+            agg.on_dma_enqueue(4, ctx, (frame + 1) as u32, cpu_start + MS);
+            agg.on_present_start(pid, present_start);
+            agg.on_present_stop(pid, present_start + MS / 2);
+            agg.on_dma_complete(ctx, (frame + 1) as u32, present_start + 2 * MS);
+        }
+        let v = agg.query(pid, &[], 1500 * MS);
+        assert_eq!(v.fps, "100.0");
+        assert_eq!(v.gpu_busy, "5.0");
+        assert_eq!(v.gpu_latency, "6.5");
+    }
+
+    /// 上下文在会话开始前已存在（只有 DCStart、无归属）：DMA
+    /// 区间先暂存，QueuePacket 头 pid 学到归属、帧出现后交付，
+    /// 不丢弃。复刻桌面 dwm 形态。
+    #[test]
+    fn dma_intervals_stashed_until_pid_learned() {
+        let mut agg = Aggregator::new();
+        let pid = 21;
+        let ctx = 0x6000u64;
+        agg.on_context_start(ctx, 0); // DCStart：无归属
+        for frame in 0..150i64 {
+            let cpu_start = frame * 10 * MS;
+            let present_start = cpu_start + 4 * MS;
+            agg.on_dma_enqueue(4, ctx, (frame + 1) as u32, cpu_start + MS);
+            agg.on_dma_complete(ctx, (frame + 1) as u32, present_start + 2 * MS);
+            // 第 10 帧起 WAIT 包带真实 pid，学到归属后暂存交付。
+            if frame >= 10 {
+                agg.on_queue_wait(pid, ctx, (frame * 2) as u32, cpu_start);
+            }
+            agg.on_present_start(pid, present_start);
+            agg.on_present_stop(pid, present_start + MS / 2);
+        }
+        let v = agg.query(pid, &[], 1500 * MS);
+        assert_eq!(v.gpu_busy, "5.0");
+        assert!(agg.diag_stats().contains("dma_matched=150"));
+        assert!(agg.diag_stats().contains("intervals_pending=0"));
+    }
+
+    /// 内核 Present 帧：GPU 工作在上一帧 Present 之前就开始
+    /// （长帧），区间与窗口重叠部分计入本帧，不整段丢弃。
+    #[test]
+    fn kernel_frame_counts_overlapping_interval() {
+        let mut agg = Aggregator::new();
+        let pid = 31;
+        let ctx = 0x7000u64;
+        agg.on_context_start(ctx, pid);
+        for frame in 0..150i64 {
+            let present = frame * 16 * MS;
+            // 工作 [present-20ms, present+2ms]，开始早于 cpu_start
+            // （上一帧 Present 时刻 present-16ms）。
+            agg.on_dma_enqueue(4, ctx, (frame + 1) as u32, present - 20 * MS);
+            agg.on_kernel_present(pid, present);
+            agg.on_dma_complete(ctx, (frame + 1) as u32, present + 2 * MS);
+        }
+        let v = agg.query_with_dwm(1, &[], Some(pid), 2400 * MS);
+        // 窗口 [prev_present, next_present] 内重叠 16ms 满帧忙。
+        assert_eq!(v.gpu_busy, "16.0");
+    }
+
+    /// 帧 pid 与区间 pid 完全对不上（归属永不学到）：GPU
+    /// Busy/Latency 用全局区间回退，不恒 0。
+    #[test]
+    fn gpu_busy_falls_back_to_global_intervals() {
+        let mut agg = Aggregator::new();
+        let pid = 41;
+        let ctx = 0x8000u64; // 无归属上下文，区间永不交付
+        for frame in 0..150i64 {
+            let cpu_start = frame * 10 * MS;
+            let present_start = cpu_start + 4 * MS;
+            agg.on_dma_enqueue(4, ctx, (frame + 1) as u32, cpu_start + MS);
+            agg.on_present_start(pid, present_start);
+            agg.on_present_stop(pid, present_start + MS / 2);
+            agg.on_dma_complete(ctx, (frame + 1) as u32, present_start + 2 * MS);
+        }
+        let v = agg.query(pid, &[], 1500 * MS);
+        assert_eq!(v.gpu_busy, "5.0");
+        assert_eq!(v.gpu_latency, "6.5");
+        assert!(agg.diag_stats().contains("busy_source=global"));
+        assert!(agg.diag_stats().contains("global_intervals="));
+    }
+
     #[test]
     fn contexts_capped_with_eviction() {
         let mut agg = Aggregator::new();
@@ -899,9 +2038,9 @@ mod tests {
         }
         assert_eq!(agg.contexts.len(), MAX_CONTEXTS);
         // 最旧的被淘汰，最新的保留
-        assert!(!agg.contexts.contains_key(&0x10000));
+        assert!(!agg.contexts.contains_key(&(0x10000, false)));
         assert!(agg
             .contexts
-            .contains_key(&(0x10000 + MAX_CONTEXTS as u64 + 9)));
+            .contains_key(&(0x10000 + MAX_CONTEXTS as u64 + 9, false)));
     }
 }

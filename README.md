@@ -15,7 +15,7 @@
 
 1. Windows 10/11 x64
 2. 管理员权限：读取硬件传感器与帧指标需要，程序启动时会请求提权
-3. PawnIO 驱动（可选）：缺少时 CPU 温度/电压/功耗、主板传感器、内存条温度等内核传感器显示缺失，其余采集正常，面板状态灯会提示。驱动本体由 [PawnIO 官方安装器](https://pawnio.eu/) 安装，本程序不安装驱动
+3. PawnIO 驱动：安装包内置 [PawnIO 官方安装器](https://pawnio.eu/)（未修改，构建时下载并校验 SHA-256），检测到驱动缺失时静默安装、已装跳过；便携包附 `pawnio/PawnIO_setup.exe`，首次使用请手动运行一次。驱动缺失时 CPU 温度/电压/功耗、主板传感器、内存条温度等内核传感器显示缺失，其余采集正常。卸载 HWDash 不移除 PawnIO（共享驱动）
 
 无需预装 .NET Runtime 或其他运行时。
 
@@ -24,7 +24,7 @@
 | 部件 | 覆盖 | 数据路径 |
 | --- | --- | --- |
 | CPU | AMD Zen（SMN/SMU 表精确匹配）；Intel 未覆盖 | PawnIO 直读 + Windows API（负载/频率） |
-| GPU | NVIDIA；AMD/Intel 未覆盖 | NVML + NVAPI（电压/显存温度/核心功耗） |
+| GPU | NVIDIA；AMD/Intel 未覆盖 | NVAPI 全量 |
 | 主板 | IT8696E（CHIP/VRM/电压/风扇）；其他 SuperIO 未覆盖 | PawnIO LpcIO |
 | 内存 | 占用 + DDR5 内存条温度 | Windows API + SMBus |
 | 网卡 / 硬盘 | 速率/累计流量；NVMe/SATA SMART 温度与读写速率 | Windows API / 存储 IOCTL |
@@ -54,7 +54,7 @@ HWDash.exe            Rust 单 exe（native/）
   托盘、卡片拖放/贴附/吸附、设置窗口、配置读写
   内嵌采集层（后台线程，500ms 快照）：
     PawnIO 直读（AMD CPU SMN/SMU、IT8696E 主板、DDR5 SMBus）
-    NVML + NVAPI（NVIDIA GPU）
+    NVAPI（NVIDIA GPU）
     Windows API（内存/网卡/硬盘 SMART/CPU 负载）
     ETW 会话（帧指标）
 ```

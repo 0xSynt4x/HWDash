@@ -36,15 +36,15 @@
 | PCPUPKG | CPU 封装功耗 W | F1 | PawnIO 能量计数器差分 |
 | TCHIP / TVRM | 主板 / VRM 温度 °C | F0 | PawnIO LpcIO（IT8696E） |
 | FCPU / FCHA1 | CPU / 机箱风扇 RPM | F0 | PawnIO LpcIO（IT8696E） |
-| TGPU1 / TGPU1MEM | GPU 核心 / 显存温度 °C | F0 | NVML；显存温度走 NVAPI 热传感器 |
-| SGPU1UTI | GPU 负载 % | F1 | NVML |
-| SVMEMUSAGE | 显存占用率 % | F1 | NVML |
-| SGPU1CLK / SGPU1MEMCLK | GPU / 显存频率 MHz | F0 | NVML |
-| PGPU1 / PGPU1CORE | GPU 整卡 / 核心功耗 W | F1 | NVML / NVAPI PowerTopology |
-| SPCIE1RX / SPCIE1TX | PCIe 收 / 发 MB/s | F2 | NVML |
+| TGPU1 / TGPU1MEM | GPU 核心 / 显存温度 °C | F0 | NVAPI ThermalSettings / 热传感器 |
+| SGPU1UTI | GPU 负载 % | F1 | NVAPI DynamicPstates |
+| SVMEMUSAGE | 显存占用率 % | F1 | NVAPI MemoryInfoEx |
+| SGPU1CLK / SGPU1MEMCLK | GPU / 显存频率 MHz | F0 | NVAPI AllClockFrequencies |
+| PGPU1 / PGPU1CORE | GPU 整卡 / 核心功耗 W | F1 | NVML PowerUsage / NVAPI PowerTopology Gpu 域 |
+| SPCIE1RX / SPCIE1TX | PCIe 收 / 发 MB/s | F2 | NVML PcieThroughput |
 | VGPU1 | GPU 电压 V | F3 | NVAPI ClientVoltRailsGetStatus |
-| DGPU1 / DGPU1GPU2 | GPU 风扇 1/2 RPM | F0 | NVML |
-| SUSEDVMEM / SFREEVEM | 显存已用 / 空闲 MiB | F0 | NVML |
+| DGPU1 / DGPU1GPU2 | GPU 风扇 1/2 RPM | F0 | NVAPI FanCoolersStatus |
+| SUSEDVMEM / SFREEVEM | 显存已用 / 空闲 MiB | F0 | NVAPI MemoryInfoEx |
 | SUSEDMEM / SFREEMEM | 内存已用 / 可用 MiB | F0 | GlobalMemoryStatusEx |
 | TDIMM1..4 | DDR5 内存条温度 °C | F1 | PawnIO SMBus（SPD5118/TSOD） |
 | SUPTIME | 系统运行时间 `Xd HH:MM:SS` | — | GetTickCount64 |
@@ -72,7 +72,7 @@
 - CPU：AMD Zen（SMN/SMU PM 表按表版本精确匹配，未知版本不套
   相邻布局，相关键回落缺失）。Intel CPU 未覆盖，内核传感器键
   显示缺失，负载/频率等 Windows API 项仍有。
-- GPU：NVIDIA（NVML 动态加载 + NVAPI 电压/显存温度/核心功耗）。
+- GPU：NVIDIA（NVAPI 为主；整卡功耗与 PCIe 走 NVML，接受其 dll 私有驻留约 20MB）。
   AMD / Intel GPU 未覆盖，GPU 键全 `"0"`。
 - 主板 SuperIO：仅 IT8696E（CHIP/VRM/电压/双风扇）。其他
   SuperIO 芯片未覆盖，主板键显示 `"--"`。

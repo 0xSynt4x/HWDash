@@ -1,5 +1,13 @@
 # 更新日志
 
+## [0.6.1] - 2026-12-23
+
+- 帧指标修复：ETW 手写采集（弃 ferrisetw），FPS/FrameTime/CPU Busy/GPU Busy/GPU Lat 桌面与游戏均可显示；GPU Busy/Lat 走 DmaPacket 完成事件 + 全局区间回退。
+- 主板传感器修复：删除 DMI 型号硬门槛，IT8696E 芯片 ID 确认即读（B850M 等板型不再误拦 CHIP/VRM/风扇）。
+- GPU 功耗/PCIe 恢复 NVML 取数（NVAPI Board 域口径偏低）；其余 GPU 键仍走 NVAPI。私有驻留约 35MB（nvml.dll 约 20MB）。
+- PawnIO 官方安装器随包分发：安装包检测驱动缺失时静默安装（已装跳过），便携包附 `pawnio/PawnIO_setup.exe` 可手动装；卸载不移除 PawnIO。
+- 新增 `--diag` 诊断（主板/GPU/帧指标事件计数/内存按模块归因）。
+
 ## [0.6.0] - 2026-12-23
 
 ### 单 exe 切换

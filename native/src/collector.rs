@@ -1,7 +1,9 @@
 //! Rust 采集层（默认唯一数据源，替代旧 C# sidecar + LHM；契约见 docs/contracts.md）。
 //!
 //! 第 0+1 阶段：骨架 + Windows API 项（内存/网卡/硬盘/uptime/IP/CPU 负载与频率）。
-//! 第 2 阶段：GPU（NVML 动态加载 + NVAPI 电压/核心功耗）。
+//! 第 2 阶段：GPU（NVAPI 为主；整卡功耗与 PCIe 吞吐走 NVML——
+//! NVAPI PowerTopology Board 域实测 17.7W vs NVML 30W+ 口径不对，
+//! PCIe NVAPI 无源，2026-12-23 退回 NVML，接受其 ~20MB 私有驻留）。
 //! 第 3 阶段：CPU（PawnIO 签名模块：SMN 温度/能量功耗/APERF 有效频率/
 //! SMU PM 表电压；Intel 留骨架）。
 //! 第 4 阶段：主板 SuperIO IT8696E（LpcIO 模块；VCPU 切回 SuperIO
@@ -16,7 +18,7 @@
 //! 规范：不写磁盘（报错由上层写 hwdash-error.log 一行）；只读采集。
 //! 参考来源：Argus（AGPL，仅借鉴接口用法/结构，不复制代码）、
 //! PawnIO.Modules、LHM 寄存器表、LACT 的 NVAPI 电压用法；
-//! 成熟 crate 优先（NVML 绑定、后续 ETW 用 ferrisetw），不重复造轮子。
+//! 成熟 crate 优先，不重复造轮子（ETW 手写见 frames.rs）。
 
 use crate::contract::{now_ms, HardwareSnapshot};
 use std::collections::HashMap;
@@ -48,6 +50,20 @@ pub fn app_display_name() -> &'static str {
 /// 不违反平时不写磁盘规范）。
 pub fn diag_disks_report() -> String {
     win::diag_disks()
+}
+
+/// --diag 诊断报告：SuperIO 探测（DMI 字符串/芯片/读数）+ ETW
+/// 帧会话状态，用户主动运行才写 diag.txt。
+pub fn diag_report() -> String {
+    let mut out = String::from("== board (SuperIO IT8696E) ==\n");
+    out.push_str(&win::diag_board());
+    out.push_str("\n== gpu (NVAPI) ==\n");
+    out.push_str(&win::diag_gpu());
+    out.push_str("\n== frames (ETW) ==\n");
+    out.push_str(&crate::frames::diag_frames(parallel_enabled()));
+    out.push_str("\n");
+    out.push_str(&crate::memdiag::diag_memory());
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -169,11 +185,11 @@ pub struct GpuReading {
     pub vram_pct: Option<f64>,
     pub clock_mhz: Option<f64>,
     pub mem_clock_mhz: Option<f64>,
-    /// 整卡功耗 W（NVML GetPowerUsage）。
+    /// 整卡功耗 W（NVML PowerUsage；NVML 缺失时 NVAPI Board 域回退）。
     pub power_w: Option<f64>,
     /// 核心功耗 W（NVAPI PowerTopology Gpu 域，与整卡是两个口径）。
     pub core_power_w: Option<f64>,
-    /// PCIe 收/发 KB/s（NVML GetPcieThroughput 原始单位）。
+    /// PCIe 收/发 KB/s（NVML PcieThroughput）。
     pub pcie_rx_kbs: Option<f64>,
     pub pcie_tx_kbs: Option<f64>,
     /// 核心电压 V（NVAPI ClientVoltRailsGetStatus）。
@@ -243,17 +259,113 @@ pub fn volt_rails_volts(low_uv: u32, high_uv: u32) -> Option<f64> {
     (uv > 0 && uv < 3_000_000).then(|| uv as f64 / 1_000_000.0)
 }
 
-/// PowerTopology 解析：words[0]=version, [1]=count, 每项 4 word
-/// （domain, reserved, power_mW, reserved）；取 Gpu 域(0) 功耗 W。
-pub fn power_topology_gpu_watts(words: &[u32]) -> Option<f64> {
-    let count = (*words.get(1)? as usize).min(4);
-    (0..count).find_map(|i| {
+/// PowerTopology 双域解析：返回 (Board 域 W, Gpu 域 W)。
+/// PGPU1CORE 取 Gpu 域；Board 域实测明显低于 NVML 整卡功耗
+/// （17.7W vs 30W+），只作 NVML 缺失时 PGPU1 回退。域枚举
+/// Gpu=0/Board=1（LHM 接口事实）。
+pub fn power_topology_watts(words: &[u32]) -> (Option<f64>, Option<f64>) {
+    let count = words.get(1).copied().unwrap_or(0).min(4) as usize;
+    let (mut board, mut gpu) = (None, None);
+    for i in 0..count {
         let base = 2 + i * 4;
-        let domain = *words.get(base)?;
-        let mw = *words.get(base + 2)?;
-        // 合理性钳制：核心功耗与整卡同上限（2000W），垃圾值视为无数据。
-        (domain == 0 && mw > 0 && mw <= 2_000_000).then(|| mw as f64 / 1000.0)
-    })
+        let (Some(&domain), Some(&mw)) = (words.get(base), words.get(base + 2)) else {
+            continue;
+        };
+        if mw == 0 || mw > 2_000_000 {
+            continue;
+        }
+        match domain {
+            0 => gpu = Some(mw as f64 / 1000.0),
+            1 => board = Some(mw as f64 / 1000.0),
+            _ => {}
+        }
+    }
+    (board, gpu)
+}
+
+/// ThermalSettings 解析：words[1]=count，每传感器 5 word
+/// (controller,min,max,current,target)；取 target=Gpu(1) 的当前温度。
+/// 无 Gpu target 时取第一个有效传感器（LHM 同口径近似）。
+pub fn thermal_settings_core_temp(words: &[u32]) -> Option<f64> {
+    let count = words.get(1).copied().unwrap_or(0).min(3) as usize;
+    let mut first = None;
+    for i in 0..count {
+        let base = 2 + i * 5;
+        let (Some(&current), Some(&target)) = (words.get(base + 3), words.get(base + 4)) else {
+            continue;
+        };
+        if !(1..250).contains(&current) {
+            continue;
+        }
+        if target == 1 {
+            return Some(current as f64);
+        }
+        first = first.or(Some(current as f64));
+    }
+    first
+}
+
+/// AllClockFrequencies 解析：words[0]=version,[1]=reserved，每域
+/// 2 word (isPresent 位0, frequency kHz)；域 Graphics=0/Memory=4。
+pub fn clock_domain_mhz(words: &[u32], domain: usize) -> Option<f64> {
+    let base = 2 + domain * 2;
+    let present = words.get(base)?;
+    let khz = *words.get(base + 1)?;
+    (present & 1 != 0 && khz > 0).then(|| khz as f64 / 1000.0)
+}
+
+/// DynamicPstatesInfoEx 解析：words[1]=flags，每域 2 word
+/// (isPresent, percentage)；域 Gpu=0。
+pub fn dynamic_pstate_util(words: &[u32], domain: usize) -> Option<f64> {
+    let base = 2 + domain * 2;
+    let present = words.get(base)?;
+    let pct = *words.get(base + 1)?;
+    (*present != 0 && pct <= 100).then_some(pct as f64)
+}
+
+/// GetUsages 解析（旧驱动回退）：每域 4 word (isPresent, percentage,
+/// reserved, reserved)；域 Gpu=0。
+pub fn usages_util(words: &[u32], domain: usize) -> Option<f64> {
+    let base = 2 + domain * 4;
+    let present = words.get(base)?;
+    let pct = *words.get(base + 1)?;
+    (*present != 0 && pct <= 100).then_some(pct as f64)
+}
+
+/// ClientFanCoolersGetStatus 解析：words[1]=count，其后 8 word
+/// reserved，每项 13 word (coolerId, currentRpm, minLevel, maxLevel,
+/// currentLevel, reserved[8])；返回前两个风扇 RPM（停转 0 保留，
+/// 与 NVML 口径一致由格式化层显示 "0"）。
+pub fn fan_coolers_rpm(words: &[u32]) -> (Option<f64>, Option<f64>) {
+    let count = words.get(1).copied().unwrap_or(0).min(32) as usize;
+    let rpm = |i: usize| {
+        if i >= count {
+            return None;
+        }
+        words
+            .get(10 + i * 13 + 1)
+            .copied()
+            .filter(|v| *v < 20_000)
+            .map(|v| v as f64)
+    };
+    (rpm(0), rpm(1))
+}
+
+/// MemoryInfoEx 解析：u64 数组 [version|pad, dedicated, available,
+/// system, shared, currentAvailable, ...]，单位字节（LHM 事实）。
+/// 返回 (已用 MiB, 空闲 MiB, 占用率%)，已用=总量-当前可用。
+pub fn memory_info_ex(words: &[u64]) -> Option<(f64, f64, f64)> {
+    let total = *words.get(1)?;
+    let free = *words.get(5)?;
+    if total == 0 || free > total {
+        return None;
+    }
+    let used = total - free;
+    Some((
+        bytes_to_mib(used),
+        bytes_to_mib(free),
+        (used as f64 / total as f64 * 100.0).clamp(0.0, 100.0),
+    ))
 }
 
 /// NVAPI 热传感器数组（Q8.8，/256 = °C）→ TGPU1MEM 口径，与 sidecar
@@ -561,10 +673,18 @@ pub fn pawn_function_allowed(function: &[u8]) -> bool {
     PAWN_FUNCTIONS.contains(&function)
 }
 
-/// DMI 主板型号是否为已验证通道语义的 X870 AORUS ELITE 系列
-/// （如 "X870 AORUS ELITE WIFI7"）。X870E 等相邻型号不算。
+/// DMI 主板型号是否像已验证通道语义的 X870(E) AORUS ELITE 系列。
+/// 仅供 --diag 报告参考，**不作门槛**：通道语义放行只看
+/// SuperIO 芯片 ID 确认为 IT8696E（对照版无门槛时实机正常；
+/// DMI 字符串与写死型号稍有出入——如 X870E 后缀——就会误杀
+/// CHIP/VRM/FAN）。匹配宽松：去非字母数字后子串判定。
 pub fn dmi_board_matches(product: &str) -> bool {
-    product.to_ascii_uppercase().contains("X870 AORUS ELITE")
+    let norm: String = product
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    norm.contains("X870AORUSELITE") || norm.contains("X870EAORUSELITE")
 }
 
 /// 硬盘温度读取路径（按盘缓存成功路径，30s 刷新时优先复用）。
@@ -621,7 +741,7 @@ pub struct Collector {
     disk_letters_attempt: Option<Instant>,
     /// 硬盘温度缓存（物理磁盘号 → 项），30s 刷新，perf 保持 2Hz。
     disk_temps: HashMap<u32, DiskTempCache>,
-    /// GPU 数据源（NVML+NVAPI，懒加载；加载失败/核心全失败退避重试）。
+    /// GPU 数据源（NVAPI，懒加载；加载失败/核心全失败退避重试）。
     gpu: Option<win::GpuSource>,
     gpu_attempt: Option<Instant>,
     gpu_retry_after: std::time::Duration,
@@ -633,9 +753,6 @@ pub struct Collector {
     board: Option<win::BoardSource>,
     board_attempt: Option<Instant>,
     board_retry_after: std::time::Duration,
-    /// DMI 主板型号门槛：None=未判定/读不到（保持现状套通道语义），
-    /// Some(false)=明确不是 X870 AORUS ELITE 系列（主板键缺失）。
-    board_dmi_ok: Option<bool>,
     /// 内存条温度数据源（SMBus SPD5118/TSOD，懒加载；失败 30s 后重试）。
     dimm: Option<win::DimmSource>,
     dimm_attempt: Option<Instant>,
@@ -749,7 +866,7 @@ impl Collector {
         push("FCPU", board_fmt(bpick(|r| r.cpu_fan_rpm)));
         push("FCHA1", board_fmt(bpick(|r| r.chassis_fan_rpm)));
 
-        // ---- GPU（NVML + NVAPI 电压/核心功耗；无 NVIDIA 卡时全 "0"）----
+        // ---- GPU（NVAPI 全量；无 NVIDIA 卡时全 "0"）----
         let gpu = self.gpu_reading();
         for (k, val) in gpu_values(gpu.as_ref()) {
             push(k, val);
@@ -826,15 +943,9 @@ impl Collector {
     }
 
     fn board_reading(&mut self) -> Option<BoardReading> {
-        // DMI 型号门槛：明确不是已验证型号则不套通道语义（键缺失）；
-        // DMI 读不到保持现状。数据源未加载前每轮判定，加载后不再
-        // 复查（避免运行中途键消失）。
-        if self.board.is_none() && self.board_dmi_ok.is_none() {
-            self.board_dmi_ok = win::board_model_matches();
-        }
-        if self.board_dmi_ok == Some(false) {
-            return None;
-        }
+        // 放行只看芯片 ID：BoardSource::load 探测确认 IT8696E
+        // 才建数据源，未知芯片不读。DMI 型号不作门槛（见
+        // dmi_board_matches 注释，审查阶段的硬门槛误杀过实机）。
         if self.board.is_none()
             && self
                 .board_attempt
@@ -1999,11 +2110,9 @@ mod win {
         out
     }
 
-    /// DMI 主板型号门槛：读注册表 BIOS 键的 BaseBoardProduct
-    /// （固件 DMI 数据的系统镜像）。Some(true)=X870 AORUS ELITE
-    /// 系列（套已验证通道语义）；Some(false)=明确是别的型号；
-    /// None=读不到（上层保持现状）。
-    pub fn board_model_matches() -> Option<bool> {
+    /// DMI 主板型号字符串：读注册表 BIOS 键的 BaseBoardProduct
+    /// （固件 DMI 数据的系统镜像）。仅 --diag 报告用，不作门槛。
+    pub fn board_model_string() -> Option<String> {
         #[link(name = "advapi32")]
         extern "system" {
             fn RegOpenKeyExW(
@@ -2050,11 +2159,88 @@ mod win {
             }
             let units = ((len as usize) / 2).min(buf.len());
             let product = wide_to_string(&buf[..units]);
-            if product.is_empty() {
-                return None;
-            }
-            Some(super::dmi_board_matches(&product))
+            (!product.is_empty()).then_some(product)
         }
+    }
+
+    /// --diag 主板段：DMI 字符串、宽松匹配参考、芯片探测与读数。
+    pub fn diag_board() -> String {
+        let mut out = String::new();
+        out.push_str(&format!("admin={}\n", is_admin()));
+        match board_model_string() {
+            Some(product) => out.push_str(&format!(
+                "dmi_baseboard_product={product:?} loose_match={} (info only, not a gate)\n",
+                super::dmi_board_matches(&product)
+            )),
+            None => out.push_str("dmi_baseboard_product=<unreadable> (info only)\n"),
+        }
+        let (source, non_target) = BoardSource::load();
+        match source {
+            Some(mut board) => {
+                out.push_str("superio=IT8696E detected\n");
+                match board.read() {
+                    Some(r) => out.push_str(&format!(
+                        "vcore={:?} chip={:?} vrm={:?} cpu_fan={:?} chassis_fan={:?}\n",
+                        r.vcore_v, r.chip_c, r.vrm_c, r.cpu_fan_rpm, r.chassis_fan_rpm
+                    )),
+                    None => out.push_str("read=None (mutex/vendor check failed)\n"),
+                }
+            }
+            None => out.push_str(&format!(
+                "superio=not loaded non_target_chip={non_target}\n"
+            )),
+        }
+        out
+    }
+
+    /// --diag GPU 段：各 NVAPI 接口返回码与原始值 + NVML 功耗/PCIe。
+    pub fn diag_gpu() -> String {
+        let Some(api) = NvApi::load() else {
+            return "nvapi=load failed\n".into();
+        };
+        let mut out = format!(
+            "name={:?} bus={} thermal_mask={:#x} clock_version={}\n",
+            api.name, api.bus, api.thermal_mask, api.clock_version
+        );
+        let mut raw = |label: &str, f: Option<ApiFn>, size: usize, version: u32, n: usize| match f {
+            None => out.push_str(&format!("{label}: fn=null\n")),
+            Some(f) => {
+                let mut words = vec![0u32; n];
+                words[0] = super::nvapi_version(size, version);
+                let rc = unsafe { f(api.handle, words.as_mut_ptr()) };
+                out.push_str(&format!("{label}: rc={rc} words={words:?}\n"));
+            }
+        };
+        raw("power_topology(72Bv1)", api.power_topology, 72, 1, 18);
+        raw("volt_rails(76Bv1)", api.volt_rails, 76, 1, 19);
+        raw("dynamic_pstates(72Bv1)", api.dynamic_pstates, 72, 1, 18);
+        raw("usages(136Bv1)", api.usages, 136, 1, 34);
+        if api.clock_version > 0 {
+            raw(
+                "clock_frequencies(264B)",
+                api.clock_frequencies,
+                264,
+                api.clock_version,
+                66,
+            );
+        }
+        let r = api.read();
+        out.push_str(&format!(
+            "reading temp={:?} mem_temp={:?} power_w={:?} core_power_w={:?} voltage={:?} util={:?} clock={:?} mem_clock={:?} fan1={:?} fan2={:?} vram_used={:?}\n",
+            r.temp_c, r.mem_temp_c, r.power_w, r.core_power_w, r.voltage_v,
+            r.util_pct, r.clock_mhz, r.mem_clock_mhz, r.fan1_rpm, r.fan2_rpm,
+            r.vram_used_mib
+        ));
+        match Nvml::load(api.bus) {
+            Some(nvml) => out.push_str(&format!(
+                "nvml power_w={:?} pcie_rx_kbs={:?} pcie_tx_kbs={:?}\n",
+                nvml.power_w(),
+                nvml.pcie_kbs(0),
+                nvml.pcie_kbs(1)
+            )),
+            None => out.push_str("nvml=load failed\n"),
+        }
+        out
     }
 
     pub fn is_admin() -> bool {
@@ -2714,13 +2900,15 @@ mod win {
         None
     }
 
-    // ---- GPU：NVML + NVAPI 动态加载（第 2 阶段）----
+    // ---- GPU：NVAPI + NVML 动态加载 ----
     //
-    // 不用 nvml-wrapper crate：只需约 15 个函数，手写 FFI 与本文件现有
-    // extern 风格一致、零新依赖零体积；动态加载方式参考 Argus
-    // （LoadLibraryExW 限定 System32，防 DLL 劫持）。NVAPI 电压/功耗
-    // 拓扑结构布局参考 LACT 与 LHM 的接口事实，不复制代码。
-    // 只读：绝不调用任何 Set* 入口。模块句柄故意不卸载（进程生命周期）。
+    // 温度/显存温度/频率/负载/电压/风扇/显存/核心功耗走 nvapi64.dll
+    // （私有驻留 ~0.2MB，接口/结构体事实参考 LHM NvApi.cs 与
+    // NvidiaGpu.cs，不复制代码）；整卡功耗与 PCIe 吞吐走 nvml.dll
+    // （NVAPI Board 域口径实测偏低、PCIe 无源，2026-12-23 退回
+    // NVML，接受其 ~19.7MB 私有驻留）。
+    // 动态加载 LoadLibraryExW 限定 System32 防 DLL 劫持；只读，
+    // 绝不调用任何 Set* 入口；模块句柄故意不卸载（进程生命周期）。
 
     use super::GpuReading;
     use std::ffi::c_void;
@@ -2731,8 +2919,7 @@ mod win {
     };
 
     type Dev = *mut c_void;
-    type Ret = i32;
-    const NVML_OK: Ret = 0;
+    type ApiFn = unsafe extern "C" fn(Dev, *mut u32) -> i32;
 
     unsafe fn export<F: Copy>(module: HMODULE, name: PCSTR) -> Option<F> {
         let f = unsafe { GetProcAddress(module, name) }?;
@@ -2744,173 +2931,9 @@ mod win {
         unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()
     }
 
-    #[repr(C)]
-    #[derive(Default)]
-    struct NvmlPciInfo {
-        bus_id_legacy: [u8; 16],
-        domain: u32,
-        bus: u32,
-        device: u32,
-        pci_device_id: u32,
-        pci_sub_system_id: u32,
-        bus_id: [u8; 32],
-    }
-    #[repr(C)]
-    #[derive(Default)]
-    struct NvmlUtilization {
-        gpu: u32,
-        memory: u32,
-    }
-    #[repr(C)]
-    #[derive(Default)]
-    struct NvmlMemory {
-        total: u64,
-        free: u64,
-        used: u64,
-    }
-    /// nvmlFieldValue_t（value 为 8 字节 union）。
-    #[repr(C)]
-    #[derive(Default)]
-    struct NvmlField {
-        id: u32,
-        scope: u32,
-        timestamp: i64,
-        latency: i64,
-        kind: i32,
-        status: i32,
-        value: u64,
-    }
-    impl NvmlField {
-        fn number(&self) -> Option<f64> {
-            if self.status != NVML_OK {
-                return None;
-            }
-            let v = match self.kind {
-                0 => f64::from_bits(self.value),
-                1 | 2 => self.value as u32 as f64,
-                3 => self.value as f64,
-                4 => self.value as i64 as f64,
-                5 => self.value as i32 as f64,
-                6 => self.value as u16 as f64,
-                _ => return None,
-            };
-            v.is_finite().then_some(v)
-        }
-    }
-    /// nvmlFanSpeedInfo_v1_t（驱动 565+）。
-    #[repr(C)]
-    struct NvmlFanSpeedInfo {
-        version: u32,
-        fan: u32,
-        speed: u32,
-    }
-
-    type Q1 = unsafe extern "C" fn(Dev, *mut u32) -> Ret;
-    type Q2 = unsafe extern "C" fn(Dev, u32, *mut u32) -> Ret;
-
-    struct Nvml {
-        device: Dev,
-        bus: u32,
-        name: String,
-        temperature: Option<Q2>,
-        clock_info: Option<Q2>,
-        power_usage: Option<Q1>,
-        utilization: Option<unsafe extern "C" fn(Dev, *mut NvmlUtilization) -> Ret>,
-        memory_info: Option<unsafe extern "C" fn(Dev, *mut NvmlMemory) -> Ret>,
-        pcie_throughput: Option<Q2>,
-        field_values: Option<unsafe extern "C" fn(Dev, i32, *mut NvmlField) -> Ret>,
-        fan_speed_rpm: Option<unsafe extern "C" fn(Dev, *mut NvmlFanSpeedInfo) -> Ret>,
-        num_fans: Option<Q1>,
-    }
-
-    impl Nvml {
-        fn load() -> Option<Self> {
-            let module = load_system32(w!("nvml.dll"))?;
-            unsafe {
-                let init: unsafe extern "C" fn() -> Ret = export(module, s!("nvmlInit_v2"))?;
-                if init() != NVML_OK {
-                    return None;
-                }
-                let count: unsafe extern "C" fn(*mut u32) -> Ret =
-                    export(module, s!("nvmlDeviceGetCount_v2"))?;
-                let by_index: unsafe extern "C" fn(u32, *mut Dev) -> Ret =
-                    export(module, s!("nvmlDeviceGetHandleByIndex_v2"))?;
-                let pci_info: unsafe extern "C" fn(Dev, *mut NvmlPciInfo) -> Ret =
-                    export(module, s!("nvmlDeviceGetPciInfo_v3"))?;
-                let get_name: Option<unsafe extern "C" fn(Dev, *mut u8, u32) -> Ret> =
-                    export(module, s!("nvmlDeviceGetName"));
-                let mut n = 0u32;
-                if count(&mut n) != NVML_OK || n == 0 || n > 64 {
-                    return None;
-                }
-                // 主卡口径：sidecar 优先 NVIDIA 独显；NVML 只枚举 NVIDIA，
-                // 取第一块（与 LHM 枚举首个 NVIDIA 前缀一致的近似）。
-                let mut device: Dev = std::ptr::null_mut();
-                if by_index(0, &mut device) != NVML_OK || device.is_null() {
-                    return None;
-                }
-                let mut pci = NvmlPciInfo::default();
-                let bus = if pci_info(device, &mut pci) == NVML_OK {
-                    pci.bus
-                } else {
-                    u32::MAX
-                };
-                let mut name = String::new();
-                if let Some(get_name) = get_name {
-                    let mut buf = [0u8; 96];
-                    if get_name(device, buf.as_mut_ptr(), buf.len() as u32) == NVML_OK {
-                        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                        name = String::from_utf8_lossy(&buf[..end]).trim().to_string();
-                    }
-                }
-                Some(Self {
-                    device,
-                    bus,
-                    name,
-                    temperature: export(module, s!("nvmlDeviceGetTemperature")),
-                    clock_info: export(module, s!("nvmlDeviceGetClockInfo")),
-                    power_usage: export(module, s!("nvmlDeviceGetPowerUsage")),
-                    utilization: export(module, s!("nvmlDeviceGetUtilizationRates")),
-                    memory_info: export(module, s!("nvmlDeviceGetMemoryInfo")),
-                    pcie_throughput: export(module, s!("nvmlDeviceGetPcieThroughput")),
-                    field_values: export(module, s!("nvmlDeviceGetFieldValues")),
-                    fan_speed_rpm: export(module, s!("nvmlDeviceGetFanSpeedRPM")),
-                    num_fans: export(module, s!("nvmlDeviceGetNumFans")),
-                })
-            }
-        }
-
-        fn q1(&self, f: Option<Q1>) -> Option<u32> {
-            let f = f?;
-            let mut v = 0u32;
-            (unsafe { f(self.device, &mut v) } == NVML_OK).then_some(v)
-        }
-        fn q2(&self, f: Option<Q2>, arg: u32) -> Option<u32> {
-            let f = f?;
-            let mut v = 0u32;
-            (unsafe { f(self.device, arg, &mut v) } == NVML_OK).then_some(v)
-        }
-
-        fn fan_rpm(&self, fan: u32) -> Option<f64> {
-            let f = self.fan_speed_rpm?;
-            let mut info = NvmlFanSpeedInfo {
-                // NVML 结构体版本：(1<<24)|size
-                version: (1 << 24) | std::mem::size_of::<NvmlFanSpeedInfo>() as u32,
-                fan,
-                speed: 0,
-            };
-            (unsafe { f(self.device, &mut info) } == NVML_OK && info.speed < 20_000)
-                .then_some(info.speed as f64)
-        }
-    }
-
     /// ThermalGetSensors 调用：结构 168B（Version/Mask/Reserved[8]/
     /// Temperatures[32]，Q8.8），version=(2<<16)|168。成功返回温度数组。
-    fn thermal_call(
-        f: unsafe extern "C" fn(Dev, *mut u32) -> i32,
-        handle: Dev,
-        mask: u32,
-    ) -> Option<[i32; 32]> {
+    fn thermal_call(f: ApiFn, handle: Dev, mask: u32) -> Option<[i32; 32]> {
         let mut words = [0u32; 42];
         words[0] = super::nvapi_version(168, 2);
         words[1] = mask;
@@ -2924,23 +2947,29 @@ mod win {
         Some(temps)
     }
 
-    /// NVAPI：电压（ClientVoltRailsGetStatus 0x465F9BCF）、核心功耗
-    /// （ClientPowerTopologyGetStatus 0x0EDCF624）与热传感器数组
-    /// （ThermalGetSensors 0x65FE3AAD，显存温度主路径——NVML field 82
-    /// 在消费级 Blackwell 上不报，LHM 亦走此接口）。加载/调用失败只让
-    /// 对应键缺失，不影响 NVML 键。
     struct NvApi {
         handle: Dev,
         name: String,
-        volt_rails: Option<unsafe extern "C" fn(Dev, *mut u32) -> i32>,
-        power_topology: Option<unsafe extern "C" fn(Dev, *mut u32) -> i32>,
-        thermal_sensors: Option<unsafe extern "C" fn(Dev, *mut u32) -> i32>,
+        /// PCI bus（D3DKMT 适配器匹配用；读不到为 u32::MAX）。
+        bus: u32,
+        volt_rails: Option<ApiFn>,
+        power_topology: Option<ApiFn>,
+        thermal_sensors: Option<ApiFn>,
+        thermal_settings: Option<ApiFn>,
+        clock_frequencies: Option<ApiFn>,
+        /// GetAllClockFrequencies 可用结构体版本（加载时 1..=3 探测）。
+        clock_version: u32,
+        dynamic_pstates: Option<ApiFn>,
+        usages: Option<ApiFn>,
+        fan_coolers: Option<ApiFn>,
+        tach_reading: Option<unsafe extern "C" fn(Dev, *mut i32) -> i32>,
+        memory_info_ex: Option<unsafe extern "C" fn(Dev, *mut u64) -> i32>,
         /// 热传感器掩码（加载时逐位探测的最大可用掩码，LHM 同法）。
         thermal_mask: u32,
     }
 
     impl NvApi {
-        fn load(want_bus: u32, name: String) -> Option<Self> {
+        fn load() -> Option<Self> {
             let module = load_system32(w!("nvapi64.dll"))?;
             unsafe {
                 let query: unsafe extern "C" fn(u32) -> *mut c_void =
@@ -2949,34 +2978,40 @@ mod win {
                     let p = query(id);
                     (!p.is_null()).then_some(p)
                 };
+                let api = |id: u32| -> Option<ApiFn> { get(id).map(|p| std::mem::transmute(p)) };
                 let init: unsafe extern "C" fn() -> i32 = std::mem::transmute(get(0x0150_E828)?);
                 if init() != 0 {
                     return None;
                 }
                 let enum_gpus: unsafe extern "C" fn(*mut Dev, *mut i32) -> i32 =
                     std::mem::transmute(get(0xE5AC_921F)?);
-                let get_bus_id: Option<unsafe extern "C" fn(Dev, *mut u32) -> i32> =
-                    get(0x1BE0_B8E5).map(|p| std::mem::transmute(p));
                 let mut handles = [std::ptr::null_mut::<c_void>(); 64];
                 let mut count: i32 = 0;
                 if enum_gpus(handles.as_mut_ptr(), &mut count) != 0 || count <= 0 {
                     return None;
                 }
-                let handles = &handles[..(count as usize).min(64)];
-                // 按 PCI bus 与 NVML 主卡匹配；匹配不到取第一块。
-                let handle = handles
+                // 主卡口径：枚举第一块 NVIDIA（与旧 NVML index 0 一致）。
+                let handle = handles[..(count as usize).min(64)]
                     .iter()
                     .copied()
-                    .find(|&h| {
-                        !h.is_null()
-                            && get_bus_id.is_some_and(|f| {
-                                let mut bus = u32::MAX;
-                                f(h, &mut bus) == 0 && bus == want_bus
-                            })
+                    .find(|h| !h.is_null())?;
+                let bus = api(0x1BE0_B8E5)
+                    .and_then(|f| {
+                        let mut bus = u32::MAX;
+                        (f(handle, &mut bus) == 0).then_some(bus)
                     })
-                    .or_else(|| handles.iter().copied().find(|h| !h.is_null()))?;
-                let thermal_sensors: Option<unsafe extern "C" fn(Dev, *mut u32) -> i32> =
-                    get(0x65FE_3AAD).map(|p| std::mem::transmute(p));
+                    .unwrap_or(u32::MAX);
+                let mut name = String::new();
+                if let Some(get_name) = get(0xCEEE_8E9F) {
+                    let get_name: unsafe extern "C" fn(Dev, *mut u8) -> i32 =
+                        std::mem::transmute(get_name);
+                    let mut buf = [0u8; 64];
+                    if get_name(handle, buf.as_mut_ptr()) == 0 {
+                        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                        name = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+                    }
+                }
+                let thermal_sensors = api(0x65FE_3AAD);
                 // 逐位探测最大可用掩码：单 bit 成功则继续，失败后掩码
                 // 为已成功 bit 的全集（mask-1），与 LHM 探测法一致。
                 let mut thermal_mask = 0u32;
@@ -2991,156 +3026,274 @@ mod win {
                         }
                     }
                 }
+                let clock_frequencies = api(0xDCB6_16C3);
+                // 时钟结构体版本 1..=3 逐个试（LHM 同法），首个成功
+                // 且有 Graphics 域读数的版本固定下来。
+                let mut clock_version = 0u32;
+                if let Some(f) = clock_frequencies {
+                    for version in 1..=3u32 {
+                        let mut words = [0u32; 66];
+                        words[0] = super::nvapi_version(264, version);
+                        if f(handle, words.as_mut_ptr()) == 0
+                            && super::clock_domain_mhz(&words, 0).is_some()
+                        {
+                            clock_version = version;
+                            break;
+                        }
+                    }
+                }
                 Some(Self {
                     handle,
                     name,
-                    volt_rails: get(0x465F_9BCF).map(|p| std::mem::transmute(p)),
-                    power_topology: get(0x0EDC_F624).map(|p| std::mem::transmute(p)),
+                    bus,
+                    volt_rails: api(0x465F_9BCF),
+                    power_topology: api(0xEDCF_624E), // LHM 字面量 0x0EDCF624E，末位 E 不能丢
                     thermal_sensors,
+                    thermal_settings: api(0xE364_0A56),
+                    clock_frequencies,
+                    clock_version,
+                    dynamic_pstates: api(0x60DE_D2ED),
+                    usages: api(0x189A_1FDF),
+                    fan_coolers: api(0x35AE_D5E8),
+                    tach_reading: get(0x5F60_8315).map(|p| std::mem::transmute(p)),
+                    memory_info_ex: get(0xC059_9498).map(|p| std::mem::transmute(p)),
                     thermal_mask,
                 })
             }
         }
 
-        fn mem_temp_c(&self) -> Option<f64> {
+        /// 通用结构体调用：words[0] 写 version，成功返回整表。
+        fn call<const N: usize>(
+            &self,
+            f: Option<ApiFn>,
+            size: usize,
+            version: u32,
+        ) -> Option<[u32; N]> {
+            let f = f?;
+            let mut words = [0u32; N];
+            words[0] = super::nvapi_version(size, version);
+            (unsafe { f(self.handle, words.as_mut_ptr()) } == 0).then_some(words)
+        }
+
+        fn thermal_temps(&self) -> Option<[i32; 32]> {
             let f = self.thermal_sensors?;
             if self.thermal_mask == 0 {
                 return None;
             }
-            let temps = thermal_call(f, self.handle, self.thermal_mask)?;
-            super::thermal_sensors_mem_temp(&self.name, &temps)
+            thermal_call(f, self.handle, self.thermal_mask)
         }
 
-        fn voltage_v(&self) -> Option<f64> {
-            let f = self.volt_rails?;
-            // 76 字节结构体，version=(1<<16)|76，µV 在 word[10]/[11]。
-            let mut words = [0u32; 19];
-            words[0] = super::nvapi_version(76, 1);
-            (unsafe { f(self.handle, words.as_mut_ptr()) } == 0)
-                .then(|| super::volt_rails_volts(words[10], words[11]))
-                .flatten()
+        fn read(&self) -> GpuReading {
+            let mut r = GpuReading {
+                name: self.name.clone(),
+                ..Default::default()
+            };
+            // 温度：ThermalSettings（68B v2，target=All(15) 需第二参，
+            // 走专用签名）；Blackwell 该接口可能回 0，回退热传感器[1]
+            // （LHM 同处理）。
+            if let Some(f) = self.thermal_settings {
+                let f: unsafe extern "C" fn(Dev, i32, *mut u32) -> i32 =
+                    unsafe { std::mem::transmute(f) };
+                let mut words = [0u32; 17];
+                words[0] = super::nvapi_version(68, 2);
+                words[1] = 3;
+                if unsafe { f(self.handle, 15, words.as_mut_ptr()) } == 0 {
+                    r.temp_c = super::thermal_settings_core_temp(&words);
+                }
+            }
+            let temps = self.thermal_temps();
+            if r.temp_c.is_none() {
+                if let Some(t) = &temps {
+                    r.temp_c = t
+                        .get(1)
+                        .map(|v| *v as f64 / 256.0)
+                        .filter(|v| (1.0..250.0).contains(v));
+                }
+            }
+            if let Some(t) = &temps {
+                r.mem_temp_c = super::thermal_sensors_mem_temp(&self.name, t);
+            }
+            // 频率：Graphics=0 / Memory=4 域，kHz→MHz；合理性钳制
+            // 核心 ≤10GHz、显存 ≤40GHz，垃圾值弃。
+            if self.clock_version > 0 {
+                if let Some(words) =
+                    self.call::<66>(self.clock_frequencies, 264, self.clock_version)
+                {
+                    r.clock_mhz = super::clock_domain_mhz(&words, 0).filter(|v| *v <= 10_000.0);
+                    r.mem_clock_mhz = super::clock_domain_mhz(&words, 4).filter(|v| *v <= 40_000.0);
+                }
+            }
+            // 负载：DynamicPstatesInfoEx（72B v1）Gpu 域，回退
+            // GetUsages（136B v1）。
+            r.util_pct = self
+                .call::<18>(self.dynamic_pstates, 72, 1)
+                .and_then(|w| super::dynamic_pstate_util(&w, 0))
+                .or_else(|| {
+                    self.call::<34>(self.usages, 136, 1)
+                        .and_then(|w| super::usages_util(&w, 0))
+                });
+            // 核心功耗：PowerTopology（72B v1）Gpu 域；Board 域只
+            // 暂存 power_w 作 NVML 缺失回退（GpuSource 优先 NVML）。
+            if let Some(words) = self.call::<18>(self.power_topology, 72, 1) {
+                let (board, gpu) = super::power_topology_watts(&words);
+                r.core_power_w = gpu;
+                r.power_w = board.or(gpu);
+            }
+            // 电压：VoltRails 76B v1，µV 在 word[10]/[11]。
+            if let Some(words) = self.call::<19>(self.volt_rails, 76, 1) {
+                r.voltage_v = super::volt_rails_volts(words[10], words[11]);
+            }
+            // 风扇：FanCoolersStatus（1704B v1）前两项 RPM；无此
+            // 接口/计数 0 时回退 TachReading 单风扇。
+            if let Some(words) = self.call::<426>(self.fan_coolers, 1704, 1) {
+                let (fan1, fan2) = super::fan_coolers_rpm(&words);
+                r.fan1_rpm = fan1;
+                r.fan2_rpm = fan2;
+            }
+            if r.fan1_rpm.is_none() {
+                if let Some(f) = self.tach_reading {
+                    let mut rpm = 0i32;
+                    if unsafe { f(self.handle, &mut rpm) } == 0 && (0..20_000).contains(&rpm) {
+                        r.fan1_rpm = Some(rpm as f64);
+                    }
+                }
+            }
+            // 显存：MemoryInfoEx（80B v1，字节）。
+            if let Some(f) = self.memory_info_ex {
+                let mut words = [0u64; 10];
+                words[0] = super::nvapi_version(80, 1) as u64;
+                if unsafe { f(self.handle, words.as_mut_ptr()) } == 0 {
+                    if let Some((used, free, pct)) = super::memory_info_ex(&words) {
+                        r.vram_used_mib = Some(used);
+                        r.vram_free_mib = Some(free);
+                        r.vram_pct = Some(pct);
+                    }
+                }
+            }
+            r
+        }
+    }
+
+    /// NVML 最小绑定：只取整卡功耗与 PCIe 吞吐（其余键 NVAPI）。
+    /// 按 PCI bus 与 NVAPI 主卡匹配，匹配不到取 index 0。
+    struct Nvml {
+        device: Dev,
+        power_usage: Option<unsafe extern "C" fn(Dev, *mut u32) -> i32>,
+        pcie_throughput: Option<unsafe extern "C" fn(Dev, u32, *mut u32) -> i32>,
+    }
+
+    impl Nvml {
+        fn load(want_bus: u32) -> Option<Self> {
+            #[repr(C)]
+            #[derive(Default)]
+            struct PciInfo {
+                bus_id_legacy: [u8; 16],
+                domain: u32,
+                bus: u32,
+                device: u32,
+                pci_device_id: u32,
+                pci_sub_system_id: u32,
+                bus_id: [u8; 32],
+            }
+            let module = load_system32(w!("nvml.dll"))?;
+            unsafe {
+                let init: unsafe extern "C" fn() -> i32 = export(module, s!("nvmlInit_v2"))?;
+                if init() != 0 {
+                    return None;
+                }
+                let count: unsafe extern "C" fn(*mut u32) -> i32 =
+                    export(module, s!("nvmlDeviceGetCount_v2"))?;
+                let by_index: unsafe extern "C" fn(u32, *mut Dev) -> i32 =
+                    export(module, s!("nvmlDeviceGetHandleByIndex_v2"))?;
+                let pci_info: Option<unsafe extern "C" fn(Dev, *mut PciInfo) -> i32> =
+                    export(module, s!("nvmlDeviceGetPciInfo_v3"));
+                let mut n = 0u32;
+                if count(&mut n) != 0 || n == 0 || n > 64 {
+                    return None;
+                }
+                let mut chosen: Dev = std::ptr::null_mut();
+                for i in 0..n {
+                    let mut device: Dev = std::ptr::null_mut();
+                    if by_index(i, &mut device) != 0 || device.is_null() {
+                        continue;
+                    }
+                    if chosen.is_null() {
+                        chosen = device;
+                    }
+                    if want_bus != u32::MAX {
+                        if let Some(f) = pci_info {
+                            let mut pci = PciInfo::default();
+                            if f(device, &mut pci) == 0 && pci.bus == want_bus {
+                                chosen = device;
+                                break;
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if chosen.is_null() {
+                    return None;
+                }
+                Some(Self {
+                    device: chosen,
+                    power_usage: export(module, s!("nvmlDeviceGetPowerUsage")),
+                    pcie_throughput: export(module, s!("nvmlDeviceGetPcieThroughput")),
+                })
+            }
         }
 
-        fn core_power_w(&self) -> Option<f64> {
-            let f = self.power_topology?;
-            // version+count+4 项×4 word = 72 字节。
-            let mut words = [0u32; 18];
-            words[0] = super::nvapi_version(72, 1);
-            (unsafe { f(self.handle, words.as_mut_ptr()) } == 0)
-                .then(|| super::power_topology_gpu_watts(&words))
-                .flatten()
+        /// 整卡功耗 W（mW→W，合理性钳制 ≤2000W）。
+        fn power_w(&self) -> Option<f64> {
+            let f = self.power_usage?;
+            let mut mw = 0u32;
+            (unsafe { f(self.device, &mut mw) } == 0 && mw <= 2_000_000).then(|| mw as f64 / 1000.0)
+        }
+
+        /// PCIe 收(0)/发(1) KB/s（每次调用驱动内约 20ms 观察窗，
+        /// 500ms 轮询可接受）。
+        fn pcie_kbs(&self, counter: u32) -> Option<f64> {
+            let f = self.pcie_throughput?;
+            let mut v = 0u32;
+            (unsafe { f(self.device, counter, &mut v) } == 0).then_some(v as f64)
         }
     }
 
     pub struct GpuSource {
-        nvml: Nvml,
-        nvapi: Option<NvApi>,
-        /// NVAPI 加载/热掩码探测失败时刻（30s 限频重试）。
-        nvapi_attempt: Option<Instant>,
+        nvapi: NvApi,
+        nvml: Option<Nvml>,
+        /// NVML 加载失败时刻（30s 限频重试，不影响其余 GPU 键）。
+        nvml_attempt: Option<Instant>,
     }
 
     impl GpuSource {
         pub fn load() -> Option<Self> {
-            let nvml = Nvml::load()?;
-            let nvapi = NvApi::load(nvml.bus, nvml.name.clone());
+            let nvapi = NvApi::load()?;
+            let nvml = Nvml::load(nvapi.bus);
             Some(Self {
-                nvml,
                 nvapi,
-                nvapi_attempt: Some(Instant::now()),
+                nvml,
+                nvml_attempt: Some(Instant::now()),
             })
         }
 
-        /// NVAPI 缺失或热传感器掩码为 0 时限频（30s）重试加载/
-        /// 重探掩码，不每轮重载；重载失败保留旧 NVAPI（电压/核心
-        /// 功耗可能仍可用）。
-        fn ensure_nvapi(&mut self) {
-            let need = match &self.nvapi {
-                None => true,
-                Some(api) => api.thermal_mask == 0,
-            };
-            if !need
-                || self
-                    .nvapi_attempt
-                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30))
-            {
-                return;
-            }
-            self.nvapi_attempt = Some(Instant::now());
-            if let Some(api) = NvApi::load(self.nvml.bus, self.nvml.name.clone()) {
-                self.nvapi = Some(api);
-            }
-        }
-
         pub fn read(&mut self) -> Option<GpuReading> {
-            self.ensure_nvapi();
-            let n = &self.nvml;
-            let mut r = GpuReading {
-                name: n.name.clone(),
-                ..Default::default()
-            };
-            // NVML_TEMPERATURE_GPU=0；时钟 GRAPHICS=0 / MEM=2。
-            r.temp_c = n
-                .q2(n.temperature, 0)
-                .filter(|t| (1..250).contains(t))
-                .map(|t| t as f64);
-            // 时钟合理性钳制：核心 ≤10GHz、显存 ≤40GHz，垃圾值弃。
-            r.clock_mhz = n
-                .q2(n.clock_info, 0)
-                .filter(|v| *v <= 10_000)
-                .map(|v| v as f64);
-            r.mem_clock_mhz = n
-                .q2(n.clock_info, 2)
-                .filter(|v| *v <= 40_000)
-                .map(|v| v as f64);
-            r.power_w = n
-                .q1(n.power_usage)
-                .filter(|mw| *mw <= 2_000_000)
-                .map(|mw| mw as f64 / 1000.0);
-            if let Some(f) = n.utilization {
-                let mut u = NvmlUtilization::default();
-                if unsafe { f(n.device, &mut u) } == NVML_OK && u.gpu <= 100 {
-                    r.util_pct = Some(u.gpu as f64);
+            let mut r = self.nvapi.read();
+            if self.nvml.is_none()
+                && self
+                    .nvml_attempt
+                    .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(30))
+            {
+                self.nvml_attempt = Some(Instant::now());
+                self.nvml = Nvml::load(self.nvapi.bus);
+            }
+            if let Some(nvml) = &self.nvml {
+                // 整卡功耗/PCIe 以 NVML 为准覆盖 NVAPI 回退值。
+                if let Some(w) = nvml.power_w() {
+                    r.power_w = Some(w);
                 }
-            }
-            if let Some(f) = n.memory_info {
-                let mut m = NvmlMemory::default();
-                if unsafe { f(n.device, &mut m) } == NVML_OK && m.total > 0 {
-                    r.vram_used_mib = Some(super::bytes_to_mib(m.used));
-                    r.vram_free_mib = Some(super::bytes_to_mib(m.free));
-                    r.vram_pct = Some((m.used as f64 / m.total as f64 * 100.0).clamp(0.0, 100.0));
-                }
-            }
-            // 显存温度：NVAPI 热传感器为主路径（见 NvApi），NVML
-            // field 82（NVML_FI_DEV_MEMORY_TEMP）为回退。
-            if let Some(api) = &self.nvapi {
-                r.mem_temp_c = api.mem_temp_c();
-            }
-            if r.mem_temp_c.is_none() {
-                if let Some(f) = n.field_values {
-                    let mut field = NvmlField {
-                        id: 82,
-                        status: -1,
-                        ..Default::default()
-                    };
-                    if unsafe { f(n.device, 1, &mut field) } == NVML_OK {
-                        r.mem_temp_c = field.number().filter(|t| (1.0..250.0).contains(t));
-                    }
-                }
-            }
-            // PCIe 收发 KB/s（NVML_PcieUtilCounter Rx=0/Tx=1；每次调用
-            // 驱动内部约 20ms 观察窗，500ms 轮询可接受）。
-            r.pcie_rx_kbs = n.q2(n.pcie_throughput, 0).map(|v| v as f64);
-            r.pcie_tx_kbs = n.q2(n.pcie_throughput, 1).map(|v| v as f64);
-            let fans = n.q1(n.num_fans).unwrap_or(0).min(4);
-            if fans >= 1 {
-                r.fan1_rpm = n.fan_rpm(0);
-            }
-            if fans >= 2 {
-                r.fan2_rpm = n.fan_rpm(1);
-            }
-            if let Some(api) = &self.nvapi {
-                r.voltage_v = api.voltage_v();
-                r.core_power_w = api.core_power_w().filter(|w| *w > 0.0 && *w <= 2000.0);
+                r.pcie_rx_kbs = nvml.pcie_kbs(0);
+                r.pcie_tx_kbs = nvml.pcie_kbs(1);
             }
             // 核心项全失败视为 GPU 丢失，上层丢弃数据源下轮重枚举。
             (r.temp_c.is_some() || r.power_w.is_some() || r.util_pct.is_some()).then_some(r)
@@ -3336,8 +3489,14 @@ mod win {
     ) -> (Option<f64>, Option<super::DiskTempPath>) {
         (None, None)
     }
-    pub fn board_model_matches() -> Option<bool> {
+    pub fn board_model_string() -> Option<String> {
         None
+    }
+    pub fn diag_board() -> String {
+        "board: windows only\n".into()
+    }
+    pub fn diag_gpu() -> String {
+        "gpu: windows only\n".into()
     }
     pub fn is_admin() -> bool {
         false
@@ -3696,11 +3855,44 @@ mod tests {
         assert_eq!(volt_rails_volts(9_999_999, 0), None);
         // version, count=2, [Gpu,0,13040,0], [Board,0,42360,0]
         let words = [0, 2, 0, 0, 13_040, 0, 1, 0, 42_360, 0];
-        assert_eq!(power_topology_gpu_watts(&words), Some(13.04));
-        // 核心功耗垃圾值（>2000W）钳制为无数据
-        assert_eq!(power_topology_gpu_watts(&[0, 1, 0, 0, 9_999_999, 0]), None);
-        assert_eq!(power_topology_gpu_watts(&[0, 0]), None);
-        assert_eq!(power_topology_gpu_watts(&[]), None);
+        assert_eq!(power_topology_watts(&words), (Some(42.36), Some(13.04)));
+        // 功耗垃圾值（>2000W）钳制为无数据
+        assert_eq!(
+            power_topology_watts(&[0, 1, 0, 0, 9_999_999, 0]),
+            (None, None)
+        );
+        assert_eq!(power_topology_watts(&[0, 0]), (None, None));
+        assert_eq!(power_topology_watts(&[]), (None, None));
+        // ThermalSettings: count=2, [..,55,Memory=2],[..,47,Gpu=1]
+        let thermal = [0, 2, 1, 0, 100, 55, 2, 1, 0, 100, 47, 1];
+        assert_eq!(thermal_settings_core_temp(&thermal), Some(47.0));
+        assert_eq!(thermal_settings_core_temp(&[0, 1, 1, 0, 100, 0, 1]), None);
+        // Clocks: Graphics 637MHz, Memory 14001MHz（kHz）
+        let mut clocks = [0u32; 66];
+        clocks[2] = 1;
+        clocks[3] = 637_000;
+        clocks[10] = 1;
+        clocks[11] = 14_001_000;
+        assert_eq!(clock_domain_mhz(&clocks, 0), Some(637.0));
+        assert_eq!(clock_domain_mhz(&clocks, 4), Some(14001.0));
+        clocks[2] = 0;
+        assert_eq!(clock_domain_mhz(&clocks, 0), None);
+        // Util: DynamicPstates / Usages
+        assert_eq!(dynamic_pstate_util(&[0, 0, 1, 37], 0), Some(37.0));
+        assert_eq!(dynamic_pstate_util(&[0, 0, 0, 37], 0), None);
+        assert_eq!(usages_util(&[0, 0, 1, 42, 0, 0], 0), Some(42.0));
+        // FanCoolers: count=2, rpm 0（停转保留）/1538
+        let mut fans = [0u32; 426];
+        fans[1] = 2;
+        fans[11] = 0;
+        fans[10 + 13 + 1] = 1538;
+        assert_eq!(fan_coolers_rpm(&fans), (Some(0.0), Some(1538.0)));
+        assert_eq!(fan_coolers_rpm(&[0, 0]), (None, None));
+        // MemoryInfoEx: total 16GiB, currentAvailable 13GiB
+        let gib = 1u64 << 30;
+        let mem = [0, 16 * gib, 0, 0, 0, 13 * gib];
+        assert_eq!(memory_info_ex(&mem), Some((3072.0, 13312.0, 18.75)));
+        assert_eq!(memory_info_ex(&[0, 0]), None);
     }
 
     #[test]
@@ -3713,6 +3905,8 @@ mod tests {
 
         assert!(dmi_board_matches("X870 AORUS ELITE WIFI7"));
         assert!(dmi_board_matches("x870 aorus elite wifi7 ice"));
+        assert!(dmi_board_matches("X870E AORUS ELITE WIFI7"));
+        assert!(dmi_board_matches("X870-AORUS-ELITE-WIFI7"));
         assert!(!dmi_board_matches("X870E AORUS MASTER"));
         assert!(!dmi_board_matches("B650 AORUS ELITE AX"));
         assert!(!dmi_board_matches(""));
