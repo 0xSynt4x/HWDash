@@ -515,7 +515,7 @@ pub enum ConnStatus {
 pub struct History {
     pub cpu: VecDeque<f32>,
     pub gpu: VecDeque<f32>,
-    pub mem: VecDeque<f32>,
+    pub fps: VecDeque<f32>,
     pub capacity: usize,
 }
 
@@ -524,18 +524,18 @@ impl Default for History {
         Self {
             cpu: VecDeque::new(),
             gpu: VecDeque::new(),
-            mem: VecDeque::new(),
+            fps: VecDeque::new(),
             capacity: 60,
         }
     }
 }
 
 impl History {
-    pub fn push(&mut self, cpu: f32, gpu: f32, mem: f32) {
+    pub fn push(&mut self, cpu: f32, gpu: f32, fps: f32) {
         for (q, v) in [
             (&mut self.cpu, cpu),
             (&mut self.gpu, gpu),
-            (&mut self.mem, mem),
+            (&mut self.fps, fps),
         ] {
             q.push_back(v);
             while q.len() > self.capacity {

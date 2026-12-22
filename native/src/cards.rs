@@ -4,10 +4,9 @@
 //! 字段/键名/格式化/阈值依据 docs/migration/analysis-frontend.md §1、§2、§7。
 //! 与任务描述的两处出入（以 sidecar 实际键名为准，不编造字段）：
 //! - sidecar 无 1%/0.1% Low、硬盘容量/占用、网卡 IP 键（见 analysis-sidecar.md），
-//!   Frames 卡改为 FPS 大字 + FrameTime/GPU Busy/GPU Lat/CPU Busy 四项真实指标；
 //!   Storage 只画盘符/温度/读写速率；Network 只画速率/累计下载。
-//! - History 第三条曲线按 contract::History 的 mem 字段画内存占用 %（量程 0–100），
-//!   CPU/GPU 沿用旧版功耗量程 0–150W / 0–350W；FPS 读数移至 Frames 卡大字。
+//! - UPTIME 卡三读数/三曲线 = CPU 功耗 / GPU 功耗 / FPS（量程 150W/350W/144），
+//!   Frames 卡 = FrameTime/GPU Busy/GPU Lat/CPU Busy 四列（均与旧版一致）。
 use crate::contract::{AppState, CardKind, Color, ConnStatus, RectF, Settings};
 use crate::render::{FontFamily, Renderer, TextAlign, TextStyle};
 use std::collections::VecDeque;
@@ -313,7 +312,7 @@ const PAD: f32 = 16.0;
 const HEADER_H: f32 = 56.0;
 const GAP: f32 = 8.0;
 const CPU_GPU_H: f32 = 164.0;
-const FRAMES_H: f32 = 72.0;
+const FRAMES_H: f32 = 52.0;
 const MEMORY_H: f32 = 46.0;
 const NETWORK_H: f32 = 66.0;
 const HISTORY_MIN_V: f32 = 88.0;
@@ -494,7 +493,7 @@ fn horizontal_rects(state: &AppState, w: f32, h: f32) -> Vec<(CardKind, RectF)> 
 
     let mut out = Vec::new();
     // 左列贴底补位。
-    let mut y = top + top_h - left_cards_h;
+    let mut y = (top + top_h - left_cards_h).max(top + HEADER_H + GAP);
     for (kind, ch) in &left {
         out.push((*kind, RectF::new(x, y, left_w, ch * left_scale)));
         y += ch * left_scale + GAP;
@@ -1669,62 +1668,37 @@ fn draw_storage(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
 }
 
 fn draw_frames(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
+    // 旧版 FrameMetricsWidget：四列单行，名称在上数值在下，无大号 FPS
+    // （FPS 在 UPTIME 卡）。窄面板也排得下。
     let theme = &ctx.theme;
     let inner = rect.inset(10.0, 0.0);
-    // 左：FPS 大字（SRTSSFPS，"0" → "--"）。
-    let fps_raw = ctx.disp("SRTSSFPS", "0");
-    let fps_w = (inner.w * 0.26).clamp(58.0, 104.0);
-    text(
-        r,
-        RectF::new(inner.x, rect.y + 8.0, fps_w, 13.0),
-        "FPS",
-        style(10.0, theme.accent, FontFamily::Mono).bold(),
-    );
-    text(
-        r,
-        RectF::new(inner.x, rect.y + 20.0, fps_w, rect.h - 24.0),
-        fmt_frame(&fps_raw),
-        style(30.0, ctx.extras.chart_fps, FontFamily::Digital),
-    );
-    // 分隔线。
-    let div_x = inner.x + fps_w + 6.0;
-    r.line(
-        div_x,
-        rect.y + 10.0,
-        div_x,
-        rect.bottom() - 10.0,
-        ctx.extras.border,
-        1.0,
-    );
-    // 右：四项帧指标 2×2（标签 accent 9px + 数值 Digital + ms）。
     let metrics: [(&str, &str, Color); 4] = [
         ("FRAMETIME", "SFRAMETIME", ctx.extras.chart_fps),
         ("GPU BUSY", "SGPUBUSY", ctx.extras.chart_gpu),
         ("GPU LAT", "SGPULATENCY", ctx.extras.chart_gpu),
         ("CPU BUSY", "SCPUBUSY", ctx.extras.chart_cpu),
     ];
-    let gx = div_x + 10.0;
-    let gw = (inner.right() - gx).max(0.0);
-    let cell_w = gw / 2.0;
-    let cell_h = ((rect.h - 16.0) / 2.0).max(20.0);
+    let cell_w = inner.w / 4.0;
+    let cy = rect.y + (rect.h - 34.0).max(0.0) / 2.0;
     for (i, (label, key, color)) in metrics.iter().enumerate() {
-        let cx = gx + (i % 2) as f32 * cell_w;
-        let cy = rect.y + 8.0 + (i / 2) as f32 * cell_h;
+        let cx = inner.x + i as f32 * cell_w;
         text(
             r,
-            RectF::new(cx, cy, cell_w - 4.0, 12.0),
+            RectF::new(cx, cy, cell_w - 2.0, 12.0),
             label,
-            style(9.0, theme.accent, FontFamily::Mono),
+            style(9.0, theme.accent, FontFamily::Mono).align(TextAlign::Center),
         );
         let raw = ctx.disp(key, "0");
         let val = fmt_frame(&raw);
         let st = style(15.0, *color, FontFamily::Digital);
         let vw = r.measure_text(val, &st).0;
-        text(r, RectF::new(cx, cy + 12.0, vw + 4.0, 18.0), val, st);
+        let unit_w = if val != "--" { 16.0 } else { 0.0 };
+        let vx = cx + (cell_w - vw - unit_w).max(0.0) / 2.0;
+        text(r, RectF::new(vx, cy + 13.0, vw + 4.0, 20.0), val, st);
         if val != "--" {
             text(
                 r,
-                RectF::new(cx + vw + 3.0, cy + 16.0, 20.0, 12.0),
+                RectF::new(vx + vw + 2.0, cy + 18.0, 16.0, 12.0),
                 "ms",
                 style(9.0, theme.muted.with_alpha(0.7), FontFamily::Mono),
             );
@@ -1787,19 +1761,11 @@ fn draw_history(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         1.0,
     );
 
-    // 三读数：CPU W / GPU W / MEM %。
-    let mem_pct = mem_usage_pct(ctx.num("SUSEDMEM"), ctx.num("SFREEMEM"));
+    // 三读数：CPU W / GPU W / FPS（旧版 UptimeCard 原文）。
     let readings: [(&str, String, &str, Color); 3] = [
         ("CPU", ctx.disp("PCPUPKG", "0"), "W", ctx.extras.chart_cpu),
         ("GPU", ctx.disp("PGPU1", "0"), "W", ctx.extras.chart_gpu),
-        (
-            "MEM",
-            mem_pct
-                .map(|p| format!("{p:.0}"))
-                .unwrap_or_else(|| "—".into()),
-            "%",
-            ctx.extras.chart_fps,
-        ),
+        ("FPS", ctx.disp("SRTSSFPS", "0"), "", ctx.extras.chart_fps),
     ];
     let read_y = rect.y + 32.0;
     let (reading_h, graph) = history_layout(rect, landscape, left_w);
@@ -1875,7 +1841,7 @@ fn draw_history(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     let series: [(&VecDeque<f32>, f32, Color); 3] = [
         (&history.cpu, 150.0, ctx.extras.chart_cpu),
         (&history.gpu, 350.0, ctx.extras.chart_gpu),
-        (&history.mem, 100.0, ctx.extras.chart_fps),
+        (&history.fps, 144.0, ctx.extras.chart_fps),
     ];
     for (values, max, color) in series {
         let points = series_points(values, graph, max, history.capacity);

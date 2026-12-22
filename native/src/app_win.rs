@@ -2144,17 +2144,11 @@ impl App {
                         // 历史曲线量程（cards.rs 约定）：CPU 功耗 W / GPU 功耗 W / 内存占用 %。
                         let cpu = snapshot.f64_or("PCPUPKG", 0.0) as f32;
                         let gpu = snapshot.f64_or("PGPU1", 0.0) as f32;
-                        let used = snapshot.f64_or("SUSEDMEM", 0.0);
-                        let free = snapshot.f64_or("SFREEMEM", 0.0);
-                        let mem = if used + free > 0.0 {
-                            (used / (used + free) * 100.0) as f32
-                        } else {
-                            0.0
-                        };
+                        let fps = snapshot.f64_or("SRTSSFPS", 0.0) as f32;
                         self.state.history.push(
                             cpu.clamp(0.0, 500.0),
                             gpu.clamp(0.0, 600.0),
-                            mem.clamp(0.0, 100.0),
+                            fps.clamp(0.0, 300.0),
                         );
                     }
                     // 网卡自动选择（只做一次）：未选且存在 SNIC1NAME 时选 0 落盘。
