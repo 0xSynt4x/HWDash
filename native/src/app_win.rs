@@ -69,6 +69,49 @@ const CARD_CLASS: PCWSTR = w!("HWDashNativeCard");
 const SETTINGS_CLASS: PCWSTR = w!("HWDashNativeSettings");
 const MUTEX_NAME: PCWSTR = w!("Global\\HWDashNativeSingleInstance");
 const ACTIVATE_MSG_NAME: PCWSTR = w!("HWDashNativeActivate");
+// 并行对照模式（HWDASH_PARALLEL=1）同名对象加后缀，与正式版互不冲突：
+// 单实例互斥、激活消息、窗口类（FindWindow 激活定位）全部隔离。
+const MAIN_CLASS_PARALLEL: PCWSTR = w!("HWDashNativeMainParallel");
+const CARD_CLASS_PARALLEL: PCWSTR = w!("HWDashNativeCardParallel");
+const SETTINGS_CLASS_PARALLEL: PCWSTR = w!("HWDashNativeSettingsParallel");
+const MUTEX_NAME_PARALLEL: PCWSTR = w!("Global\\HWDashNativeSingleInstanceParallel");
+const ACTIVATE_MSG_NAME_PARALLEL: PCWSTR = w!("HWDashNativeActivateParallel");
+
+fn main_class() -> PCWSTR {
+    if crate::collector::parallel_enabled() {
+        MAIN_CLASS_PARALLEL
+    } else {
+        MAIN_CLASS
+    }
+}
+fn card_class() -> PCWSTR {
+    if crate::collector::parallel_enabled() {
+        CARD_CLASS_PARALLEL
+    } else {
+        CARD_CLASS
+    }
+}
+fn settings_class() -> PCWSTR {
+    if crate::collector::parallel_enabled() {
+        SETTINGS_CLASS_PARALLEL
+    } else {
+        SETTINGS_CLASS
+    }
+}
+fn mutex_name() -> PCWSTR {
+    if crate::collector::parallel_enabled() {
+        MUTEX_NAME_PARALLEL
+    } else {
+        MUTEX_NAME
+    }
+}
+fn activate_msg_name() -> PCWSTR {
+    if crate::collector::parallel_enabled() {
+        ACTIVATE_MSG_NAME_PARALLEL
+    } else {
+        ACTIVATE_MSG_NAME
+    }
+}
 const TASKBAR_CREATED_MSG_NAME: PCWSTR = w!("TaskbarCreated");
 
 /// 主窗基准/最小逻辑尺寸（analysis-rust §3.1；横向为原生版约定）。
@@ -681,7 +724,7 @@ pub fn run() -> i32 {
     install_panic_hook();
 
     // 1. 单实例判定（建窗/读配置/启动 sidecar 之前）。
-    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, MUTEX_NAME) };
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name()) };
     if mutex.is_invalid() {
         log_line("CreateMutexW failed");
         return 1;
@@ -692,9 +735,9 @@ pub fn run() -> i32 {
         // 拦截/已有实例尚在初始化且窗口未建）直接退出。
         // TODO(实机): 已有实例初始化中窗口尚不存在时激活会丢失，靠其自身
         // 首次显示兜底；普通权限第二实例给提权实例发消息可能被 UIPI 拦截。
-        let activate = unsafe { RegisterWindowMessageW(ACTIVATE_MSG_NAME) };
+        let activate = unsafe { RegisterWindowMessageW(activate_msg_name()) };
         if activate != 0 {
-            if let Ok(hwnd) = unsafe { FindWindowW(MAIN_CLASS, PCWSTR::null()) } {
+            if let Ok(hwnd) = unsafe { FindWindowW(main_class(), PCWSTR::null()) } {
                 if !hwnd.is_invalid() {
                     let _ = unsafe { PostMessageW(Some(hwnd), activate, WPARAM(0), LPARAM(0)) };
                 }
@@ -706,7 +749,7 @@ pub fn run() -> i32 {
 
     // 2. 注册消息 + 窗口类，构建 App 并启动。
     ACTIVATE_MSG.store(
-        unsafe { RegisterWindowMessageW(ACTIVATE_MSG_NAME) },
+        unsafe { RegisterWindowMessageW(activate_msg_name()) },
         Ordering::SeqCst,
     );
     TASKBAR_CREATED_MSG.store(
@@ -747,7 +790,7 @@ fn register_classes() -> bool {
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
     // 嵌入的 app.ico 资源（id 1，见 native/app.rc）；缺失时为空图标。
     let icon = unsafe { LoadIconW(Some(hinstance), PCWSTR(1 as *const u16)) }.unwrap_or_default();
-    for class in [MAIN_CLASS, CARD_CLASS, SETTINGS_CLASS] {
+    for class in [main_class(), card_class(), settings_class()] {
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
@@ -872,8 +915,8 @@ fn startup() -> Result<(), String> {
     let pos = window::clamp_to_work(pos, size, &monitors);
 
     let main_hwnd = create_window(
-        MAIN_CLASS,
-        "HWDash",
+        main_class(),
+        crate::collector::app_display_name(),
         WS_POPUP | WS_THICKFRAME | WS_SYSMENU,
         WS_EX_TOOLWINDOW | WS_EX_LAYERED,
         pos,
@@ -948,7 +991,10 @@ fn startup() -> Result<(), String> {
         app.sync_attached_cards(false);
 
         // 托盘 + 定时器 + 锁屏监听。
-        match Tray::new(hwnd_isize(app.main_hwnd), "HWDash") {
+        match Tray::new(
+            hwnd_isize(app.main_hwnd),
+            crate::collector::app_display_name(),
+        ) {
             Ok(tray) => app.tray = Some(tray),
             Err(e) => log_line(&format!("tray init failed: {e}")),
         }
@@ -1187,9 +1233,13 @@ impl App {
             )
         };
         let pos = window::clamp_to_work(pos, size, &monitors);
-        let title = format!("HWDash · {}", kind.default_title());
+        let title = format!(
+            "{} · {}",
+            crate::collector::app_display_name(),
+            kind.default_title()
+        );
         let hwnd = create_window(
-            CARD_CLASS,
+            card_class(),
             &title,
             WS_POPUP | WS_THICKFRAME | WS_SYSMENU,
             WS_EX_TOOLWINDOW | WS_EX_LAYERED,
@@ -1784,7 +1834,10 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
                 tray.reregister();
             } else {
                 // 托盘此前创建失败：Explorer 重启时补建。
-                match Tray::new(hwnd_isize(app.main_hwnd), "HWDash") {
+                match Tray::new(
+                    hwnd_isize(app.main_hwnd),
+                    crate::collector::app_display_name(),
+                ) {
                     Ok(tray) => app.tray = Some(tray),
                     Err(e) => log_line(&format!("tray rebuild failed: {e}")),
                 }
@@ -3115,8 +3168,8 @@ impl App {
         };
         let win_size = (rect_w(&rc), rect_h(&rc));
         let hwnd = match create_window(
-            SETTINGS_CLASS,
-            "HWDash 设置",
+            settings_class(),
+            &format!("{} 设置", crate::collector::app_display_name()),
             style,
             WINDOW_EX_STYLE(0),
             pos,

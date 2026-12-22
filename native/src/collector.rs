@@ -19,11 +19,31 @@ use crate::contract::{now_ms, HardwareSnapshot};
 use std::collections::HashMap;
 use std::time::Instant;
 
-/// 是否启用 Rust 采集层（环境变量 HWDASH_RUST_COLLECTOR=1）。
+/// 环境变量开关解析：仅 "1" 为开（其余/缺失为关）。
+pub fn env_flag(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// 并行对照模式（HWDASH_PARALLEL=1）：与正式版同时运行逐键对比。
+/// 单实例互斥/窗口类/激活消息加后缀、强制 Rust 采集（不拉 sidecar，
+/// 无 7453 端口冲突）、标题/托盘加"对照版"标识。配置仍在 exe 同目录，
+/// 放独立文件夹即可；无此变量时行为与正式版完全一致。
+pub fn parallel_enabled() -> bool {
+    env_flag(std::env::var("HWDASH_PARALLEL").ok().as_deref())
+}
+
+/// 是否启用 Rust 采集层（HWDASH_RUST_COLLECTOR=1 或并行对照模式）。
 pub fn rust_collector_enabled() -> bool {
-    std::env::var("HWDASH_RUST_COLLECTOR")
-        .map(|v| v == "1")
-        .unwrap_or(false)
+    parallel_enabled() || env_flag(std::env::var("HWDASH_RUST_COLLECTOR").ok().as_deref())
+}
+
+/// 窗口标题/托盘提示名（并行模式加"对照版"便于区分）。
+pub fn app_display_name() -> &'static str {
+    if parallel_enabled() {
+        "HWDash 对照版"
+    } else {
+        "HWDash"
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2104,6 +2124,14 @@ use win::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_flag_only_one_is_on() {
+        assert!(env_flag(Some("1")));
+        assert!(!env_flag(Some("0")));
+        assert!(!env_flag(Some("true")));
+        assert!(!env_flag(None));
+    }
 
     #[test]
     fn formats_match_sidecar() {

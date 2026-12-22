@@ -328,6 +328,9 @@ impl SidecarShared {
 pub struct SidecarManager {
     shared: Arc<SidecarShared>,
     guardian: Option<std::thread::JoinHandle<()>>,
+    /// 是否曾经 start 过：从未 start（Rust 采集/并行对照模式）时
+    /// shutdown 不得停 ETW 会话，否则会误杀正式版的 hwdash-fps。
+    ever_started: bool,
 }
 
 impl SidecarManager {
@@ -335,6 +338,7 @@ impl SidecarManager {
         Self {
             shared: Arc::new(SidecarShared::new()),
             guardian: None,
+            ever_started: false,
         }
     }
 
@@ -360,6 +364,7 @@ impl SidecarManager {
         if self.guardian.is_some() {
             return;
         }
+        self.ever_started = true;
         self.shared.stop.store(false, Ordering::SeqCst);
         SIDECAR_RESTART_REQUESTED.store(false, Ordering::SeqCst);
         let generation = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -371,8 +376,13 @@ impl SidecarManager {
 
     /// 完整清理：置停机 → logman 停 ETW 会话 → 强杀 sidecar →
     /// join 守护线程 → 再 logman 停一次 ETW 会话。
-    /// 幂等；从未 start 也会做 ETW 兜底清理（与旧版一致）。
+    /// 幂等；从未 start 时直接返回（Rust 采集/并行对照模式下
+    /// hwdash-fps 会话属于正式版，绝不能停）。
     pub fn shutdown(&mut self) {
+        if !self.ever_started {
+            self.clear_notify_hwnd();
+            return;
+        }
         let _t0 = Instant::now();
         // 先清通知目标并推进代号：join 超时 detach 的旧守护此后
         // 既不投递、也不会在再次 start 时复活。
