@@ -474,6 +474,16 @@ fn set_window_pos(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, flags: SET_WINDOW_
     let _ = unsafe { SetWindowPos(hwnd, None, x, y, w, h, flags) };
 }
 
+/// 把工作集还给系统（隐藏到托盘时）：数字好看且真释放物理页，
+/// 恢复显示时按需换回。面板常驻托盘场景收益明确。
+fn trim_working_set() {
+    unsafe {
+        let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+        );
+    }
+}
+
 fn show_and_focus(hwnd: HWND) {
     unsafe {
         if IsIconic(hwnd).as_bool() {
@@ -1616,6 +1626,7 @@ impl App {
     }
 
     fn hide_main(&mut self) {
+        trim_working_set();
         unsafe {
             let _ = ShowWindow(self.main_hwnd, SW_HIDE);
             for card in &self.cards {

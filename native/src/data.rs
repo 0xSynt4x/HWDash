@@ -698,6 +698,11 @@ fn spawn_sidecar_once(
     ));
 
     let mut cmd = Command::new(exe);
+    // sidecar 是 .NET 自包含：限制 GC 堆提交量（默认提交可达 100MB+，
+    // 多为保留虚拟内存），工作站 GC + 不保留 VM，面板负载足够。
+    cmd.env("DOTNET_gcServer", "0")
+        .env("DOTNET_GCRetainVM", "0")
+        .env("DOTNET_GCHeapHardLimit", "0x2000000"); // 32MB
     cmd
         // 把本进程 PID 传给 sidecar：它据此盯住本进程，父进程消失时自行退出防孤儿。
         .arg(format!("--parent-pid={}", std::process::id()))
