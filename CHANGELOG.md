@@ -1,5 +1,16 @@
 # 更新日志
 
+## [0.6.0] - 2026-12-23
+
+### 单 exe 切换
+
+- 传感器采集由 C# sidecar（LibreHardwareMonitor）切换为 Rust 内嵌采集层：PawnIO 直读 AMD Zen CPU（SMN/SMU）与主板 IT8696E、DDR5 内存条温度走 SMBus，NVIDIA GPU 走 NVML + NVAPI（电压/显存温度/核心功耗），内存/网卡/硬盘（NVMe/SATA SMART）走 Windows API。
+- 帧指标由 PresentMon 切换为进程内 ETW 采集（FPS/FrameTime/GPU Busy/GPU Lat/CPU Busy）。
+- 删除 sidecar、PresentMon 与 .NET 8 Runtime 依赖，真正单 exe；不再需要预装任何运行时。快照键名/格式与旧版一致，配置三份 JSON 兼容。
+- PawnIO 改为可选：驱动缺失时内核传感器显示缺失、其余采集正常，状态灯提示。随包嵌入的 PawnIO.Modules 签名模块为 LGPL-2.1-or-later，许可声明随包分发。
+- 硬件覆盖：AMD Zen CPU、NVIDIA GPU、主板 IT8696E；Intel CPU、AMD/Intel GPU、其他 SuperIO 未覆盖，对应读数显示缺失。
+- 用户机器（9800X3D + RTX 5070 Ti + IT8696E）已与旧 sidecar 逐键对照对齐。
+
 ## [0.5.0] - 2026-12-23
 
 ### 原生前端

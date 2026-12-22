@@ -4,24 +4,24 @@
 
 ## 项目
 
-- **原生 Win32 硬件监控面板**（Rust `native/`），跑在副屏上。Direct2D 软件光栅渲染到内存位图、分层窗口呈现，不占显存，无 WebView2。
-- **`hwmon-sidecar/`**（C# .NET 8）走 LibreHardwareMonitorLib **0.9.6**，通过 HTTP `localhost:7453` 暴露传感器数据；PresentMon 采帧指标。
-- sidecar 为**框架依赖单文件**，目标机必须预装 **.NET 8 Runtime（x64）**。裁剪发布（PublishTrimmed）实机验证会弄坏 LHM，不要用。
+- **原生 Win32 硬件监控面板，Rust 单 exe**（`native/`），跑在副屏上。Direct2D 软件光栅渲染到内存位图、分层窗口呈现，不占显存，无 WebView2。
+- **采集内嵌**（`native/src/collector.rs` + `frames.rs`）：PawnIO 直读（AMD Zen CPU SMN/SMU、主板 IT8696E、DDR5 DIMM 温度 SMBus）+ NVML/NVAPI（NVIDIA GPU 电压/显存温度/核心功耗）+ Windows API（内存/网卡/硬盘 NVMe·SATA SMART/CPU 负载）+ ETW 帧指标。无 C# sidecar、无 LibreHardwareMonitor、无 PresentMon、无 .NET 依赖，不要再引入。
+- 硬件覆盖：AMD Zen CPU（SMU PM 表按表版本精确匹配，未知版本不套相邻布局）、NVIDIA GPU、主板仅 IT8696E。Intel CPU、AMD/Intel GPU、其他 SuperIO 未覆盖，对应键显示缺失，不编造读数。
+- PawnIO 可选：驱动缺失时内核传感器显示缺失、其余正常，状态灯提示；程序不安装驱动。PawnIO 模块 .bin 以 `include_bytes!` 嵌入、只调用只读入口；模块为 LGPL-2.1-or-later，声明在 `native/resources/pawnio/NOTICE.md` + `COPYING`，分发必须随包保留。
 
 ## 铁律
 
 - **不写 AppData / 注册表** —— 所有用户数据落 **exe 同目录**：`settings.json`、`window-state.json`、`widget-window-state.json`。配置原子写、损坏备份、逐字段容错。
-- 前端与 sidecar 同目录部署；sidecar 由前端拉起守护，退出时清理 PresentMon ETW 会话 `hwdash-fps`。
-- 单实例、PerMonitorV2 DPI、requireAdministrator（读传感器需要）。
+- **平时不写磁盘** —— 仅报错/panic 往 exe 同目录 `hwdash-error.log` 写一行；窗口状态只在退出/用户操作时落盘。（用户主动运行 `--diag-disks` 诊断命令写 `diag-disks.txt` 是唯一例外。）
+- 单实例、PerMonitorV2 DPI、requireAdministrator（读传感器与 ETW 需要）。
 - 卡片 ID：`cpu/gpu/system/memory/network/storage/frames/uptime`（历史卡 palette kind 为 `history`，widget ID 为 `uptime`）。UPTIME 三项是 CPU 功耗 / GPU 功耗 / FPS。
-- sidecar 键名以 `docs/migration/contracts.md` 为准，不要编造字段；`SFREEVEM` 拼写是历史遗留，不要改。
+- 快照键名/键序/格式以 `docs/contracts.md` 为准，不要编造字段；`SFREEVEM` 拼写是历史遗留，不要改。验收状态见 `docs/acceptance.md`，采集设计记录见 `docs/rust-collector-plan.md`（已完成）。
 
 ## 构建
 
-- 前端：`cd native && cargo build --release --target x86_64-pc-windows-msvc`
-- sidecar：`hwmon-sidecar\build.ps1`（框架依赖发布到 `native\dist-native`）
-- 一键打包：`native\build-release.ps1`（含 NSIS 安装包）
-- PresentMon 与许可文本在 `native/resources/`，图标 `native/icon.ico`
+- 构建：`cd native && cargo build --release --target x86_64-pc-windows-msvc`（只需 Rust 工具链）
+- 一键打包：`native\build-release.ps1`（cargo 构建 + NSIS 安装包，NSIS 需在 PATH）
+- PawnIO 模块与许可声明在 `native/resources/pawnio/`，图标 `native/icon.ico`
 - 验证：`cargo fmt && cargo check --target x86_64-pc-windows-msvc && cargo test`
 
 ## 版本约定

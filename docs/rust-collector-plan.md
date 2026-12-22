@@ -1,7 +1,15 @@
 # HWDash Rust 采集层计划（替代 C# sidecar + LHM）
 
+> **状态：已完成（0.6.0）。** 本计划全部阶段已实施：采集层内嵌为
+> 后台线程（`native/src/collector.rs`），帧指标走进程内 ETW
+> （`native/src/frames.rs`），C# sidecar / LibreHardwareMonitor /
+> PresentMon / .NET 依赖已删除，用户机器（9800X3D + RTX 5070 Ti +
+> IT8696E）已与旧 sidecar 逐键对照对齐。本文保留为设计记录；
+> 当前键名/格式/覆盖口径以 `docs/contracts.md` 为准，验收状态见
+> `docs/acceptance.md`。下文的阶段与建议均为实施当时的计划表述。
+
 目标：单 exe。前端现有 Rust 原生窗口不变，采集层内嵌为后台线程，
-直接产出与现在 `/api/hardware` 相同的键值快照（字符串值、键序不变），
+直接产出与旧 sidecar `/api/hardware` 相同的键值快照（字符串值、键序不变），
 卡片层零改动。先服务用户机器：Ryzen 7 9800X3D、RTX 5070 Ti、
 Gigabyte X870 AORUS ELITE WIFI7（ITE IT8696E）。架构按芯片/厂商查表扩展。
 
@@ -14,8 +22,8 @@ Gigabyte X870 AORUS ELITE WIFI7（ITE IT8696E）。架构按芯片/厂商查表�
 - AMD OSRR、Linux k10temp、NVML 文档
 - 成熟 crate 优先：NVML 绑定 crate、ETW 用 ferrisetw（后续阶段），
   不手写已有轮子
-现有键语义以 `docs/migration/contracts.md` 与
-`hwmon-sidecar/Program.cs` 的 MapSensors 为准。
+现有键语义以 `docs/contracts.md` 为准（实施时对照旧
+sidecar 的 MapSensors，sidecar 已删除）。
 
 ## 1. PawnIO 用户态接口
 
@@ -38,7 +46,8 @@ Gigabyte X870 AORUS ELITE WIFI7（ITE IT8696E）。架构按芯片/厂商查表�
     ioctl_update_pm_table / ioctl_read_pm_table）
   - `LpcIO.bin`：SuperIO（ioctl_select_slot / ioctl_find_bars /
     ioctl_superio_inb/inw/outb / ioctl_pio_inb/outb）
-  - 后续扩展：IntelMSR.bin、SmbusPIIX4.bin（内存温度）、IntelPCHThermal.bin
+  - 内存温度：SmbusPIIX4.bin / SmbusI801.bin（DDR5 SMBus，已实施）；
+    IntelMSR.bin、IntelPCHThermal.bin 未引入（Intel CPU 未覆盖）
 - 并发协调：SMN 选择器与 SuperIO 总线要与其他监控软件互斥，
   用全局命名互斥体（PCI/SMBus 惯例名）短超时抢占，抢不到跳过本轮采样，
   不阻塞面板。SMU 邮箱偶发拒绝（ERROR_INTERNAL_ERROR 1359）时
@@ -140,9 +149,9 @@ Gigabyte X870 AORUS ELITE WIFI7（ITE IT8696E）。架构按芯片/厂商查表�
 | SUSEDMEM / SFREEMEM | 内存已用/可用 | Win GlobalMemoryStatusEx | 有源 |
 | SUPTIME | 系统运行时间 | Win GetTickCount64 | 有源 |
 | SPRIIPADDR | 主 IP | Win GetAdaptersAddresses | 有源 |
-| SRTSSFPS | FPS | ETW（§4） | 需自研或保留 PresentMon |
-| SFRAMETIME | 帧时间 | ETW | 同上 |
-| SGPUBUSY / SGPULATENCY / SCPUBUSY | GPU忙/延迟/CPU忙 | ETW DxgKrnl 队列事件 | 复杂度高，见 §4 |
+| SRTSSFPS | FPS | ETW（§4） | 已实施 |
+| SFRAMETIME | 帧时间 | ETW | 已实施 |
+| SGPUBUSY / SGPULATENCY / SCPUBUSY | GPU忙/延迟/CPU忙 | ETW DxgKrnl 队列事件 | 已实施，见 §4 |
 | SDISK{1..8}NAME/LETTER/R/W、TDISK{1..8} | 硬盘型号/盘符/读写/温度 | Win 存储 IOCTL + PDH | 有源 |
 | SNIC{1..n}NAME/DLRATE/ULRATE/TOTDL/TOTUL | 网卡名/速率/累计 | Win GetIfTable2 | 有源 |
 | __pawnio_status / __admin | 状态灯 | 驱动打开结果 / 令牌提权检查 | 有源 |
@@ -150,7 +159,7 @@ Gigabyte X870 AORUS ELITE WIFI7（ITE IT8696E）。架构按芯片/厂商查表�
 存疑：PGPU1CORE 分项、SCPUCLKEFF 口径。处理原则：读不到的键
 保持缺失口径，前端已按 -- 显示，不编造。
 
-## 4. PresentMon 替代（ETW 帧采集）
+## 4. PresentMon 替代（ETW 帧采集，已实施）
 
 - 原理：ETW 实时会话订阅 Microsoft-Windows-DxgKrnl 与 DXGI/D3D9
   Present 事件，按进程过滤前台游戏，Present 时间戳差分得
@@ -164,12 +173,11 @@ Gigabyte X870 AORUS ELITE WIFI7（ITE IT8696E）。架构按芯片/厂商查表�
 - 复杂度评估：FPS+FrameTime 中等（事件订阅+进程过滤+差分）；
   四项全量高（多 provider 事件关联、翻转队列模型、不同
   API/呈现模式分支），且需管理员权限（现有 manifest 已满足）。
-- 建议分两步：先保留 PresentMon64.exe 随包（单 exe 目标先放宽为
-  主程序+PresentMon，仍去掉 sidecar/.NET），ETW 自研放最后阶段；
-  或接受只做 FPS/FrameTime、帧卡其余三项显示 --。
-  PresentMon 是 MIT 许可，随包分发无障碍。
+- 实施结果：ETW 自研已完成四项全量（FPS/FrameTime/GPU Busy/
+  GPU Latency/CPU Busy），PresentMon64.exe 已从包中删除，
+  真正单 exe。
 
-## 5. 分阶段实施计划
+## 5. 分阶段实施计划（全部完成）
 
 每阶段独立验证：新采集层与 sidecar 并行跑，同一时刻快照逐键对照
 （温度 ±1°C、功耗 ±5%、频率 ±2%、风扇 ±3% 为对齐标准），
@@ -187,12 +195,10 @@ Gigabyte X870 AORUS ELITE WIFI7（ITE IT8696E）。架构按芯片/厂商查表�
    分压系数同机校准。验证：CHIP/VRM/电压/双风扇与 sidecar 对照。
 6. **切换**：前端改读内嵌采集快照，删除 sidecar 拉起/守护/HTTP 轮询，
    打包去掉 hwdash-sidecar.exe 与 .NET 8 Runtime 要求，README/AGENTS 同步。
-   PresentMon 暂留。
-7. **ETW 帧采集（可选）**：先 FPS/FrameTime 与 PresentMon 对照，
-   再评估 GPU Busy/Latency 拼装；达标后去掉 PresentMon64.exe，
-   真正单 exe。
+7. **ETW 帧采集**：FPS/FrameTime 与 GPU Busy/Latency/CPU Busy
+   四项全量拼装完成，去掉 PresentMon64.exe，真正单 exe。
 
-扩展性：CPU 按厂商/家族分派（AMD SMU 表查表、Intel MSR 路径预留）、
-GPU 按厂商分派（NVML 先行，ADL/IGCL 预留接口）、SuperIO 按芯片 ID
-查表（IT8696E 先行，NCT679x/IT87xx 后补）。未知硬件一律显示 --，
-不套用相邻型号布局。
+扩展性：CPU 按厂商/家族分派（AMD SMU 表查表已实施，Intel MSR
+路径未做）、GPU 按厂商分派（NVML/NVAPI 已实施，AMD/Intel GPU
+未做）、SuperIO 按芯片 ID 查表（仅 IT8696E，NCT679x/IT87xx
+未做）。未知/未覆盖硬件一律显示缺失，不套用相邻型号布局。

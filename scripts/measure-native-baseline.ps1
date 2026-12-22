@@ -1,11 +1,10 @@
-# HWDash 迁移基线测量（旧版/原生版同口径，见 docs/migration/baseline.md）
+# HWDash 资源占用测量（单 exe 口径，契约见 docs/contracts.md）
 # 用法（管理员 PowerShell，面板可见、静置后运行）:
-#   .\scripts\measure-native-baseline.ps1 -Label old    -Seconds 60
 #   .\scripts\measure-native-baseline.ps1 -Label native -Seconds 60
 param(
     [Parameter(Mandatory = $true)][string]$Label,
     [int]$Seconds = 60,
-    [string[]]$ProcessNames = @('HWDash', 'hwdash-native', 'hwdash-sidecar', 'PresentMon64', 'msedgewebview2')
+    [string[]]$ProcessNames = @('HWDash', 'hwdash-native')
 )
 $ErrorActionPreference = 'Stop'
 function Snapshot {
@@ -38,7 +37,7 @@ $result = foreach ($a in $after) {
     }
 }
 $result | Format-Table -AutoSize
-$ui = $result | Where-Object { $_.Name -in @('HWDash', 'hwdash-native', 'msedgewebview2') }
+$ui = $result | Where-Object { $_.Name -in @('HWDash', 'hwdash-native') }
 Write-Host ("界面进程合计: 私有内存 {0} MB, CPU {1}%（整机）" -f `
     [math]::Round(($ui | Measure-Object PrivateMB -Sum).Sum, 2), `
     [math]::Round(($ui | Measure-Object CpuPercentWholeMachine -Sum).Sum, 3))

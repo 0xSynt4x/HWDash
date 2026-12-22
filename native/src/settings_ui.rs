@@ -1,6 +1,6 @@
 //! 设置界面（第 2 波 C 线）：自绘控件逻辑 + 草稿/预览/保存/取消状态机。
 //! 文本输入字段由 app 层用原生 EDIT 子窗口承载，本模块只管布局/绘制/命中/状态。
-//! 签名冻结（见 docs/migration/contracts.md）。
+//! 签名冻结（见 docs/contracts.md）。
 //!
 //! 与 app 层的约定：
 //! - `draw` 传入的 rect 为设置窗口客户区逻辑像素矩形（约 520×640）；
@@ -33,7 +33,7 @@ pub enum SettingsAction {
 }
 
 /// 城市预设：(location_name, province, city, latitude, longitude)
-/// 全表见 analysis-frontend §4.2；境外三城省市为空（天气不请求，显示占位）。
+/// 全表见 docs/contracts.md；境外三城省市为空（天气不请求，显示占位）。
 pub const CITY_PRESETS: &[(&str, &str, &str, f64, f64)] = &[
     ("Urumqi", "新疆", "乌鲁木齐", 43.8, 87.6),
     ("Beijing", "北京", "北京", 39.9, 116.4),
@@ -1046,7 +1046,7 @@ fn control_rect(l: &Layout, control: Control) -> RectF {
 }
 
 // ---------------------------------------------------------------------------
-// 绘制辅助。配色取 analysis-frontend §1.6 主题表；不调用 cards::theme_for
+// 绘制辅助。配色取 docs/contracts.md 主题表；不调用 cards::theme_for
 // （并行线实现中），避免设置窗依赖主面板主题结构。
 // ---------------------------------------------------------------------------
 

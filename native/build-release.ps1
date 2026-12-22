@@ -1,9 +1,8 @@
-# HWDash 原生版发布构建（Windows 主机，管理员 PowerShell）
-# 前置：Rust MSVC 工具链、.NET 8 SDK、NSIS（makensis 在 PATH）
+# HWDash 发布构建（Windows 主机，管理员 PowerShell）
+# 前置：Rust MSVC 工具链、NSIS（makensis 在 PATH）。单 exe，无 .NET/sidecar/PresentMon。
 # 产物：native\dist-native\（staging）+ native\installer\HWDash_<ver>_x64-setup.exe
 $ErrorActionPreference = 'Stop'
 $nativeDir = $PSScriptRoot
-$repoDir = Split-Path $nativeDir -Parent
 $stage = Join-Path $nativeDir 'dist-native'
 $version = (Select-String -Path (Join-Path $nativeDir 'Cargo.toml') -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 Write-Host "HWDash native $version"
@@ -14,17 +13,19 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed: $LASTEXITCODE" }
 } finally { Pop-Location }
 
-# sidecar 框架依赖发布到 staging（目标机需预装 .NET 8 Runtime x64）
-& (Join-Path $repoDir 'hwmon-sidecar\build.ps1') -Output $stage
-if ($LASTEXITCODE -ne 0) { throw "sidecar build failed: $LASTEXITCODE" }
-
+# staging：单 exe + PawnIO 许可文本（模块已嵌入 exe，NOTICE/COPYING 须随包分发）
+New-Item -ItemType Directory -Force (Join-Path $stage 'pawnio') | Out-Null
+# 清掉旧架构在 staging 的残留，避免混入安装包/便携包
+foreach ($stale in 'hwdash-sidecar.exe', 'PresentMon64.exe',
+        'PresentMon-LICENSE.txt', 'PresentMon-THIRD-PARTY.txt') {
+    Remove-Item (Join-Path $stage $stale) -Force -ErrorAction SilentlyContinue
+}
 Copy-Item (Join-Path $nativeDir 'target\x86_64-pc-windows-msvc\release\hwdash-native.exe') `
     (Join-Path $stage 'HWDash.exe') -Force
-Copy-Item (Join-Path $repoDir 'native\resources\PresentMon64.exe') $stage -Force
-Copy-Item (Join-Path $repoDir 'native\resources\PresentMon-LICENSE.txt') $stage -Force
-Copy-Item (Join-Path $repoDir 'native\resources\PresentMon-THIRD-PARTY.txt') $stage -Force
+Copy-Item (Join-Path $nativeDir 'resources\pawnio\NOTICE.md') (Join-Path $stage 'pawnio') -Force
+Copy-Item (Join-Path $nativeDir 'resources\pawnio\COPYING') (Join-Path $stage 'pawnio') -Force
 
-Get-ChildItem $stage | ForEach-Object {
+Get-ChildItem $stage -Recurse -File | ForEach-Object {
     "{0,-32} {1,10:N0} bytes  sha256={2}" -f $_.Name, $_.Length,
         (Get-FileHash $_.FullName -Algorithm SHA256).Hash.Substring(0, 16)
 }

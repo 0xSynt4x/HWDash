@@ -1,6 +1,6 @@
 //! 窗口系统辅助（第 1/2 波 B 线）：显示器枚举、吸附/限位几何、托盘。
 //! 纯几何函数带单元测试且可在非 Windows 上编译；Win32 部分 cfg(windows)。
-//! 几何规则与旧版一致，依据 docs/migration/analysis-rust.md §3.4、§5.2、§5.3。
+//! 几何规则与旧版一致，依据 docs/contracts.md。
 use crate::contract::{WidgetState, WindowState};
 
 /// 托盘回调消息（WM_APP + 10）。窗口过程收到后 lParam 低字为鼠标消息
@@ -115,7 +115,7 @@ fn nearest_snap(value: i64, candidates: impl Iterator<Item = i64>, threshold: i6
 }
 
 /// 吸附：pos 为窗口左上角物理坐标，size 为窗口物理尺寸，threshold 物理像素。
-/// 返回吸附后的左上角（与旧版规则一致：见 analysis-rust §3.4）。
+/// 返回吸附后的左上角（与旧版规则一致：见 docs/contracts.md）。
 /// x/y 两轴独立判定，距离 ≤ threshold 吸到最近候选。
 ///
 /// 显示器候选只给内侧（左/右-宽、上/下-高）：窗口探出屏外时不吸到
@@ -232,7 +232,7 @@ pub fn clamp_to_work(pos: (i32, i32), size: (i32, i32), monitors: &[MonitorInfo]
 }
 
 /// 主窗位置恢复三级回退（同名显示器 offset -> 绝对坐标在屏内 -> None）。
-/// 与旧版一致（analysis-rust §5.2）：同名命中不校验偏移后是否仍在屏内，
+/// 与旧版一致（docs/contracts.md）：同名命中不校验偏移后是否仍在屏内，
 /// 调用方如需限位再过一遍 clamp_to_work；绝对坐标判定为左闭右开。
 pub fn resolve_main_position(state: &WindowState, monitors: &[MonitorInfo]) -> Option<(i32, i32)> {
     if monitors.is_empty() {
@@ -256,7 +256,7 @@ pub fn resolve_main_position(state: &WindowState, monitors: &[MonitorInfo]) -> O
 }
 
 /// 卡片窗位置恢复（同名显示器 offset -> 矩形相交用绝对坐标 -> 第一块显示器 +(32,32)）。
-/// 与旧版一致（analysis-rust §5.3）：相交判定不要求左上角在屏内；
+/// 与旧版一致（docs/contracts.md）：相交判定不要求左上角在屏内；
 /// 无显示器返回 None（上层再退默认位置）。
 pub fn resolve_widget_position(
     state: &WidgetState,

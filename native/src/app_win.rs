@@ -1,10 +1,10 @@
 //! Windows 应用骨架（第 2 波 B 线集成）：单实例、窗口过程、消息循环、
 //! 主窗口/独立卡片/设置窗口、托盘、拖动分离/吸附/贴附、暂停与退出清理。
 //!
-//! 约束（见 docs/migration/contracts.md）：
+//! 约束（见 docs/contracts.md）：
 //! - 应用状态只在窗口线程访问（thread_local 全局），后台线程只经
 //!   PostMessageW(WM_APP+n) 以 Box<AppMsg> 回传，本文件负责回收。
-//! - 单实例判定在建窗/读配置/启动 sidecar 之前完成，互斥体持有到退出清理结束。
+//! - 单实例判定在建窗/读配置/启动采集轮询之前完成，互斥体持有到退出清理结束。
 //! - wndproc 内 catch_unwind，panic 写 exe 同目录 hwdash-native.log，不穿 FFI。
 //!
 //! 与并行线的接口假设（cards.rs / settings_ui.rs 尚未落地，签名以文件头注释为准）：
@@ -52,9 +52,9 @@ use crate::cards;
 use crate::config;
 use crate::contract::{
     AppMsg, AppState, CardKind, Color, ConnStatus, RectF, Settings, WidgetState, WidgetStates,
-    WindowState, WM_APP_HARDWARE, WM_APP_SIDECAR, WM_APP_WEATHER,
+    WindowState, WM_APP_HARDWARE, WM_APP_WEATHER,
 };
-use crate::data::{spawn_poller, PollControl, SidecarManager};
+use crate::data::{spawn_poller, PollControl};
 use crate::render::{RenderError, Renderer};
 use crate::settings_ui::{SettingsAction, SettingsUi};
 use crate::window::{self, Tray};
@@ -114,20 +114,20 @@ fn activate_msg_name() -> PCWSTR {
 }
 const TASKBAR_CREATED_MSG_NAME: PCWSTR = w!("TaskbarCreated");
 
-/// 主窗基准/最小逻辑尺寸（analysis-rust §3.1；横向为原生版约定）。
+/// 主窗基准/最小逻辑尺寸（docs/contracts.md；横向为原生版约定）。
 const MAIN_BASE_VERTICAL: (f32, f32) = (280.0, 960.0);
 const MAIN_BASE_HORIZONTAL: (f32, f32) = (860.0, 480.0);
 const MAIN_MIN_VERTICAL: (f32, f32) = (240.0, 760.0);
 const MAIN_MIN_HORIZONTAL: (f32, f32) = (794.0, 360.0);
-/// 独立卡片默认逻辑尺寸（analysis-rust §3.2：360×220）。
+/// 独立卡片默认逻辑尺寸（docs/contracts.md：360×220）。
 const CARD_DEFAULT_LOGICAL: (f32, f32) = (360.0, 220.0);
 const SETTINGS_LOGICAL: (f32, f32) = (520.0, 640.0);
 /// 边缘缩放热区（物理像素）与圆角半径（逻辑像素）。
 const RESIZE_BORDER_PX: i32 = 6;
 const CORNER_RADIUS_LOGICAL: f32 = 8.0;
-/// 卡片拖动分离阈值（analysis-frontend §3.2）。
+/// 卡片拖动分离阈值（docs/contracts.md）。
 const DRAG_THRESHOLD_PX: i32 = 8;
-/// 吸附阈值（逻辑像素，乘 DPI scale 后用；analysis-rust §3.4 为 18×scale）。
+/// 吸附阈值（逻辑像素，乘 DPI scale 后用；docs/contracts.md 为 18×scale）。
 const SNAP_THRESHOLD_LOGICAL: f32 = 24.0;
 
 const TIMER_ID: usize = 1;
@@ -255,7 +255,6 @@ fn is_critical_msg(msg: u32) -> bool {
         msg,
         WM_APP_HARDWARE
             | WM_APP_WEATHER
-            | WM_APP_SIDECAR
             | WM_WTSSESSION_CHANGE
             | WM_CLOSE
             | WM_DPICHANGED
@@ -272,7 +271,7 @@ fn is_critical_msg(msg: u32) -> bool {
 const PENDING_CAP: usize = 64;
 
 fn is_coalescible_msg(msg: u32) -> bool {
-    matches!(msg, WM_APP_HARDWARE | WM_APP_WEATHER | WM_APP_SIDECAR)
+    matches!(msg, WM_APP_HARDWARE | WM_APP_WEATHER)
 }
 
 /// 回收一条暂存消息持有的 Box（轮询类消息 lParam 为 Box<AppMsg>）。
@@ -398,11 +397,10 @@ fn discard_pending() {
     }
 }
 
-/// Rust 采集层启用时显式停自己的 ETW 会话（见 frames::stop_own_session）。
+/// 显式停自己的 ETW 会话（见 frames::stop_own_session；
+/// 并行对照模式停带后缀的会话，不误停正式版）。
 fn stop_own_etw_session() {
-    if crate::collector::rust_collector_enabled() {
-        crate::frames::stop_own_session(crate::collector::parallel_enabled());
-    }
+    crate::frames::stop_own_session(crate::collector::parallel_enabled());
 }
 
 fn log_line(msg: &str) {
@@ -655,7 +653,6 @@ struct App {
     main_renderer: Option<Renderer>,
     cards: Vec<CardWin>,
     settings_win: Option<SettingsWin>,
-    sidecar: SidecarManager,
     poll: Arc<PollControl>,
     poll_thread: Option<std::thread::JoinHandle<()>>,
     tray: Option<Tray>,
@@ -731,7 +728,7 @@ impl App {
 pub fn run() -> i32 {
     install_panic_hook();
 
-    // 1. 单实例判定（建窗/读配置/启动 sidecar 之前）。
+    // 1. 单实例判定（建窗/读配置/启动采集轮询之前）。
     let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name()) };
     if mutex.is_invalid() {
         log_line("CreateMutexW failed");
@@ -843,7 +840,7 @@ fn message_loop() -> i32 {
     }
 }
 
-/// 启动流程：读配置 -> 主窗（隐藏建窗、首帧后显示）-> sidecar -> 轮询 ->
+/// 启动流程：读配置 -> 主窗（隐藏建窗、首帧后显示）-> 采集轮询 ->
 /// 恢复独立卡片 -> 托盘 -> 定时器 -> 锁屏监听。
 fn startup() -> Result<(), String> {
     let settings = config::read_settings();
@@ -863,7 +860,6 @@ fn startup() -> Result<(), String> {
         main_renderer: None,
         cards: Vec::new(),
         settings_win: None,
-        sidecar: SidecarManager::new(),
         poll: Arc::new(PollControl::new()),
         poll_thread: None,
         tray: None,
@@ -968,14 +964,7 @@ fn startup() -> Result<(), String> {
             show_and_focus(app.main_hwnd);
         }
 
-        // sidecar + 轮询（天气目标随设置）。
-        // Rust 采集层启用时不拉 sidecar（单 exe 路径，见 docs/rust-collector-plan.md）。
-        if !crate::collector::rust_collector_enabled() {
-            app.sidecar.start();
-            app.sidecar.set_notify_hwnd(hwnd_isize(app.main_hwnd));
-        } else {
-            app.state.sidecar_running = true;
-        }
+        // 采集轮询（Rust 采集器为默认唯一数据源；天气目标随设置）。
         let poll = Arc::clone(&app.poll);
         app.poll_thread = spawn_poller(hwnd_isize(app.main_hwnd), poll);
         app.sync_weather_target();
@@ -1030,7 +1019,7 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
         Ok(mut guard) => guard.as_mut().map(|app| f(app)),
         Err(_) => None,
     });
-    // 借用已释放：重放模态期间暂存的关键消息（天气/HDD/sidecar/锁屏/
+    // 借用已释放：重放模态期间暂存的关键消息（天气/HDD/锁屏/
     // 托盘重注册/关闭/DPI/激活不丢失）。
     drain_pending();
     result
@@ -1277,7 +1266,7 @@ impl App {
     }
 
     /// 关闭独立卡片窗口。delete_record=true 时删除持久化记录、卡片回主面板；
-    /// 退出流程中关闭传 false 保留记录（analysis-rust §3.5）。
+    /// 退出流程中关闭传 false 保留记录（docs/contracts.md）。
     fn close_card_window(&mut self, kind: CardKind, delete_record: bool) {
         if let Some(idx) = self.cards.iter().position(|c| c.kind == kind) {
             let card = self.cards.remove(idx);
@@ -1694,7 +1683,7 @@ impl App {
         self.recompute_pause();
     }
 
-    /// WM_ENDSESSION 快速清理：落盘 + 停轮询 + sidecar shutdown（不销毁窗口）。
+    /// WM_ENDSESSION 快速清理：落盘 + 停轮询 + 停 ETW 会话（不销毁窗口）。
     fn end_session(&mut self) {
         if self.shutting_down || self.end_session_done {
             return;
@@ -1710,18 +1699,17 @@ impl App {
         self.flush_saves(true);
         self.poll.stop();
         self.poll.clear_hwnd();
-        self.sidecar.shutdown();
         stop_own_etw_session();
     }
 
     /// 统一退出路径（主窗关闭/托盘退出/菜单退出/WM_DESTROY 共用，防重入）：
-    /// 保存状态 -> 停轮询 -> sidecar 清理 -> 托盘移除 -> 销毁窗口 -> PostQuit。
+    /// 保存状态 -> 停轮询 -> ETW 清理 -> 托盘移除 -> 销毁窗口 -> PostQuit。
     fn shutdown(&mut self) {
         if self.shutting_down {
             return;
         }
         self.shutting_down = true;
-        // 先藏窗口、摘托盘再做清理：sidecar/ETW 清理最坏要几秒，
+        // 先藏窗口、摘托盘再做清理：ETW 清理最坏要几秒，
         // 不能让界面冻在屏幕上装死（实机反馈退出卡死）。
         unsafe {
             let _ = ShowWindow(self.main_hwnd, SW_HIDE);
@@ -1748,15 +1736,13 @@ impl App {
 
             self.poll.stop();
             if let Some(handle) = self.poll_thread.take() {
-                // 轮询线程最坏卡在一次 HTTP 请求里；不无限等，detach 由进程退出回收。
+                // 轮询线程最坏卡在一轮采集里；不无限等，detach 由进程退出回收。
                 drop(handle);
             }
-            self.sidecar.shutdown();
         }
 
-        // 显式停自己的 ETW 会话（rust/parallel 名）：轮询线程 detach
-        // 时 FrameSource Drop 未必来得及跑；绝不碰正式版 hwdash-fps
-        // （sidecar 路径由 sidecar.shutdown 负责）。
+        // 显式停自己的 ETW 会话（正式版/并行对照各停自己的名字）：
+        // 轮询线程 detach 时 FrameSource Drop 未必来得及跑。
         stop_own_etw_session();
 
         if !self.main_hwnd.is_invalid() {
@@ -2038,7 +2024,7 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
             }
             Some(LRESULT(0))
         }
-        WM_APP_HARDWARE | WM_APP_WEATHER | WM_APP_SIDECAR => {
+        WM_APP_HARDWARE | WM_APP_WEATHER => {
             // 回收 Box<AppMsg>（发送方 data.rs 约定；lParam 为 Box 指针）。
             if lparam.0 != 0 {
                 let msg_box = unsafe { Box::from_raw(lparam.0 as *mut AppMsg) };
@@ -2279,9 +2265,6 @@ impl App {
                 self.state.weather = None;
                 self.state.weather_error = None;
             }
-            AppMsg::SidecarRunning(running) => {
-                self.state.sidecar_running = running;
-            }
         }
         self.invalidate_monitors();
     }
@@ -2476,7 +2459,7 @@ impl App {
         }
     }
 
-    /// 可用网卡：扫描 SNIC{i}NAME 键（analysis-frontend §3.3）。
+    /// 可用网卡：扫描 SNIC{i}NAME 键（docs/contracts.md）。
     fn available_nics(&self) -> Vec<(i32, String)> {
         let mut nics: Vec<(i32, String)> = Vec::new();
         for (key, value) in &self.state.hardware.values {
@@ -2945,7 +2928,7 @@ impl App {
     }
 
     fn on_lbutton_dblclk(&mut self, kind: WinKind, hwnd: HWND, lparam: LPARAM) {
-        // 双击 system/storage 卡 -> 手动刷新硬盘（analysis-frontend §3.4）。
+        // 双击 system/storage 卡 -> 手动刷新硬盘（docs/contracts.md）。
         let hit = match kind {
             WinKind::Card(c) => Some(c),
             WinKind::Main => {

@@ -2,6 +2,9 @@
 //! 本 crate 独立构建：
 //!   cargo build --release --target x86_64-pc-windows-msvc   （在 native/ 下）
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+// 非 Windows 构建只跑契约/配置/数据层测试（app_win 不参与），
+// 仅 Windows 路径使用的代码在此必然 dead_code；Windows 目标仍全量检查。
+#![cfg_attr(not(windows), allow(dead_code))]
 
 mod app;
 mod cards;

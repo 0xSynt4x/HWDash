@@ -1,4 +1,4 @@
-//! 帧指标 ETW 采集（替代 PresentMon，见 docs/rust-collector-plan.md §4）。
+//! 帧指标 ETW 采集（替代 PresentMon；契约见 docs/contracts.md）。
 //!
 //! 事件选择（接口事实参考 PresentMon 的 ETW provider 定义，MIT）：
 //! - Microsoft-Windows-DXGI Present_Start/Stop（42/43）、
@@ -24,8 +24,8 @@
 //! 取 [max(提交时刻, 同队列上一包完成时刻), 完成时刻]（PresentMon
 //! GpuTrace 同款近似：队首包视为正在执行）。
 //!
-//! 规范：不写磁盘；会话名与正式版 hwdash-fps 隔离（见 session_name），
-//! 启动前停同名孤儿会话，退出（Drop）停自己的会话，绝不误停正式版的。
+//! 规范：不写磁盘；正式版与并行对照版会话名隔离（见 session_name），
+//! 启动前停同名孤儿会话，退出（Drop）停自己的会话，绝不误停对方的。
 
 use std::collections::{HashMap, VecDeque};
 
@@ -45,8 +45,8 @@ const MAX_CONTEXTS: usize = 512;
 /// 不拿暂停/切走前的旧帧冒充当前帧率。
 const QUERY_STALE_100NS: i64 = 20_000_000;
 
-/// ETW 会话名：与正式版 sidecar 的 hwdash-fps 隔离；并行对照模式再加
-/// 后缀（正式版与对照版同时跑时互不干扰，对照版退出不误停正式版会话）。
+/// ETW 会话名：正式版 hwdash-fps-rust；并行对照模式加后缀
+/// （正式版与对照版同时跑时互不干扰，对照版退出不误停正式版会话）。
 pub fn session_name(parallel: bool) -> &'static str {
     if parallel {
         "hwdash-fps-rust-parallel"
@@ -60,8 +60,8 @@ pub fn session_name(parallel: bool) -> &'static str {
 #[cfg_attr(not(windows), allow(dead_code))]
 static ETW_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// 显式停自己的 ETW 会话（rust/parallel 名，绝不碰正式版
-/// hwdash-fps）。shutdown 路径调用：轮询线程被 detach 时
+/// 显式停自己的 ETW 会话（按 parallel 选名，绝不碰对方会话）。
+/// shutdown 路径调用：轮询线程被 detach 时
 /// FrameSource 的 Drop 未必来得及跑，靠这里保证会话不残留。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn stop_own_session(parallel: bool) {

@@ -1,6 +1,6 @@
 //! 第 0 波冻结契约：数据 / 状态 / 文件三份契约的共享类型。
 //!
-//! 依据：docs/migration/analysis-{frontend,rust,sidecar}.md（对现有实现的逐项核对）。
+//! 依据：docs/contracts.md。
 //! 并行各线只依赖本文件定义的接口；接口变更先改这里并通知集成方，不要在各线私自改签名。
 
 use serde::{Deserialize, Serialize};
@@ -134,7 +134,7 @@ impl Settings {
     pub fn is_horizontal(&self) -> bool {
         self.layout == "horizontal"
     }
-    /// 主面板缩放钳制（前端滚轮范围见 analysis-frontend §3.4；读盘值不钳制，绘制时钳制）。
+    /// 主面板缩放钳制（前端滚轮范围见 docs/contracts.md；读盘值不钳制，绘制时钳制）。
     pub fn zoom_clamped(&self) -> f32 {
         if self.zoom.is_finite() {
             self.zoom.clamp(0.3, 3.0) as f32
@@ -365,7 +365,7 @@ impl WidgetState {
 pub type WidgetStates = BTreeMap<String, WidgetState>;
 
 // ---------------------------------------------------------------------------
-// 卡片种类（8 种独立卡片 id 与旧版一致，见 analysis-rust §3.2）
+// 卡片种类（8 种独立卡片 id 与旧版一致，见 docs/contracts.md）
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -421,12 +421,12 @@ impl CardKind {
 }
 
 // ---------------------------------------------------------------------------
-// 数据契约：sidecar /api/hardware（全部值为字符串，键序 = sidecar 枚举序）
+// 数据契约：采集器快照（全部值为字符串，键名/键序见 docs/contracts.md）
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default)]
 pub struct HardwareSnapshot {
-    /// 保持 sidecar 返回顺序（传感器映射依赖原始顺序，见 docs/KNOWN-FACTS.md §五）。
+    /// 保持采集器产出顺序（传感器映射依赖原始顺序，见 docs/contracts.md）。
     pub values: Vec<(String, String)>,
     /// 本地接收时刻（Unix 毫秒），0 = 从未收到。
     pub fetched_at_ms: u64,
@@ -439,7 +439,7 @@ impl HardwareSnapshot {
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     }
-    /// 前端取值规则：先查原键，再查 `Value.{key}`（见 analysis-frontend §2.0）。
+    /// 前端取值规则：先查原键，再查 `Value.{key}`（见 docs/contracts.md）。
     pub fn get_frontend(&self, key: &str) -> Option<&str> {
         self.get(key).or_else(|| {
             let prefixed = format!("Value.{key}");
@@ -466,7 +466,7 @@ impl HardwareSnapshot {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Weather {
-    /// 图标字符（旧版映射表，见 analysis-rust §2.1 get_weather）。
+    /// 图标字符（旧版映射表，见 docs/contracts.md）。
     pub icon: String,
     pub degree_c: String,
     pub province: String,
@@ -534,8 +534,6 @@ pub struct AppState {
     pub history: History,
     /// 已分离（有持久化记录）的卡片 id，主面板据此隐藏对应卡片。
     pub detached: Vec<String>,
-    /// sidecar 进程是否在运行（守护线程上报）。
-    pub sidecar_running: bool,
     /// 首份真实数据是否已上屏（冷启动计时/显示窗口用）。
     pub first_data_shown: bool,
 }
@@ -552,7 +550,6 @@ impl AppState {
             weather_error: None,
             history: History::default(),
             detached: Vec::new(),
-            sidecar_running: false,
             first_data_shown: false,
         }
     }
@@ -575,12 +572,10 @@ pub enum AppMsg {
     /// 天气目标被清空（省/市任一为空）：窗口线程应清掉已显示的天气。
     /// 经 WM_APP_WEATHER 通道发送。
     WeatherCleared,
-    SidecarRunning(bool),
 }
 
 pub const WM_APP_HARDWARE: u32 = 0x8000 + 1; // WM_APP + 1
 pub const WM_APP_WEATHER: u32 = 0x8000 + 2;
-pub const WM_APP_SIDECAR: u32 = 0x8000 + 3;
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()

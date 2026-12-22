@@ -1,5 +1,5 @@
 //! 文件契约实现（C 线）：三份 JSON 的读写、原子替换、损坏备份、三方合并。
-//! 签名冻结（见 docs/migration/contracts.md）；实现细节可自由发挥，须带单元测试。
+//! 签名冻结（见 docs/contracts.md）；实现细节可自由发挥，须带单元测试。
 //!
 //! 行为移植自旧版 `src-tauri/src/{settings,window_state,widget_window_state}.rs`，
 //! 两处按迁移计划补齐：

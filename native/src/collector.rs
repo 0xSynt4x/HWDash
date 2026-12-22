@@ -1,4 +1,4 @@
-//! Rust 采集层（替代 C# sidecar + LHM，见 docs/rust-collector-plan.md）。
+//! Rust 采集层（默认唯一数据源，替代旧 C# sidecar + LHM；契约见 docs/contracts.md）。
 //!
 //! 第 0+1 阶段：骨架 + Windows API 项（内存/网卡/硬盘/uptime/IP/CPU 负载与频率）。
 //! 第 2 阶段：GPU（NVML 动态加载 + NVAPI 电压/核心功耗）。
@@ -9,10 +9,9 @@
 //! 对照修复：GPU 显存温度走 NVAPI 热传感器（NVML field 82 在消费级
 //! Blackwell 上不报）、硬盘温度补 NVMe 健康日志与 ATA SMART 回退、
 //! 内存条温度走 SMBus SPD5118/TSOD（SmbusPIIX4/SmbusI801 模块）。
-//! 产出与 sidecar `/api/hardware` 相同的键名/格式/键序（字符串值），
+//! 产出与旧 sidecar 相同的键名/格式/键序（字符串值，见 docs/contracts.md），
 //! 未实现的键按 sidecar 缺失口径填 "0"/"--"/""。
 //! 最后阶段：帧指标走 ETW 自研采集（frames.rs，替代 PresentMon）。
-//! 通过环境变量 HWDASH_RUST_COLLECTOR=1 启用，默认仍走 sidecar。
 //!
 //! 规范：不写磁盘（报错由上层写 hwdash-error.log 一行）；只读采集。
 //! 参考来源：Argus（AGPL，仅借鉴接口用法/结构，不复制代码）、
@@ -29,17 +28,11 @@ pub fn env_flag(value: Option<&str>) -> bool {
 }
 
 /// 并行对照模式（HWDASH_PARALLEL=1）：与正式版同时运行逐键对比。
-/// 单实例互斥/窗口类/激活消息加后缀、强制 Rust 采集（不拉 sidecar，
-/// 无 7453 端口冲突）、标题/托盘加"对照版"标识；配置文件名加
-/// -parallel 后缀与正式版隔离（见 config.rs）。无此变量时行为与
-/// 正式版完全一致。
+/// 单实例互斥/窗口类/激活消息/ETW 会话名加后缀、标题/托盘加
+/// "对照版"标识；配置文件名加 -parallel 后缀与正式版隔离
+/// （见 config.rs）。无此变量时行为与正式版完全一致。
 pub fn parallel_enabled() -> bool {
     env_flag(std::env::var("HWDASH_PARALLEL").ok().as_deref())
-}
-
-/// 是否启用 Rust 采集层（HWDASH_RUST_COLLECTOR=1 或并行对照模式）。
-pub fn rust_collector_enabled() -> bool {
-    parallel_enabled() || env_flag(std::env::var("HWDASH_RUST_COLLECTOR").ok().as_deref())
 }
 
 /// 窗口标题/托盘提示名（并行模式加"对照版"便于区分）。
@@ -3312,7 +3305,6 @@ mod win {
 mod win {
     use super::{DiskRow, NicRow};
     use std::collections::HashMap;
-    use std::time::Instant;
     pub fn memory_mb() -> (f64, f64) {
         (0.0, 0.0)
     }

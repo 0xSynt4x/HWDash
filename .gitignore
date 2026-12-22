@@ -2,12 +2,6 @@
 native/target/
 *.pdb
 
-# .NET sidecar
-hwmon-sidecar/bin/
-hwmon-sidecar/obj/
-tests/*/bin/
-tests/*/obj/
-
 # 打包产物
 native/dist-native/
 native/installer/*.exe

@@ -1,6 +1,6 @@
 //! 渲染层：Direct2D 软件光栅（DC RenderTarget + 内存 DIB section），
 //! 不创建任何 GPU 设备、不占显存。坐标为逻辑像素，Renderer 内部按
-//! scale 做变换。签名冻结（见 docs/migration/contracts.md）。
+//! scale 做变换。签名冻结（见 docs/contracts.md）。
 //!
 //! 两种呈现：主窗/卡片窗为分层窗口，`end()` 用 UpdateLayeredWindow
 //! 逐像素 alpha 呈现；设置窗为普通窗口，`end()` 后由调用方在

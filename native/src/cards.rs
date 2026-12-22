@@ -1,9 +1,9 @@
 //! 卡片绘制（第 2 波 A 线）：主题、布局、全部监控卡片。只读 AppState，只管画。
-//! 签名冻结（见 docs/migration/contracts.md）。
+//! 签名冻结（见 docs/contracts.md）。
 //!
-//! 字段/键名/格式化/阈值依据 docs/migration/analysis-frontend.md §1、§2、§7。
+//! 字段/键名/格式化/阈值依据 docs/contracts.md。
 //! 与任务描述的两处出入（以 sidecar 实际键名为准，不编造字段）：
-//! - sidecar 无 1%/0.1% Low、硬盘容量/占用、网卡 IP 键（见 analysis-sidecar.md），
+//! - sidecar 无 1%/0.1% Low、硬盘容量/占用、网卡 IP 键（见 docs/contracts.md），
 //!   Storage 只画盘符/温度/读写速率；Network 只画速率/累计下载。
 //! - UPTIME 卡三读数/三曲线 = CPU 功耗 / GPU 功耗 / FPS（量程 150W/350W/144），
 //!   Frames 卡 = FrameTime/GPU Busy/GPU Lat/CPU Busy 四列（均与旧版一致）。
@@ -12,7 +12,7 @@ use crate::render::{FontFamily, Renderer, TextAlign, TextStyle};
 use std::collections::VecDeque;
 
 // ---------------------------------------------------------------------------
-// 主题（analysis-frontend §1.6 变量表）
+// 主题（docs/contracts.md 变量表）
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]

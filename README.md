@@ -1,22 +1,36 @@
 # HWDash
 
-原生 Win32 硬件监控面板，跑在副屏上实时显示 CPU / GPU / 内存 / 网络 / 存储 / 帧指标。前端为 Rust 原生窗口 + Direct2D 软件光栅渲染，**不占用显存**，无 WebView2、无浏览器内核。
+原生 Win32 硬件监控面板，跑在副屏上实时显示 CPU / GPU / 内存 / 网络 / 存储 / 帧指标。**单 exe**：Rust 原生窗口 + Direct2D 软件光栅渲染，**不占用显存**，无 WebView2、无浏览器内核；传感器采集内嵌在同一进程，无 sidecar、无 .NET 依赖。
 
 ## 功能
 
-- **监控卡片**：CPU（温度/电压/功耗/频率/负载/风扇）、GPU（核心与显存温度、电压/功耗/频率/PCIe/显存）、内存、网络（速率与累计流量）、存储（各盘温度与读写速率）、帧指标（FrameTime / GPU Busy / GPU Lat / CPU Busy）、UPTIME（CPU/GPU 功耗与 FPS 历史曲线）
+- **监控卡片**：CPU（温度/电压/功耗/频率/负载/风扇）、GPU（核心与显存温度、电压/功耗/频率/PCIe/显存）、内存（含 DDR5 内存条温度）、网络（速率与累计流量）、存储（各盘温度与读写速率）、帧指标（FrameTime / GPU Busy / GPU Lat / CPU Busy）、UPTIME（CPU/GPU 功耗与 FPS 历史曲线）
 - **卡片分离与贴附**：卡片可拖出主面板成为独立窗口，拖回抽屉自动贴附；抽屉内拖动带磁性吸附
 - **主面板**：纵向/横向布局、滚轮缩放、托盘显隐、右键菜单（布局/主题/网卡/设置）
 - **设置**：四套主题、卡片配色自定义、卡片改名、天气城市、网卡选择，草稿预览后保存/取消
-- **天气与时钟**：标题栏显示天气、时钟、日期与连接状态灯
-- **低占用**：软件渲染显存占用 0；实测主程序内存约 16 MB，sidecar 约 52 MB（PresentMon 约 6 MB）
+- **天气与时钟**：标题栏显示天气、时钟、日期与状态灯
+- **低占用**：软件渲染显存占用 0；平时不写磁盘，仅报错时往 exe 同目录 `hwdash-error.log` 写一行
 
 ## 运行要求
 
 1. Windows 10/11 x64
-2. **.NET 8 Runtime（x64）**：sidecar 为框架依赖发布，机器必须预装
-3. PawnIO 驱动（可选）：缺少时部分 CPU 和主板传感器可能无法读取，面板状态灯会提示
-4. 管理员权限：读取硬件传感器需要，程序启动时会请求提权
+2. 管理员权限：读取硬件传感器与帧指标需要，程序启动时会请求提权
+3. PawnIO 驱动（可选）：缺少时 CPU 温度/电压/功耗、主板传感器、内存条温度等内核传感器显示缺失，其余采集正常，面板状态灯会提示。驱动本体由 [PawnIO 官方安装器](https://pawnio.eu/) 安装，本程序不安装驱动
+
+无需预装 .NET Runtime 或其他运行时。
+
+## 硬件覆盖
+
+| 部件 | 覆盖 | 数据路径 |
+| --- | --- | --- |
+| CPU | AMD Zen（SMN/SMU 表精确匹配）；Intel 未覆盖 | PawnIO 直读 + Windows API（负载/频率） |
+| GPU | NVIDIA；AMD/Intel 未覆盖 | NVML + NVAPI（电压/显存温度/核心功耗） |
+| 主板 | IT8696E（CHIP/VRM/电压/风扇）；其他 SuperIO 未覆盖 | PawnIO LpcIO |
+| 内存 | 占用 + DDR5 内存条温度 | Windows API + SMBus |
+| 网卡 / 硬盘 | 速率/累计流量；NVMe/SATA SMART 温度与读写速率 | Windows API / 存储 IOCTL |
+| 帧指标 | 前台进程 FPS 与四项帧指标 | 进程内 ETW 会话 |
+
+未覆盖的硬件对应读数显示缺失，不会套用相邻型号的布局编造数值。
 
 ## 使用
 
@@ -35,50 +49,45 @@
 ## 架构
 
 ```
-HWDash.exe            Rust 原生前端（native/）
+HWDash.exe            Rust 单 exe（native/）
   Win32 窗口 + Direct2D 软件光栅 → 内存位图 → 分层窗口呈现
   托盘、卡片拖放/贴附/吸附、设置窗口、配置读写
-        │ HTTP localhost:7453（500ms 轮询）
-hwdash-sidecar.exe    C# .NET 8 传感器服务（hwmon-sidecar/）
-  LibreHardwareMonitorLib 读取 CPU/GPU/主板/内存/硬盘/网卡传感器
-  PawnIO 驱动通信、PresentMon 帧指标采集
-PresentMon64.exe      Intel PresentMon，帧时间/FPS 数据来源
+  内嵌采集层（后台线程，500ms 快照）：
+    PawnIO 直读（AMD CPU SMN/SMU、IT8696E 主板、DDR5 SMBus）
+    NVML + NVAPI（NVIDIA GPU）
+    Windows API（内存/网卡/硬盘 SMART/CPU 负载）
+    ETW 会话（帧指标）
 ```
 
-- 前端与 sidecar 同目录部署，sidecar 由前端拉起并守护（崩溃自动重启、父进程退出自清理）
-- 锁屏或全部窗口隐藏时暂停轮询，恢复后立即刷新
+- 锁屏或全部窗口隐藏时暂停采集，恢复后立即刷新
 - 单实例运行，重复启动会激活已有窗口
+- 数据键名/格式契约见 [docs/contracts.md](docs/contracts.md)
 
 ## 从源码构建
 
-前置：Rust 工具链（MSVC target）、.NET 8 SDK、NSIS（打安装包时）。
-
-```powershell
-# 一键构建：前端 + sidecar + 安装包，产物在 native\dist-native\ 与 native\installer\
-powershell -ExecutionPolicy Bypass -File native\build-release.ps1
-```
-
-分别构建：
+前置：Rust 工具链（MSVC target）；打安装包另需 NSIS。
 
 ```powershell
 cd native && cargo build --release --target x86_64-pc-windows-msvc
-cd hwmon-sidecar && powershell -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+一键打包（构建 + NSIS 安装包，产物在 `native\dist-native\` 与 `native\installer\`）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File native\build-release.ps1
 ```
 
 ## 仓库结构
 
 ```
-native/           Rust 原生前端（窗口、渲染、卡片、设置、配置）
-  resources/      PresentMon 与许可文本
+native/           Rust 单 exe（窗口、渲染、卡片、设置、配置、采集层）
+  resources/      PawnIO 签名模块与许可声明
   installer/      NSIS 安装脚本
-hwmon-sidecar/    C# 传感器服务
-tests/            sidecar 内存回归测试
-docs/migration/   数据契约与验收清单
-scripts/          资源占用测量脚本
+docs/             数据契约、验收状态、采集层设计记录
+scripts/          版本递增与资源占用测量脚本
 ```
 
-## 致谢
+## 致谢与许可
 
-- [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) — 硬件传感器读取
-- [PresentMon](https://github.com/GameTechDev/PresentMon) — 帧指标采集（许可文本随包附带）
-- [PawnIO](https://pawnio.eu/) — 内核驱动通信
+- [PawnIO](https://pawnio.eu/) — 内核驱动通信；随包嵌入的 PawnIO.Modules 签名模块为 LGPL-2.1-or-later，声明与许可证全文见 `native/resources/pawnio/NOTICE.md` 与同目录 `COPYING`，随包分发
+- 传感器寄存器布局参考了 LibreHardwareMonitor 与 Argus 的公开资料（未复制其代码）；帧指标口径对齐 PresentMon 的指标定义
