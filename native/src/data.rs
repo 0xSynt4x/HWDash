@@ -768,6 +768,16 @@ fn stop_etw_session() {
 // HTTP（ureq 3 + native-tls/Schannel；三个 Agent 分开，超时不可共用，见 analysis-rust §1.9）
 // ---------------------------------------------------------------------------
 
+/// ureq 3 的 TLS provider 默认是 Rustls 且「永不自动切换」：只开 native-tls
+/// feature 不设 provider，https 请求会直接 panic（实机首跑天气线程崩溃、
+/// panic=abort 连带整进程一闪而过）。三个 Agent 都显式指定 NativeTls
+/// （Windows 上即 Schannel）。
+fn native_tls_config() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .build()
+}
+
 fn hardware_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
@@ -779,6 +789,7 @@ fn hardware_agent() -> &'static ureq::Agent {
                 // 本地 sidecar 必须直连：不走环境变量代理（ureq 默认读 env 代理，
                 // HTTP_PROXY 误配会把 localhost 请求送去代理而全灭）。
                 .proxy(None)
+                .tls_config(native_tls_config())
                 // 状态码自己查（见 http_get_text），不用 ureq 的 StatusCode 错误。
                 .http_status_as_error(false)
                 .build(),
@@ -796,6 +807,7 @@ fn hdd_agent() -> &'static ureq::Agent {
                 .timeout_connect(Some(Duration::from_millis(500)))
                 .max_idle_connections_per_host(2)
                 .proxy(None)
+                .tls_config(native_tls_config())
                 .http_status_as_error(false)
                 .build(),
         )
@@ -813,6 +825,7 @@ fn weather_agent() -> &'static ureq::Agent {
                     env!("CARGO_PKG_VERSION"),
                     " (https://github.com/0xSynt4x/HWDash)"
                 ))
+                .tls_config(native_tls_config())
                 .http_status_as_error(false)
                 .build(),
         )
@@ -1306,6 +1319,27 @@ fn weather_loop(control: &PollControl) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 联网冒烟（手动跑：cargo test -- --ignored weather_https）：
+    /// 验证 https 经 NativeTls 真能通，不只是配置对。
+    #[test]
+    #[ignore]
+    fn weather_https_smoke() {
+        let w = fetch_weather("广东", "深圳").expect("weather fetch");
+        assert!(!w.degree_c.is_empty());
+    }
+
+    #[test]
+    fn agents_use_native_tls_provider() {
+        // 回归：ureq 默认 Rustls provider + 只开 native-tls feature 时
+        // https 请求 panic（实机首跑崩溃）。三个 Agent 必须显式 NativeTls。
+        for agent in [hardware_agent(), hdd_agent(), weather_agent()] {
+            assert_eq!(
+                agent.config().tls_config().provider(),
+                ureq::tls::TlsProvider::NativeTls
+            );
+        }
+    }
 
     #[test]
     fn parse_hardware_keeps_order_and_stringifies_values() {

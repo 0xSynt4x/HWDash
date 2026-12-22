@@ -49,4 +49,5 @@ lto = true
 strip = true
 opt-level = 3
 codegen-units = 1
-panic = "abort"
+# panic 保持 unwind：wndproc 的 catch_unwind 与后台线程隔离都依赖它，
+# abort 会让任一线程 panic 直接杀掉整个进程（实机首跑已验证）。
