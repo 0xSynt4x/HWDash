@@ -296,7 +296,10 @@ impl Tray {
     }
 
     fn notify(&self, message: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE) -> bool {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HINSTANCE;
         use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::Shell::{
             Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NOTIFYICONDATAW,
         };
@@ -309,9 +312,15 @@ impl Tray {
         data.uID = 1;
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = WM_APP_TRAY;
-        // 图标暂用系统 IDI_APPLICATION；待嵌入应用 ico 资源后改 LoadIconW
-        // 读资源 id（与安装包图标一致，多 DPI 尺寸由系统缩放）。
-        data.hIcon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+        // 优先用嵌入的 app.ico 资源（id 1，见 native/app.rc，多尺寸由系统
+        // 按 DPI 选）；资源缺失（开发构建未嵌）回退系统图标。
+        data.hIcon = unsafe {
+            let module = GetModuleHandleW(None).ok();
+            let instance = module.map(|m| HINSTANCE(m.0));
+            LoadIconW(instance, PCWSTR(1 as *const u16))
+                .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+                .unwrap_or_default()
+        };
         // szTip 128 个 u16，截断到 127 字符留 NUL。
         for (dst, src) in data
             .szTip

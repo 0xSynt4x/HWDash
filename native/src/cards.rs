@@ -1,7 +1,20 @@
 //! 卡片绘制（第 2 波 A 线）：主题、布局、全部监控卡片。只读 AppState，只管画。
 //! 签名冻结（见 docs/migration/contracts.md）。
-use crate::contract::{AppState, CardKind, Color, RectF, Settings};
-use crate::render::Renderer;
+//!
+//! 字段/键名/格式化/阈值依据 docs/migration/analysis-frontend.md §1、§2、§7。
+//! 与任务描述的两处出入（以 sidecar 实际键名为准，不编造字段）：
+//! - sidecar 无 1%/0.1% Low、硬盘容量/占用、网卡 IP 键（见 analysis-sidecar.md），
+//!   Frames 卡改为 FPS 大字 + FrameTime/GPU Busy/GPU Lat/CPU Busy 四项真实指标；
+//!   Storage 只画盘符/温度/读写速率；Network 只画速率/累计下载。
+//! - History 第三条曲线按 contract::History 的 mem 字段画内存占用 %（量程 0–100），
+//!   CPU/GPU 沿用旧版功耗量程 0–150W / 0–350W；FPS 读数移至 Frames 卡大字。
+use crate::contract::{AppState, CardKind, Color, ConnStatus, RectF, Settings};
+use crate::render::{FontFamily, Renderer, TextAlign, TextStyle};
+use std::collections::VecDeque;
+
+// ---------------------------------------------------------------------------
+// 主题（analysis-frontend §1.6 变量表）
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
@@ -17,26 +30,1887 @@ pub struct Theme {
     pub bad: Color,
 }
 
+/// Theme 冻结字段之外的旧版变量（渐变、图表色、次强调色、分隔线），内部使用。
+#[derive(Debug, Clone, Copy)]
+struct Extras {
+    accent2: Color,
+    grad1: Color,
+    grad2: Color,
+    border: Color,
+    chart_cpu: Color,
+    chart_gpu: Color,
+    chart_fps: Color,
+}
+
+fn hex(s: &str) -> Color {
+    Color::from_hex(s).unwrap_or(Color::rgb(0.0, 0.0, 0.0))
+}
+fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
+    Color::rgba(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a)
+}
+
+/// bg=bg-main、panel=glass-bg、panel_border=glass-border、text=text-primary、
+/// muted=text-secondary、track=border-color、good=success、warn=warning、bad=danger。
+/// 未知主题回 dark（与旧版无 class 用 :root 一致）。
 pub fn theme_for(settings: &Settings) -> Theme {
-    let _ = settings;
-    unimplemented!()
+    match settings.theme.as_str() {
+        "light" => Theme {
+            bg: hex("#f5f6f8"),
+            panel: rgba(255, 255, 255, 0.85),
+            panel_border: rgba(0, 0, 0, 0.08),
+            text: hex("#1a1d24"),
+            muted: hex("#6b7280"),
+            accent: hex("#0088ff"),
+            track: rgba(0, 0, 0, 0.08),
+            good: hex("#00c853"),
+            warn: hex("#ff9100"),
+            bad: hex("#ff1744"),
+        },
+        "tesla" => Theme {
+            bg: hex("#121212"),
+            panel: rgba(35, 35, 38, 0.8),
+            panel_border: rgba(255, 255, 255, 0.08),
+            text: hex("#ffffff"),
+            muted: hex("#a5a5a5"),
+            accent: hex("#e82127"),
+            track: rgba(255, 255, 255, 0.06),
+            good: hex("#34c759"),
+            warn: hex("#ff9500"),
+            bad: hex("#ff3b30"),
+        },
+        "ferrari" => Theme {
+            bg: hex("#fafafa"),
+            panel: rgba(255, 255, 255, 0.9),
+            panel_border: rgba(239, 26, 45, 0.15),
+            text: hex("#0c0c0c"),
+            muted: hex("#666666"),
+            accent: hex("#ef1a2d"),
+            track: rgba(0, 0, 0, 0.08),
+            good: hex("#00a650"),
+            warn: hex("#ff8c00"),
+            bad: hex("#ef1a2d"),
+        },
+        _ => Theme {
+            // dark（默认 :root）
+            bg: hex("#0f1115"),
+            panel: rgba(25, 28, 35, 0.7),
+            panel_border: rgba(255, 255, 255, 0.1),
+            text: hex("#f0f0f5"),
+            muted: hex("#8a919c"),
+            accent: hex("#00d4ff"),
+            track: rgba(255, 255, 255, 0.08),
+            good: hex("#00d491"),
+            warn: hex("#ffb347"),
+            bad: hex("#ff4d6a"),
+        },
+    }
+}
+
+fn extras_for(settings: &Settings) -> Extras {
+    match settings.theme.as_str() {
+        "light" => Extras {
+            accent2: hex("#00c853"),
+            grad1: rgba(0, 136, 255, 0.06),
+            grad2: rgba(255, 107, 53, 0.04),
+            border: rgba(0, 0, 0, 0.08),
+            chart_cpu: hex("#d500f9"),
+            chart_gpu: hex("#00b0ff"),
+            chart_fps: hex("#ffd600"),
+        },
+        "tesla" => Extras {
+            accent2: hex("#34c759"),
+            grad1: rgba(232, 33, 39, 0.05),
+            grad2: rgba(0, 0, 0, 0.08),
+            border: rgba(255, 255, 255, 0.06),
+            chart_cpu: hex("#ff3b30"),
+            chart_gpu: hex("#007aff"),
+            chart_fps: hex("#34c759"),
+        },
+        "ferrari" => Extras {
+            accent2: hex("#000000"),
+            grad1: rgba(239, 26, 45, 0.06),
+            grad2: rgba(255, 242, 0, 0.05),
+            border: rgba(0, 0, 0, 0.08),
+            chart_cpu: hex("#ef1a2d"),
+            chart_gpu: hex("#000000"),
+            chart_fps: hex("#ffd700"),
+        },
+        _ => Extras {
+            accent2: hex("#00ff88"),
+            grad1: rgba(0, 212, 255, 0.06),
+            grad2: rgba(255, 0, 128, 0.04),
+            border: rgba(255, 255, 255, 0.08),
+            chart_cpu: hex("#91ade8"),
+            chart_gpu: hex("#83c0a6"),
+            chart_fps: hex("#dec784"),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 阈值变色（utils/colors.ts，analysis §2.1）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Metric {
+    Temp,
+    Dimm,
+    Fan,
+    Load,
+    VoltCpu,
+    VoltGpu,
+    Ram,
+}
+
+impl Metric {
+    fn thresholds(self) -> [f64; 3] {
+        match self {
+            Metric::Temp => [55.0, 70.0, 80.0],
+            Metric::Dimm => [45.0, 45.0, 55.0], // 跳过 success 档
+            Metric::Fan => [1000.0, 1200.0, 1500.0],
+            Metric::Load => [15.0, 50.0, 80.0],
+            Metric::VoltCpu => [1.1, 1.2, 1.3],
+            Metric::VoltGpu => [0.9, 0.95, 1.05],
+            Metric::Ram => [50.0, 75.0, 85.0],
+        }
+    }
+}
+
+/// getValueColor：<t0 主色 / <t1 success / <t2 warning / ≥t2 danger。缺失回 muted。
+fn value_color(theme: &Theme, val: Option<f64>, metric: Metric) -> Color {
+    let Some(v) = val.filter(|v| v.is_finite()) else {
+        return theme.muted;
+    };
+    let t = metric.thresholds();
+    if v < t[0] {
+        theme.text
+    } else if v < t[1] {
+        theme.good
+    } else if v < t[2] {
+        theme.warn
+    } else {
+        theme.bad
+    }
+}
+
+/// getGlowColor（温度竖条）：第一档为 accent 而非主色。
+fn glow_color(theme: &Theme, val: Option<f64>, metric: Metric) -> Color {
+    let Some(v) = val.filter(|v| v.is_finite()) else {
+        return theme.muted;
+    };
+    let t = metric.thresholds();
+    if v < t[0] {
+        theme.accent
+    } else if v < t[1] {
+        theme.good
+    } else if v < t[2] {
+        theme.warn
+    } else {
+        theme.bad
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 格式化纯函数
+// ---------------------------------------------------------------------------
+
+/// 硬盘速率 fmtRate：非有限/缺失 → "0.0"；≥100 取整；<100 一位小数。
+fn fmt_rate(val: Option<f64>) -> String {
+    match val.filter(|v| v.is_finite()) {
+        Some(v) if v >= 100.0 => format!("{}", v.round() as i64),
+        Some(v) => format!("{v:.1}"),
+        None => "0.0".to_string(),
+    }
+}
+
+/// 帧指标：字符串恰为 "0" 显示 "--"（"0.0" 不转，旧版原文逻辑）。
+fn fmt_frame(raw: &str) -> &str {
+    if raw == "0" {
+        "--"
+    } else {
+        raw
+    }
+}
+
+/// 内存占用 %：总量（已用+空闲，MB）≤0 或缺失 → None（显示 "—"）。
+fn mem_usage_pct(used_mb: Option<f64>, free_mb: Option<f64>) -> Option<f64> {
+    let used = used_mb?;
+    let total = used + free_mb?;
+    if total <= 0.0 {
+        return None;
+    }
+    Some((used / total * 100.0).clamp(0.0, 100.0))
+}
+
+/// 显存占用 %：优先 SVMEMUSAGE（>0），否则 SUSEDVMEM/(SUSEDVMEM+SFREEVEM)。
+/// 注意空闲键名拼写 SFREEVEM（少一个 M，旧版原文）。
+fn vram_usage_pct(usage: Option<f64>, used: Option<f64>, free: Option<f64>) -> Option<f64> {
+    if let Some(u) = usage.filter(|u| *u > 0.0) {
+        return Some(u);
+    }
+    let used = used?;
+    let total = used + free?;
+    if total <= 0.0 {
+        return Some(0.0);
+    }
+    Some(used / total * 100.0)
+}
+
+fn fmt_clock(hour: u32, minute: u32) -> String {
+    format!("{hour:02}:{minute:02}")
+}
+
+/// 日期格式 YYYY/MM DD（月日之间是空格，旧版原文）。
+fn fmt_date(year: i32, month: u32, day: u32) -> String {
+    format!("{year:04}/{month:02} {day:02}")
+}
+
+/// 状态灯颜色（§2.8）：未连接红 #FF0055；已连接但 PawnIO missing/unknown 黄
+/// #FFB347；否则绿 #00FF00。
+fn status_color(conn: ConnStatus, pawnio: Option<&str>) -> Color {
+    if conn != ConnStatus::Connected {
+        return hex("#FF0055");
+    }
+    match pawnio {
+        Some("ok") => hex("#00FF00"),
+        _ => hex("#FFB347"), // missing / unknown / 缺失
+    }
+}
+
+/// 历史曲线点：量程 [0, max] 钳制，最新点贴右缘（capacity 定宽步距）。
+fn series_points(
+    values: &VecDeque<f32>,
+    rect: RectF,
+    max: f32,
+    capacity: usize,
+) -> Vec<(f32, f32)> {
+    if values.is_empty() || rect.w <= 0.0 || rect.h <= 0.0 || max <= 0.0 {
+        return Vec::new();
+    }
+    let cap = capacity.max(2);
+    let step = rect.w / (cap - 1) as f32;
+    let n = values.len();
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let x = rect.right() - (n - 1 - i) as f32 * step;
+            let frac = (v / max).clamp(0.0, 1.0);
+            (x, rect.bottom() - frac * rect.h)
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// 布局（analysis §1.2/§1.3）
+// ---------------------------------------------------------------------------
+
+const PAD: f32 = 16.0;
+const HEADER_H: f32 = 56.0;
+const GAP: f32 = 8.0;
+const CPU_GPU_H: f32 = 164.0;
+const FRAMES_H: f32 = 72.0;
+const MEMORY_H: f32 = 46.0;
+const NETWORK_H: f32 = 66.0;
+const HISTORY_MIN_V: f32 = 88.0;
+const HISTORY_MIN_H: f32 = 76.0;
+
+/// 已发现硬盘编号（SDISK{i}NAME 非空，i=1..8）。
+fn disk_indices(state: &AppState) -> Vec<u32> {
+    (1..=8)
+        .filter(|i| {
+            state
+                .hardware
+                .get_frontend(&format!("SDISK{i}NAME"))
+                .is_some_and(|v| !v.trim().is_empty())
+        })
+        .collect()
+}
+
+fn storage_height(disk_rows: usize) -> f32 {
+    // header 20 + 每行 18 + 上下 padding 8
+    28.0 + disk_rows.max(1) as f32 * 18.0
+}
+
+fn system_height(disk_rows: usize) -> f32 {
+    // MEM 51 + NET 54 + STORAGE header 20 + 盘行 + 段间隙 8 + padding 8
+    141.0 + disk_rows.max(1) as f32 * 18.0
+}
+
+fn disk_rows(state: &AppState, cols: usize) -> usize {
+    let n = disk_indices(state).len();
+    if n == 0 {
+        1
+    } else {
+        n.div_ceil(cols.max(1))
+    }
 }
 
 /// 主窗口内各卡片矩形（逻辑像素，含标题栏区之外的卡片区），供绘制与命中测试共用。
 /// size 为窗口逻辑尺寸（已除以 zoom 的画布尺寸）。
+///
+/// 纵向：标题栏 + cpu/gpu/system/frames 纵向栈（gap 8），history 吃剩余高度
+/// （最小 88）。横向：左列 250（标题+memory/storage/network 贴底），右列
+/// cpu/gpu 并排，下方 frames+history。已分离卡片不占位、其余补位；
+/// 纵向 system 与横向 memory/network/storage 互斥出现（与旧版一致）。
+/// 横向无硬盘（已有数据且 SDISK 全空）时 storage 卡不出现（旧版返回 null）。
 pub fn main_card_rects(state: &AppState, size: (f32, f32)) -> Vec<(CardKind, RectF)> {
-    let _ = (state, size);
-    unimplemented!()
+    let settings = state.effective_settings();
+    let w = size.0.max(0.0);
+    let h = size.1.max(0.0);
+    if settings.is_horizontal() {
+        horizontal_rects(state, w, h)
+    } else {
+        vertical_rects(state, w, h)
+    }
+}
+
+fn vertical_rects(state: &AppState, w: f32, h: f32) -> Vec<(CardKind, RectF)> {
+    let x = PAD;
+    let cw = (w - PAD * 2.0).max(0.0);
+    let top = PAD + GAP + HEADER_H + GAP; // pt-2 + 标题栏 + gap
+    let bottom = (h - PAD).max(top);
+    let avail = bottom - top;
+
+    let mut fixed: Vec<(CardKind, f32)> = Vec::new();
+    for (kind, natural) in [
+        (CardKind::Cpu, CPU_GPU_H),
+        (CardKind::Gpu, CPU_GPU_H),
+        (CardKind::System, system_height(disk_rows(state, 2))),
+        (CardKind::Frames, FRAMES_H),
+    ] {
+        if !state.is_detached(kind) {
+            fixed.push((kind, natural));
+        }
+    }
+    let has_history = !state.is_detached(CardKind::History);
+    let fixed_sum: f32 = fixed.iter().map(|(_, hh)| hh).sum();
+    let gaps = GAP * (fixed.len() as f32 + if has_history { 1.0 } else { -1.0 }).max(0.0);
+
+    // 空间不足时等比压缩固定卡，history 至少保留最小高。
+    let history_reserve = if has_history { HISTORY_MIN_V } else { 0.0 };
+    let scale = if fixed_sum > 0.0 && fixed_sum + gaps + history_reserve > avail {
+        ((avail - gaps - history_reserve) / fixed_sum).clamp(0.3, 1.0)
+    } else {
+        1.0
+    };
+
+    let mut out = Vec::new();
+    let mut y = top;
+    for (kind, natural) in &fixed {
+        let ch = natural * scale;
+        out.push((*kind, RectF::new(x, y, cw, ch)));
+        y += ch + GAP;
+    }
+    if has_history {
+        let hh = (bottom - y).max(0.0);
+        out.push((CardKind::History, RectF::new(x, y, cw, hh)));
+    }
+    out
+}
+
+fn horizontal_rects(state: &AppState, w: f32, h: f32) -> Vec<(CardKind, RectF)> {
+    let x = PAD;
+    let cw = (w - PAD * 2.0).max(0.0);
+    let top = PAD + GAP; // pt-2
+    let bottom = (h - PAD - 4.0).max(top); // pb-1
+    let avail = bottom - top;
+
+    let left_w = 250.0_f32.min(cw);
+    let right_x = x + left_w + 16.0;
+    let right_w = (cw - left_w - 16.0).max(0.0);
+
+    // 左列卡片（标题栏占 HEADER_H，卡片组贴底）。
+    let no_disks = state.hardware.fetched_at_ms > 0 && disk_indices(state).is_empty();
+    let mut left: Vec<(CardKind, f32)> = Vec::new();
+    for (kind, natural) in [
+        (CardKind::Memory, MEMORY_H),
+        (CardKind::Storage, storage_height(disk_rows(state, 2))),
+        (CardKind::Network, NETWORK_H),
+    ] {
+        if state.is_detached(kind) || (kind == CardKind::Storage && no_disks) {
+            continue;
+        }
+        left.push((kind, natural));
+    }
+    let left_cards_h: f32 =
+        left.iter().map(|(_, hh)| hh).sum::<f32>() + GAP * (left.len().saturating_sub(1)) as f32;
+    let left_total = HEADER_H
+        + if left.is_empty() {
+            0.0
+        } else {
+            GAP + left_cards_h
+        };
+
+    let right: Vec<CardKind> = [CardKind::Cpu, CardKind::Gpu]
+        .into_iter()
+        .filter(|k| !state.is_detached(*k))
+        .collect();
+    let has_frames = !state.is_detached(CardKind::Frames);
+    let has_history = !state.is_detached(CardKind::History);
+
+    let natural_top = left_total.max(if right.is_empty() { 0.0 } else { CPU_GPU_H });
+    let below_min = (if has_frames { FRAMES_H + 12.0 } else { 0.0 })
+        + if has_history {
+            HISTORY_MIN_H + 12.0
+        } else {
+            0.0
+        };
+    let top_h = natural_top.min((avail - below_min).max(60.0)).max(0.0);
+
+    let mut out = Vec::new();
+    // 左列贴底补位。
+    let mut y = top + top_h - left_cards_h;
+    for (kind, ch) in &left {
+        out.push((*kind, RectF::new(x, y, left_w, *ch)));
+        y += ch + GAP;
+    }
+    // 右列 cpu/gpu 并排；只剩一张占满整列。
+    match right.len() {
+        2 => {
+            let each = ((right_w - 16.0) / 2.0).max(0.0);
+            out.push((right[0], RectF::new(right_x, top, each, top_h)));
+            out.push((
+                right[1],
+                RectF::new(right_x + each + 16.0, top, each, top_h),
+            ));
+        }
+        1 => out.push((right[0], RectF::new(right_x, top, right_w, top_h))),
+        _ => {}
+    }
+
+    let mut y = top + top_h;
+    if has_frames {
+        y += 12.0;
+        out.push((CardKind::Frames, RectF::new(x, y, cw, FRAMES_H)));
+        y += FRAMES_H;
+    }
+    if has_history {
+        y += 12.0;
+        let hh = (bottom - y).max(0.0);
+        out.push((CardKind::History, RectF::new(x, y, cw, hh)));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 绘制上下文与通用组件
+// ---------------------------------------------------------------------------
+
+struct Ctx<'a> {
+    state: &'a AppState,
+    settings: &'a Settings,
+    theme: Theme,
+    extras: Extras,
+}
+
+impl<'a> Ctx<'a> {
+    fn new(state: &'a AppState) -> Self {
+        let settings = state.effective_settings();
+        Self {
+            state,
+            settings,
+            theme: theme_for(settings),
+            extras: extras_for(settings),
+        }
+    }
+    /// 显示字符串（缺失/空串回 fallback，区分 "0"/"--"/"—" 由调用方选）。
+    fn disp(&self, key: &str, fallback: &str) -> String {
+        self.state.hardware.display(key, fallback)
+    }
+    fn num(&self, key: &str) -> Option<f64> {
+        self.state.hardware.f64(key).filter(|v| v.is_finite())
+    }
+}
+
+fn style(size: f32, color: Color, family: FontFamily) -> TextStyle {
+    TextStyle::new(size, color).family(family)
+}
+
+fn text(r: &mut Renderer, rect: RectF, s: &str, st: TextStyle) {
+    r.text(rect, s, &st);
+}
+
+/// 卡片通用外观：圆角 6、panel 底、配色 tint、1px 边框（§1.4）。
+fn panel_bg(r: &mut Renderer, ctx: &Ctx, kind: CardKind, rect: RectF) {
+    r.fill_rounded(rect, 6.0, ctx.theme.panel);
+    let palette = &ctx.settings.card_palette;
+    if palette.enabled {
+        if let Some(c) = Color::from_hex(palette.colors.get(kind)) {
+            let alpha = (palette.strength.clamp(0.0, 12.0) / 100.0) as f32;
+            r.fill_rounded(rect, 6.0, c.with_alpha(alpha));
+        }
+    }
+    r.stroke_rounded(rect.inset(0.5, 0.5), 6.0, ctx.theme.panel_border, 1.0);
+}
+
+/// PanelHeader：15px 等宽大写标题（accent）+ 右侧文本 + 底边框。返回内容起始 y。
+fn panel_header(
+    r: &mut Renderer,
+    ctx: &Ctx,
+    rect: RectF,
+    title: &str,
+    right: Option<(&str, Color)>,
+) -> f32 {
+    let inner = rect.inset(10.0, 0.0);
+    let y = rect.y + 4.0;
+    let right_w = if right.is_some() { inner.w * 0.45 } else { 0.0 };
+    text(
+        r,
+        RectF::new(inner.x, y, inner.w - right_w, 18.0),
+        &title.to_uppercase(),
+        style(15.0, ctx.theme.accent, FontFamily::Mono).bold(),
+    );
+    if let Some((s, color)) = right {
+        text(
+            r,
+            RectF::new(inner.right() - right_w, y + 3.0, right_w, 14.0),
+            s,
+            style(11.0, color, FontFamily::Digital).align(TextAlign::Right),
+        );
+    }
+    let line_y = y + 19.0;
+    r.line(
+        inner.x,
+        line_y,
+        inner.right(),
+        line_y,
+        ctx.extras
+            .border
+            .with_alpha(ctx.extras.border.a * 0.5 + 0.04),
+        1.0,
+    );
+    line_y + 2.0
+}
+
+/// StatRow：14px，标签左（muted，宽 96 或窄卡自适应）、值右（Digital）+ 单位。
+#[allow(clippy::too_many_arguments)]
+fn stat_row(
+    r: &mut Renderer,
+    ctx: &Ctx,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &str,
+    value: &str,
+    unit: &str,
+    color: Color,
+) {
+    let label_w = if w < 210.0 { 52.0 } else { 96.0 };
+    text(
+        r,
+        RectF::new(x + 4.0, y, label_w, h),
+        label,
+        style(14.0, ctx.theme.muted, FontFamily::Mono),
+    );
+    let unit_style = style(11.0, ctx.theme.muted.with_alpha(0.7), FontFamily::Mono);
+    let unit_w = if unit.is_empty() {
+        0.0
+    } else {
+        r.measure_text(unit, &unit_style).0 + 3.0
+    };
+    let vx = x + label_w + 4.0;
+    text(
+        r,
+        RectF::new(vx, y, (x + w - unit_w - vx).max(0.0), h),
+        value,
+        style(14.0, color, FontFamily::Digital).align(TextAlign::Right),
+    );
+    if !unit.is_empty() {
+        text(
+            r,
+            RectF::new(x + w - unit_w + 3.0, y + 2.0, unit_w - 3.0, h - 2.0),
+            unit,
+            unit_style,
+        );
+    }
+}
+
+/// 横向进度条：frac=None 只画轨道（值缺失不画满条）。
+fn hbar(r: &mut Renderer, rect: RectF, frac: Option<f64>, color: Color, track: Color) {
+    r.fill_rounded(rect, rect.h / 2.0, track.with_alpha(track.a.max(0.12)));
+    if let Some(f) = frac.filter(|f| f.is_finite()) {
+        let w = rect.w * (f.clamp(0.0, 1.0) as f32);
+        if w > 0.5 {
+            r.fill_rounded(RectF::new(rect.x, rect.y, w, rect.h), rect.h / 2.0, color);
+        }
+    }
+}
+
+/// 温度竖条：16×36 容器自底向上填充，高度 min(100,temp)%。
+fn temp_bar(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, temp: Option<f64>) {
+    let rect = RectF::new(x, y, 16.0, 36.0);
+    r.fill_rounded(rect, 2.0, rgba(255, 255, 255, 0.05));
+    r.stroke_rounded(rect.inset(0.5, 0.5), 2.0, ctx.extras.border, 1.0);
+    if let Some(t) = temp.filter(|t| t.is_finite()) {
+        let frac = (t.min(100.0).max(0.0) / 100.0) as f32;
+        let fh = (rect.h - 2.0) * frac;
+        if fh > 0.5 {
+            let c = glow_color(&ctx.theme, temp, Metric::Temp);
+            r.fill_rounded(
+                RectF::new(rect.x + 1.0, rect.bottom() - 1.0 - fh, rect.w - 2.0, fh),
+                1.5,
+                c,
+            );
+        }
+    }
+}
+
+/// 大温度字 + °C 单位。返回占用宽度（供后续元素排版，粗估）。
+fn big_temp(
+    r: &mut Renderer,
+    ctx: &Ctx,
+    x: f32,
+    y: f32,
+    value: &str,
+    color: Color,
+    size: f32,
+) -> f32 {
+    let st = style(size, color, FontFamily::Digital);
+    let vw = r.measure_text(value, &st).0;
+    text(r, RectF::new(x, y, vw + 4.0, size + 4.0), value, st);
+    text(
+        r,
+        RectF::new(x + vw + 2.0, y + size * 0.45, 26.0, 16.0),
+        "°C",
+        style(13.0, ctx.theme.muted.with_alpha(0.7), FontFamily::Mono),
+    );
+    vw + 20.0
+}
+
+// ---------------------------------------------------------------------------
+// 主面板
+// ---------------------------------------------------------------------------
+
+/// 本地时间 (年, 月, 日, 时, 分)。Windows 用 GetLocalTime（kernel32 直接声明，
+/// 不依赖 windows crate feature）；非 Windows 用 UTC 手算占位（仅测试构建）。
+#[cfg(windows)]
+fn local_now() -> (i32, u32, u32, u32, u32) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        _day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        _second: u16,
+        _millis: u16,
+    }
+    extern "system" {
+        fn GetLocalTime(st: *mut SystemTime);
+    }
+    let mut st = SystemTime::default();
+    unsafe { GetLocalTime(&mut st) };
+    (
+        st.year as i32,
+        st.month as u32,
+        st.day as u32,
+        st.hour as u32,
+        st.minute as u32,
+    )
+}
+
+#[cfg(not(windows))]
+fn local_now() -> (i32, u32, u32, u32, u32) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    civil_from_unix(secs)
+}
+
+/// Unix 秒 → UTC 民用日期时间（Howard Hinnant 算法）。
+fn civil_from_unix(secs: i64) -> (i32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (hour, minute) = ((rem / 3600) as u32, ((rem % 3600) / 60) as u32);
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if month <= 2 { y + 1 } else { y } as i32;
+    (year, month, day, hour, minute)
 }
 
 /// 绘制整个主面板（背景、标题/天气/时钟、状态灯、全部未分离卡片）。
 pub fn draw_main(renderer: &mut Renderer, state: &AppState, size: (f32, f32)) {
-    let _ = (renderer, state, size);
-    unimplemented!()
+    let ctx = Ctx::new(state);
+    let (w, h) = (size.0.max(0.0), size.1.max(0.0));
+
+    // 背景：bg 纯色 + 两层径向渐变近似（同心圆低 alpha 叠加柔化边缘）。
+    renderer.fill_rect(RectF::new(0.0, 0.0, w, h), ctx.theme.bg);
+    for (cx, cy, color) in [
+        (w * 0.2, h * 0.3, ctx.extras.grad1),
+        (w * 0.8, h * 0.7, ctx.extras.grad2),
+    ] {
+        let radius = w.max(h) * 0.4;
+        for (scale, alpha_mul) in [(1.0, 0.35), (0.7, 0.45), (0.45, 0.6), (0.25, 0.8)] {
+            renderer.circle(
+                cx,
+                cy,
+                radius * scale,
+                Some(color.with_alpha(color.a * alpha_mul)),
+                None,
+            );
+        }
+    }
+
+    draw_header(renderer, &ctx, w);
+
+    // 状态灯：右上 8px 圆 + 发光晕（§1.1/§2.8）。
+    let dot = status_color(state.conn, state.hardware.pawnio_status());
+    let (cx, cy) = (w - PAD - 4.0, PAD + 4.0);
+    renderer.circle(cx, cy, 8.0, Some(dot.with_alpha(0.25)), None);
+    renderer.circle(cx, cy, 4.0, Some(dot), None);
+
+    for (kind, rect) in main_card_rects(state, size) {
+        draw_card_ctx(renderer, &ctx, kind, rect);
+    }
 }
+
+/// 标题栏：左天气图标+温度+城市，右时钟 HH:MM 与日期 YYYY/MM DD（§7）。
+/// 横向布局标题栏在左列内，宽度取左列宽；纵向占满内容宽。
+fn draw_header(r: &mut Renderer, ctx: &Ctx, canvas_w: f32) {
+    let x = PAD + 4.0;
+    let y = PAD + GAP + 2.0;
+    let width = if ctx.settings.is_horizontal() {
+        250.0
+    } else {
+        (canvas_w - PAD * 2.0).max(0.0)
+    };
+    let right_edge = x + width - 4.0;
+
+    // 左：天气。无数据占位 ☁ / --°C（§5.2）；stale 标注过期。
+    let (icon, temp, city, stale) = match &ctx.state.weather {
+        Some(weather) => (
+            if weather.icon.is_empty() {
+                "☁".to_string()
+            } else {
+                weather.icon.clone()
+            },
+            if weather.degree_c.is_empty() {
+                "--°C".to_string()
+            } else {
+                weather.degree_c.clone()
+            },
+            if weather.city.is_empty() {
+                ctx.settings.weather_city.clone()
+            } else {
+                weather.city.clone()
+            },
+            weather.stale,
+        ),
+        None => (
+            "☁".to_string(),
+            "--°C".to_string(),
+            ctx.settings.weather_city.clone(),
+            false,
+        ),
+    };
+    text(
+        r,
+        RectF::new(x, y, 40.0, 40.0),
+        &icon,
+        style(30.0, ctx.theme.accent, FontFamily::Ui),
+    );
+    let tx = x + 42.0;
+    text(
+        r,
+        RectF::new(tx, y + 2.0, 90.0, 22.0),
+        &temp,
+        style(18.0, ctx.theme.muted, FontFamily::Mono),
+    );
+    let city_label = if stale {
+        format!("{city} · 过期")
+    } else {
+        city
+    };
+    text(
+        r,
+        RectF::new(tx, y + 26.0, 110.0, 16.0),
+        &city_label,
+        style(11.0, ctx.theme.muted.with_alpha(0.8), FontFamily::Ui),
+    );
+
+    // 右：时钟 + 日期（给状态灯留 16px）。
+    let (year, month, day, hour, minute) = local_now();
+    let clock_right = right_edge - 16.0;
+    text(
+        r,
+        RectF::new(clock_right - 130.0, y, 130.0, 36.0),
+        &fmt_clock(hour, minute),
+        style(34.0, ctx.theme.text, FontFamily::Digital)
+            .bold()
+            .align(TextAlign::Right),
+    );
+    text(
+        r,
+        RectF::new(clock_right - 130.0, y + 38.0, 130.0, 16.0),
+        &fmt_date(year, month, day),
+        style(13.0, ctx.theme.muted, FontFamily::Mono).align(TextAlign::Right),
+    );
+
+    // 底边框（border-color 50%）。
+    let line_y = y + HEADER_H - 4.0;
+    r.line(
+        x - 4.0,
+        line_y,
+        x - 4.0 + width,
+        line_y,
+        ctx.extras
+            .border
+            .with_alpha(ctx.extras.border.a * 0.5 + 0.04),
+        1.0,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 单卡绘制
+// ---------------------------------------------------------------------------
 
 /// 在 rect 内绘制单张卡片（独立卡片窗口与主面板共用）。
 pub fn draw_card(renderer: &mut Renderer, state: &AppState, kind: CardKind, rect: RectF) {
-    let _ = (renderer, state, kind, rect);
-    unimplemented!()
+    let ctx = Ctx::new(state);
+    draw_card_ctx(renderer, &ctx, kind, rect);
+}
+
+fn draw_card_ctx(r: &mut Renderer, ctx: &Ctx, kind: CardKind, rect: RectF) {
+    if rect.w <= 4.0 || rect.h <= 4.0 {
+        return;
+    }
+    panel_bg(r, ctx, kind, rect);
+    match kind {
+        CardKind::Cpu => draw_cpu(r, ctx, rect),
+        CardKind::Gpu => draw_gpu(r, ctx, rect),
+        CardKind::System => draw_system(r, ctx, rect),
+        CardKind::Memory => draw_memory(r, ctx, rect),
+        CardKind::Network => draw_network(r, ctx, rect),
+        CardKind::Storage => draw_storage(r, ctx, rect),
+        CardKind::Frames => draw_frames(r, ctx, rect),
+        CardKind::History => draw_history(r, ctx, rect),
+    }
+}
+
+/// CPU/GPU 共用骨架的行区：5 行 StatRow，按可用高度均分（13–19px）。
+fn processor_rows(
+    r: &mut Renderer,
+    ctx: &Ctx,
+    rect: RectF,
+    top_y: f32,
+    rows: [(&str, String, &str, Color); 5],
+) {
+    let inner = rect.inset(6.0, 0.0);
+    let avail = (rect.bottom() - 4.0 - top_y).max(0.0);
+    let row_h = (avail / 5.0).clamp(12.0, 19.0);
+    for (i, (label, value, unit, color)) in rows.iter().enumerate() {
+        let y = top_y + i as f32 * row_h;
+        if y + row_h > rect.bottom() - 2.0 {
+            break;
+        }
+        stat_row(
+            r, ctx, inner.x, y, inner.w, row_h, label, value, unit, *color,
+        );
+    }
+}
+
+fn pair(a: String, b: String) -> String {
+    format!("{a} / {b}")
+}
+
+fn draw_cpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
+    let theme = &ctx.theme;
+    let content_y = panel_header(r, ctx, rect, &ctx.settings.cpu_name, None);
+    let inner = rect.inset(10.0, 0.0);
+    let top_y = content_y + 2.0;
+
+    let temp = ctx.num("TCPU");
+    temp_bar(r, ctx, inner.x, top_y, temp);
+    let used = big_temp(
+        r,
+        ctx,
+        inner.x + 22.0,
+        top_y,
+        &ctx.disp("TCPU", "0"),
+        value_color(theme, temp, Metric::Temp),
+        36.0,
+    );
+    // 高温警告 ⚠（≥85 红色，否则不画；旧版占位不消失）。
+    if temp.is_some_and(|t| t >= 85.0) {
+        text(
+            r,
+            RectF::new(inner.x + 22.0 + used, top_y + 4.0, 20.0, 18.0),
+            "⚠",
+            style(14.0, hex("#FF0055"), FontFamily::Ui),
+        );
+    }
+    // 右侧 CHIP / VRM 小字列。
+    for (i, (label, key)) in [("CHIP:", "TCHIP"), ("VRM:", "TVRM")].iter().enumerate() {
+        let y = top_y + 2.0 + i as f32 * 17.0;
+        let val = ctx.num(key);
+        text(
+            r,
+            RectF::new(inner.right() - 92.0, y, 42.0, 15.0),
+            label,
+            style(12.0, theme.muted.with_alpha(0.6), FontFamily::Mono),
+        );
+        text(
+            r,
+            RectF::new(inner.right() - 50.0, y, 34.0, 15.0),
+            &ctx.disp(key, "--"),
+            style(
+                13.0,
+                value_color(theme, val, Metric::Temp),
+                FontFamily::Digital,
+            )
+            .align(TextAlign::Right),
+        );
+        text(
+            r,
+            RectF::new(inner.right() - 15.0, y + 2.0, 15.0, 13.0),
+            "°C",
+            style(10.0, theme.muted.with_alpha(0.6), FontFamily::Mono),
+        );
+    }
+
+    let compact = rect.w < 210.0;
+    processor_rows(
+        r,
+        ctx,
+        rect,
+        top_y + 40.0,
+        [
+            (
+                if compact { "VOLT" } else { "VOLTAGE:" },
+                ctx.disp("VCPU", "0"),
+                "V",
+                value_color(theme, ctx.num("VCPU"), Metric::VoltCpu),
+            ),
+            (
+                if compact { "PWR" } else { "POWER:" },
+                ctx.disp("PCPUPKG", "0"),
+                "W",
+                theme.text,
+            ),
+            (
+                if compact { "CLK" } else { "CLOCK:" },
+                pair(ctx.disp("SCPUCLKEFF", "0"), ctx.disp("SCPUCLK", "0")),
+                "MHZ",
+                theme.text,
+            ),
+            (
+                "LOAD:",
+                pair(ctx.disp("SCPUUTI", "0"), ctx.disp("SCPUMAX", "0")),
+                "%",
+                value_color(theme, ctx.num("SCPUMAX"), Metric::Load),
+            ),
+            (
+                "FAN:",
+                pair(ctx.disp("FCPU", "0"), ctx.disp("FCHA1", "0")),
+                "RPM",
+                value_color(theme, ctx.num("FCPU"), Metric::Fan),
+            ),
+        ],
+    );
+}
+
+fn draw_gpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
+    let theme = &ctx.theme;
+    let content_y = panel_header(r, ctx, rect, &ctx.settings.gpu_name, None);
+    let inner = rect.inset(10.0, 0.0);
+    let top_y = content_y + 2.0;
+
+    let temp = ctx.num("TGPU1");
+    temp_bar(r, ctx, inner.x, top_y, temp);
+    let used = big_temp(
+        r,
+        ctx,
+        inner.x + 22.0,
+        top_y,
+        &ctx.disp("TGPU1", "0"),
+        value_color(theme, temp, Metric::Temp),
+        36.0,
+    );
+    // VRAM 温度（24px + MEM 小标签），窄卡时省略以免与风扇列重叠。
+    if rect.w >= 240.0 {
+        let mx = inner.x + 22.0 + used + 2.0;
+        text(
+            r,
+            RectF::new(mx, top_y - 2.0, 34.0, 11.0),
+            "MEM",
+            style(9.0, theme.accent.with_alpha(0.7), FontFamily::Mono),
+        );
+        big_temp(
+            r,
+            ctx,
+            mx,
+            top_y + 9.0,
+            &ctx.disp("TGPU1MEM", "0"),
+            value_color(theme, ctx.num("TGPU1MEM"), Metric::Temp),
+            if rect.w < 300.0 { 20.0 } else { 24.0 },
+        );
+    }
+    // 右侧两风扇（无单位文字，旧版原文）。
+    for (i, key) in ["DGPU1", "DGPU1GPU2"].iter().enumerate() {
+        let y = top_y + 2.0 + i as f32 * 17.0;
+        text(
+            r,
+            RectF::new(inner.right() - 66.0, y, 16.0, 15.0),
+            "✣",
+            style(11.0, theme.muted.with_alpha(0.6), FontFamily::Ui),
+        );
+        text(
+            r,
+            RectF::new(inner.right() - 50.0, y, 50.0, 15.0),
+            &ctx.disp(key, "0"),
+            style(
+                13.0,
+                value_color(theme, ctx.num(key), Metric::Fan),
+                FontFamily::Digital,
+            )
+            .align(TextAlign::Right),
+        );
+    }
+
+    let compact = rect.w < 210.0;
+    let pcie = pair(
+        format!("{}", ctx.num("SPCIE1RX").unwrap_or(0.0).round() as i64),
+        format!("{}", ctx.num("SPCIE1TX").unwrap_or(0.0).round() as i64),
+    );
+    let vram_pct = vram_usage_pct(
+        ctx.num("SVMEMUSAGE"),
+        ctx.num("SUSEDVMEM"),
+        ctx.num("SFREEVEM"),
+    );
+    processor_rows(
+        r,
+        ctx,
+        rect,
+        top_y + 40.0,
+        [
+            (
+                if compact { "VOLT" } else { "VOLTAGE:" },
+                ctx.disp("VGPU1", "0"),
+                "V",
+                value_color(theme, ctx.num("VGPU1"), Metric::VoltGpu),
+            ),
+            (
+                if compact { "PWR" } else { "POWER:" },
+                ctx.disp("PGPU1", "0"),
+                "W",
+                theme.text,
+            ),
+            (
+                if compact { "CLK" } else { "CLOCK:" },
+                pair(ctx.disp("SGPU1CLK", "0"), ctx.disp("SGPU1MEMCLK", "0")),
+                "MHZ",
+                theme.text,
+            ),
+            ("PCIE:", pcie, "MB/S", theme.text),
+            (
+                "VRAM:",
+                ctx.disp("SUSEDVMEM", "0"),
+                "MB",
+                value_color(theme, vram_pct, Metric::Ram),
+            ),
+        ],
+    );
+}
+
+// --- 内存 / 网络 / 存储三段（合并卡与独立卡共用） ---
+
+/// DIMM 温度串（TDIMM1..4 中 >0 的，toFixed(1) 以 / 连接）与最大值。
+fn dimm_temps(ctx: &Ctx) -> Option<(String, f64)> {
+    let vals: Vec<f64> = (1..=4)
+        .filter_map(|i| ctx.num(&format!("TDIMM{i}")))
+        .filter(|v| *v > 0.0)
+        .collect();
+    if vals.is_empty() {
+        return None;
+    }
+    let max = vals.iter().copied().fold(f64::MIN, f64::max);
+    let s = vals
+        .iter()
+        .map(|v| format!("{v:.1}"))
+        .collect::<Vec<_>>()
+        .join("/");
+    Some((format!("{s}°C"), max))
+}
+
+/// MEM 段内容（不含 header）：已用/总量 GB + 占用% + 进度条 + DIMM 温度。
+/// 返回占用高度。
+fn mem_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32) -> f32 {
+    let theme = &ctx.theme;
+    let used = ctx.num("SUSEDMEM");
+    let free = ctx.num("SFREEMEM");
+    let pct = mem_usage_pct(used, free);
+    match (used, free, pct) {
+        (Some(u), Some(f), Some(p)) => {
+            let left = format!("{:.1} / {:.1} GB", u / 1024.0, (u + f) / 1024.0);
+            text(
+                r,
+                RectF::new(x + 4.0, y, w * 0.62, 17.0),
+                &left,
+                style(13.0, theme.text, FontFamily::Digital),
+            );
+            text(
+                r,
+                RectF::new(x + w * 0.62, y, w * 0.38 - 4.0, 17.0),
+                &format!("{p:.1}%"),
+                style(12.0, theme.accent, FontFamily::Digital).align(TextAlign::Right),
+            );
+        }
+        _ => {
+            text(
+                r,
+                RectF::new(x + 4.0, y, w - 8.0, 17.0),
+                "—",
+                style(13.0, theme.muted, FontFamily::Mono),
+            );
+        }
+    }
+    // 进度条 + DIMM 温度（右）。
+    let dimm = dimm_temps(ctx);
+    let dimm_w = match &dimm {
+        Some((s, _)) => (r
+            .measure_text(s, &style(10.0, theme.muted, FontFamily::Digital))
+            .0
+            + 6.0)
+            .clamp(56.0, (w * 0.55).max(56.0)),
+        None => 0.0,
+    };
+    hbar(
+        r,
+        RectF::new(x + 4.0, y + 21.0, (w - 8.0 - dimm_w).max(10.0), 3.0),
+        pct.map(|p| p / 100.0),
+        theme.accent.with_alpha(0.7),
+        theme.track,
+    );
+    if let Some((s, max)) = dimm {
+        text(
+            r,
+            RectF::new(x + w - dimm_w - 4.0, y + 15.0, dimm_w, 14.0),
+            &s,
+            style(
+                10.0,
+                value_color(theme, Some(max), Metric::Dimm),
+                FontFamily::Digital,
+            )
+            .align(TextAlign::Right),
+        );
+    }
+    28.0
+}
+
+/// 网络速率格（下载/上传）。active 高亮仅独立卡（旧版合并版无高亮）。
+#[allow(clippy::too_many_arguments)]
+fn net_box(
+    r: &mut Renderer,
+    ctx: &Ctx,
+    rect: RectF,
+    arrow: &str,
+    value: &str,
+    color: Color,
+    active: bool,
+    highlight: bool,
+) {
+    let theme = &ctx.theme;
+    if highlight && active {
+        r.fill_rounded(rect, 4.0, ctx.extras.grad1.with_alpha(0.5));
+        r.stroke_rounded(rect.inset(0.5, 0.5), 4.0, color.with_alpha(0.35), 1.0);
+    } else {
+        r.stroke_rounded(
+            rect.inset(0.5, 0.5),
+            4.0,
+            ctx.extras
+                .border
+                .with_alpha(ctx.extras.border.a * 0.5 + 0.04),
+            1.0,
+        );
+    }
+    let icon_color = if highlight && !active {
+        theme.muted
+    } else {
+        color.with_alpha(0.85)
+    };
+    text(
+        r,
+        RectF::new(rect.x + 5.0, rect.y, 14.0, rect.h),
+        arrow,
+        style(11.0, icon_color, FontFamily::Ui),
+    );
+    let unit_style = style(9.0, theme.muted, FontFamily::Mono);
+    let unit_w = r.measure_text("KB/s", &unit_style).0 + 2.0;
+    text(
+        r,
+        RectF::new(
+            rect.x + 19.0,
+            rect.y,
+            (rect.w - 19.0 - unit_w).max(0.0),
+            rect.h,
+        ),
+        value,
+        style(12.0, theme.text, FontFamily::Digital).align(TextAlign::Right),
+    );
+    text(
+        r,
+        RectF::new(rect.right() - unit_w, rect.y + 2.0, unit_w, rect.h - 2.0),
+        "KB/s",
+        unit_style,
+    );
+}
+
+/// 网络段内容（不含 header）：下载/上传两格。返回占用高度。
+fn net_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32, highlight: bool) -> f32 {
+    let nic = ctx.settings.nic_index;
+    let (dl, ul, dl_rate, ul_rate) = if nic < 0 {
+        ("—".to_string(), "—".to_string(), None, None)
+    } else {
+        (
+            ctx.disp(&format!("SNIC{nic}DLRATE"), "0"),
+            ctx.disp(&format!("SNIC{nic}ULRATE"), "0"),
+            ctx.num(&format!("SNIC{nic}DLRATE")),
+            ctx.num(&format!("SNIC{nic}ULRATE")),
+        )
+    };
+    let box_w = (w - 8.0) / 2.0;
+    // 活跃判定：速率 >100 KB/s（§2.5）。
+    net_box(
+        r,
+        ctx,
+        RectF::new(x, y, box_w, 26.0),
+        "↓",
+        &dl,
+        ctx.theme.accent,
+        dl_rate.is_some_and(|v| v > 100.0),
+        highlight,
+    );
+    net_box(
+        r,
+        ctx,
+        RectF::new(x + box_w + 8.0, y, box_w, 26.0),
+        "↑",
+        &ul,
+        ctx.extras.accent2,
+        ul_rate.is_some_and(|v| v > 100.0),
+        highlight,
+    );
+    26.0
+}
+
+/// 累计下载 header 右侧文本。
+fn nic_total(ctx: &Ctx) -> String {
+    let nic = ctx.settings.nic_index;
+    if nic < 0 {
+        "—".to_string()
+    } else {
+        format!("{} MB", ctx.disp(&format!("SNIC{nic}TOTDL"), "0"))
+    }
+}
+
+/// 存储段内容（不含 header）：两列盘网格。返回占用高度。
+fn storage_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32, max_h: f32) -> f32 {
+    let theme = &ctx.theme;
+    let disks = disk_indices(ctx.state);
+    if disks.is_empty() {
+        text(
+            r,
+            RectF::new(x + 4.0, y, w - 8.0, 17.0),
+            "—",
+            style(12.0, theme.muted, FontFamily::Mono),
+        );
+        return 18.0;
+    }
+    let cols = if w < 190.0 { 1 } else { 2 };
+    let rows = disks.len().div_ceil(cols);
+    let row_h = (max_h / rows as f32).clamp(14.0, 18.0);
+    let col_w = (w - 8.0) / cols as f32;
+    for (idx, i) in disks.iter().enumerate() {
+        let cx = x + 4.0 + (idx % cols) as f32 * col_w;
+        let cy = y + (idx / cols) as f32 * row_h;
+        if cy + row_h > y + max_h + 1.0 {
+            break;
+        }
+        let letter = ctx.disp(&format!("SDISK{i}LETTER"), "");
+        text(
+            r,
+            RectF::new(cx, cy, 26.0, row_h),
+            &letter,
+            style(11.0, theme.accent.with_alpha(0.8), FontFamily::Mono).bold(),
+        );
+        let temp = ctx.num(&format!("TDISK{i}"));
+        text(
+            r,
+            RectF::new(cx + 27.0, cy, 30.0, row_h),
+            &ctx.disp(&format!("TDISK{i}"), "--"),
+            style(
+                12.0,
+                value_color(theme, temp, Metric::Temp),
+                FontFamily::Digital,
+            ),
+        );
+        text(
+            r,
+            RectF::new(cx + 52.0, cy + 2.0, 14.0, row_h - 2.0),
+            "°C",
+            style(9.0, theme.muted.with_alpha(0.6), FontFamily::Mono),
+        );
+        let rates = format!(
+            "{}/{}",
+            fmt_rate(ctx.num(&format!("SDISK{i}R"))),
+            fmt_rate(ctx.num(&format!("SDISK{i}W")))
+        );
+        text(
+            r,
+            RectF::new(cx + 62.0, cy, (col_w - 66.0).max(0.0), row_h),
+            &rates,
+            style(10.0, theme.muted, FontFamily::Digital).align(TextAlign::Right),
+        );
+    }
+    rows as f32 * row_h
+}
+
+fn draw_system(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
+    // 三段堆叠，每段自己的 header（§2.4）。段高按剩余空间分配，存储吃剩余。
+    let mut y = panel_header(r, ctx, rect, "MEM", None);
+    let inner = rect.inset(6.0, 0.0);
+    y += mem_section(r, ctx, inner.x, y, inner.w) + 2.0;
+
+    if y > rect.bottom() - 24.0 {
+        return;
+    }
+    let seg = RectF::new(rect.x, y, rect.w, 20.0);
+    y = panel_header(
+        r,
+        ctx,
+        seg,
+        &ctx.settings.network_name,
+        Some((&nic_total(ctx), ctx.theme.muted)),
+    );
+    y += net_section(r, ctx, inner.x + 4.0, y, inner.w - 8.0, false) + 2.0;
+
+    if y > rect.bottom() - 24.0 {
+        return;
+    }
+    let seg = RectF::new(rect.x, y, rect.w, 20.0);
+    y = panel_header(
+        r,
+        ctx,
+        seg,
+        "STORAGE",
+        Some(("MB/S R/W", ctx.theme.muted.with_alpha(0.6))),
+    );
+    let max_h = (rect.bottom() - 4.0 - y).max(0.0);
+    storage_section(r, ctx, inner.x, y, inner.w, max_h);
+}
+
+fn draw_memory(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
+    // 背景占用填充层（旧版硬编码渐变近似为纯色，宽=占用%，不钳制外溢由卡片边框兜底）。
+    let pct = mem_usage_pct(ctx.num("SUSEDMEM"), ctx.num("SFREEMEM"));
+    if let Some(p) = pct {
+        let fill_w = (rect.w * (p / 100.0) as f32).min(rect.w);
+        if fill_w > 1.0 {
+            r.fill_rounded(
+                RectF::new(rect.x, rect.y, fill_w, rect.h),
+                6.0,
+                rgba(15, 43, 51, 0.55),
+            );
+        }
+    }
+    // 高卡走 mem_section（自带 DIMM 温度），header 不重复显示。
+    let dimm = if rect.h >= 64.0 {
+        None
+    } else {
+        dimm_temps(ctx)
+    };
+    let right = dimm.as_ref().map(|(s, max)| {
+        (
+            s.as_str(),
+            value_color(&ctx.theme, Some(*max), Metric::Dimm),
+        )
+    });
+    let y = panel_header(r, ctx, rect, "MEMORY", right);
+    let inner = rect.inset(6.0, 0.0);
+    // 独立卡补已用/总量与占用条（旧版仅背景条表达，见文件头说明）。
+    if rect.h >= 64.0 {
+        mem_section(r, ctx, inner.x, y, inner.w);
+    } else if let Some(p) = pct {
+        text(
+            r,
+            RectF::new(inner.x + 4.0, y, inner.w - 8.0, 16.0),
+            &format!("{p:.1}%"),
+            style(12.0, ctx.theme.accent, FontFamily::Digital).align(TextAlign::Right),
+        );
+    }
+}
+
+fn draw_network(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
+    let y = panel_header(
+        r,
+        ctx,
+        rect,
+        &ctx.settings.network_name,
+        Some((&nic_total(ctx), ctx.theme.muted)),
+    );
+    let inner = rect.inset(10.0, 0.0);
+    net_section(r, ctx, inner.x, y + 2.0, inner.w, true);
+    // 高卡时补网卡真名（SNIC{i}NAME；无 IP 键，见文件头说明）。
+    let nic = ctx.settings.nic_index;
+    if nic >= 0 && rect.h >= 92.0 {
+        if let Some(name) = ctx.state.hardware.get_frontend(&format!("SNIC{nic}NAME")) {
+            if !name.trim().is_empty() {
+                text(
+                    r,
+                    RectF::new(inner.x + 4.0, y + 34.0, inner.w - 8.0, 15.0),
+                    name.trim(),
+                    style(11.0, ctx.theme.muted, FontFamily::Mono),
+                );
+            }
+        }
+    }
+}
+
+fn draw_storage(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
+    let y = panel_header(
+        r,
+        ctx,
+        rect,
+        "STORAGE",
+        Some(("MB/S R/W", ctx.theme.muted.with_alpha(0.6))),
+    );
+    let inner = rect.inset(6.0, 0.0);
+    let max_h = (rect.bottom() - 4.0 - y).max(0.0);
+    storage_section(r, ctx, inner.x, y, inner.w, max_h);
+}
+
+fn draw_frames(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
+    let theme = &ctx.theme;
+    let inner = rect.inset(10.0, 0.0);
+    // 左：FPS 大字（SRTSSFPS，"0" → "--"）。
+    let fps_raw = ctx.disp("SRTSSFPS", "0");
+    let fps_w = (inner.w * 0.34).clamp(76.0, 150.0);
+    text(
+        r,
+        RectF::new(inner.x, rect.y + 8.0, fps_w, 13.0),
+        "FPS",
+        style(10.0, theme.accent, FontFamily::Mono).bold(),
+    );
+    text(
+        r,
+        RectF::new(inner.x, rect.y + 20.0, fps_w, rect.h - 24.0),
+        fmt_frame(&fps_raw),
+        style(34.0, ctx.extras.chart_fps, FontFamily::Digital),
+    );
+    // 分隔线。
+    let div_x = inner.x + fps_w + 6.0;
+    r.line(
+        div_x,
+        rect.y + 10.0,
+        div_x,
+        rect.bottom() - 10.0,
+        ctx.extras.border,
+        1.0,
+    );
+    // 右：四项帧指标 2×2（标签 accent 9px + 数值 Digital + ms）。
+    let metrics: [(&str, &str, Color); 4] = [
+        ("FRAMETIME", "SFRAMETIME", ctx.extras.chart_fps),
+        ("GPU BUSY", "SGPUBUSY", ctx.extras.chart_gpu),
+        ("GPU LAT", "SGPULATENCY", ctx.extras.chart_gpu),
+        ("CPU BUSY", "SCPUBUSY", ctx.extras.chart_cpu),
+    ];
+    let gx = div_x + 10.0;
+    let gw = (inner.right() - gx).max(0.0);
+    let cell_w = gw / 2.0;
+    let cell_h = ((rect.h - 16.0) / 2.0).max(20.0);
+    for (i, (label, key, color)) in metrics.iter().enumerate() {
+        let cx = gx + (i % 2) as f32 * cell_w;
+        let cy = rect.y + 8.0 + (i / 2) as f32 * cell_h;
+        text(
+            r,
+            RectF::new(cx, cy, cell_w - 4.0, 12.0),
+            label,
+            style(9.0, theme.accent, FontFamily::Mono),
+        );
+        let raw = ctx.disp(key, "0");
+        let val = fmt_frame(&raw);
+        let st = style(15.0, *color, FontFamily::Digital);
+        let vw = r.measure_text(val, &st).0;
+        text(r, RectF::new(cx, cy + 12.0, vw + 4.0, 18.0), val, st);
+        if val != "--" {
+            text(
+                r,
+                RectF::new(cx + vw + 3.0, cy + 16.0, 20.0, 12.0),
+                "ms",
+                style(9.0, theme.muted.with_alpha(0.7), FontFamily::Mono),
+            );
+        }
+    }
+}
+
+fn draw_history(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
+    let theme = &ctx.theme;
+    let landscape = rect.w >= 520.0;
+    let left_w = if landscape { 240.0 } else { rect.w };
+    let inner_x = rect.x + 10.0;
+
+    // Header：UPTIME + SUPTIME（fallback 00:00:00）。
+    text(
+        r,
+        RectF::new(inner_x, rect.y + 6.0, 90.0, 18.0),
+        "UPTIME",
+        style(14.0, theme.muted, FontFamily::Mono).bold(),
+    );
+    text(
+        r,
+        RectF::new(inner_x + left_w - 130.0, rect.y + 6.0, 110.0, 18.0),
+        &ctx.disp("SUPTIME", "00:00:00"),
+        style(14.0, theme.accent, FontFamily::Digital).align(TextAlign::Right),
+    );
+    r.line(
+        inner_x,
+        rect.y + 27.0,
+        inner_x + left_w - 20.0,
+        rect.y + 27.0,
+        ctx.extras.border,
+        1.0,
+    );
+
+    // 三读数：CPU W / GPU W / MEM %。
+    let mem_pct = mem_usage_pct(ctx.num("SUSEDMEM"), ctx.num("SFREEMEM"));
+    let readings: [(&str, String, &str, Color); 3] = [
+        ("CPU", ctx.disp("PCPUPKG", "0"), "W", ctx.extras.chart_cpu),
+        ("GPU", ctx.disp("PGPU1", "0"), "W", ctx.extras.chart_gpu),
+        (
+            "MEM",
+            mem_pct
+                .map(|p| format!("{p:.0}"))
+                .unwrap_or_else(|| "—".into()),
+            "%",
+            ctx.extras.chart_fps,
+        ),
+    ];
+    let read_y = rect.y + 32.0;
+    let col_w = (left_w - 20.0) / 3.0;
+    for (i, (label, value, unit, color)) in readings.iter().enumerate() {
+        let cx = inner_x + i as f32 * col_w;
+        if i > 0 {
+            r.line(
+                cx - 6.0,
+                read_y + 2.0,
+                cx - 6.0,
+                read_y + 34.0,
+                ctx.extras.border,
+                1.0,
+            );
+        }
+        r.circle(cx + 3.0, read_y + 7.0, 2.5, Some(*color), None);
+        text(
+            r,
+            RectF::new(cx + 10.0, read_y, col_w - 12.0, 14.0),
+            label,
+            style(10.0, *color, FontFamily::Mono),
+        );
+        let st = style(20.0, *color, FontFamily::Digital);
+        let vw = r.measure_text(value, &st).0;
+        text(r, RectF::new(cx, read_y + 14.0, vw + 4.0, 22.0), value, st);
+        text(
+            r,
+            RectF::new(cx + vw + 3.0, read_y + 22.0, 16.0, 13.0),
+            unit,
+            style(10.0, color.with_alpha(0.75), FontFamily::Mono),
+        );
+    }
+
+    // 曲线区：横向版在右列，纵向版在读数下方吃剩余高度。
+    let graph = if landscape {
+        RectF::new(
+            rect.x + left_w + 8.0,
+            rect.y + 10.0,
+            (rect.w - left_w - 18.0).max(0.0),
+            (rect.h - 20.0).max(0.0),
+        )
+    } else {
+        RectF::new(
+            inner_x,
+            read_y + 42.0,
+            (rect.w - 20.0).max(0.0),
+            (rect.bottom() - 8.0 - (read_y + 42.0)).max(0.0),
+        )
+    };
+    if graph.w < 20.0 || graph.h < 16.0 {
+        return;
+    }
+    // 网格：4 条水平线 + 底线（§6.4，虚线近似为低 alpha 实线）。
+    for i in 1..=4 {
+        let gy = graph.y + graph.h * i as f32 / 5.0;
+        r.line(
+            graph.x,
+            gy,
+            graph.right(),
+            gy,
+            ctx.extras.border.with_alpha(0.5),
+            0.5,
+        );
+    }
+    r.line(
+        graph.x,
+        graph.bottom(),
+        graph.right(),
+        graph.bottom(),
+        ctx.extras.border,
+        0.6,
+    );
+    let history = &ctx.state.history;
+    let series: [(&VecDeque<f32>, f32, Color); 3] = [
+        (&history.cpu, 150.0, ctx.extras.chart_cpu),
+        (&history.gpu, 350.0, ctx.extras.chart_gpu),
+        (&history.mem, 100.0, ctx.extras.chart_fps),
+    ];
+    for (values, max, color) in series {
+        let points = series_points(values, graph, max, history.capacity);
+        if points.len() >= 2 {
+            r.polyline(
+                &points,
+                color.with_alpha(0.95),
+                1.1,
+                Some(color.with_alpha(0.10)),
+                Some(graph.bottom()),
+            );
+        } else if let Some(&(px, py)) = points.first() {
+            r.circle(px, py, 2.0, Some(color), None);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试（纯函数，Linux 可跑）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::HardwareSnapshot;
+
+    fn state(layout: &str, detached: &[&str]) -> AppState {
+        let mut settings = Settings::default();
+        settings.layout = layout.to_string();
+        let mut s = AppState::new(settings);
+        s.detached = detached.iter().map(|d| d.to_string()).collect();
+        s
+    }
+
+    fn kinds(rects: &[(CardKind, RectF)]) -> Vec<CardKind> {
+        rects.iter().map(|(k, _)| *k).collect()
+    }
+
+    fn assert_no_overlap(rects: &[(CardKind, RectF)]) {
+        for (i, (ka, a)) in rects.iter().enumerate() {
+            assert!(a.w > 0.0 && a.h > 0.0, "{ka:?} empty rect {a:?}");
+            for (kb, b) in &rects[i + 1..] {
+                let overlap =
+                    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom();
+                assert!(!overlap, "{ka:?} {a:?} overlaps {kb:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_layout_cards_and_no_overlap() {
+        let rects = main_card_rects(&state("vertical", &[]), (280.0, 960.0));
+        assert_eq!(
+            kinds(&rects),
+            [
+                CardKind::Cpu,
+                CardKind::Gpu,
+                CardKind::System,
+                CardKind::Frames,
+                CardKind::History
+            ]
+        );
+        assert_no_overlap(&rects);
+        // history 吃剩余高度且贴底（底边 = 960-16）。
+        let history = rects.last().unwrap().1;
+        assert!(history.h >= HISTORY_MIN_V);
+        assert!((history.bottom() - 944.0).abs() < 0.01);
+        // 纵向不出现 memory/network/storage。
+        assert!(!kinds(&rects).contains(&CardKind::Memory));
+    }
+
+    #[test]
+    fn horizontal_layout_cards_and_no_overlap() {
+        let rects = main_card_rects(&state("horizontal", &[]), (860.0, 480.0));
+        let ks = kinds(&rects);
+        for expected in [
+            CardKind::Memory,
+            CardKind::Storage,
+            CardKind::Network,
+            CardKind::Cpu,
+            CardKind::Gpu,
+            CardKind::Frames,
+            CardKind::History,
+        ] {
+            assert!(ks.contains(&expected), "missing {expected:?} in {ks:?}");
+        }
+        assert!(!ks.contains(&CardKind::System));
+        assert_no_overlap(&rects);
+        // cpu/gpu 并排同高；左列宽 250。
+        let cpu = rects.iter().find(|(k, _)| *k == CardKind::Cpu).unwrap().1;
+        let gpu = rects.iter().find(|(k, _)| *k == CardKind::Gpu).unwrap().1;
+        assert_eq!(cpu.y, gpu.y);
+        assert!(gpu.x > cpu.right());
+        let mem = rects
+            .iter()
+            .find(|(k, _)| *k == CardKind::Memory)
+            .unwrap()
+            .1;
+        assert_eq!(mem.w, 250.0);
+    }
+
+    #[test]
+    fn detached_cards_reflow() {
+        // 纵向分离 cpu：其余上移补位，history 变高。
+        let full = main_card_rects(&state("vertical", &[]), (280.0, 960.0));
+        let cut = main_card_rects(&state("vertical", &["cpu"]), (280.0, 960.0));
+        assert_eq!(cut[0].0, CardKind::Gpu);
+        assert_eq!(cut[0].1.y, full[0].1.y);
+        assert!(cut.last().unwrap().1.h > full.last().unwrap().1.h);
+        assert_no_overlap(&cut);
+
+        // 横向只剩一张 cpu/gpu 时占满右列。
+        let one = main_card_rects(&state("horizontal", &["gpu"]), (860.0, 480.0));
+        let cpu = one.iter().find(|(k, _)| *k == CardKind::Cpu).unwrap().1;
+        assert!(cpu.w > 400.0);
+        assert_no_overlap(&one);
+
+        // 全部分离 → 无卡片。
+        let none = main_card_rects(
+            &state("vertical", &["cpu", "gpu", "system", "frames", "uptime"]),
+            (280.0, 960.0),
+        );
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn horizontal_storage_hidden_when_no_disks() {
+        let mut s = state("horizontal", &[]);
+        s.hardware = HardwareSnapshot {
+            values: vec![("TCPU".into(), "50".into())],
+            fetched_at_ms: 1,
+        };
+        let ks = kinds(&main_card_rects(&s, (860.0, 480.0)));
+        assert!(!ks.contains(&CardKind::Storage));
+        // 有盘则出现。
+        s.hardware.values.push(("SDISK1NAME".into(), "SSD".into()));
+        let ks = kinds(&main_card_rects(&s, (860.0, 480.0)));
+        assert!(ks.contains(&CardKind::Storage));
+    }
+
+    #[test]
+    fn small_window_still_fits() {
+        for (layout, size) in [("vertical", (240.0, 760.0)), ("horizontal", (794.0, 360.0))] {
+            let rects = main_card_rects(&state(layout, &[]), size);
+            assert_no_overlap(&rects);
+            for (_, rect) in &rects {
+                assert!(rect.bottom() <= size.1 - 8.0, "{layout} {rect:?} overflow");
+            }
+        }
+    }
+
+    #[test]
+    fn theme_mapping_and_fallback() {
+        let mut settings = Settings::default();
+        let dark = theme_for(&settings);
+        assert_eq!(dark.bg, hex("#0f1115"));
+        assert_eq!(dark.accent, hex("#00d4ff"));
+        settings.theme = "light".into();
+        assert_eq!(theme_for(&settings).bg, hex("#f5f6f8"));
+        settings.theme = "tesla".into();
+        assert_eq!(theme_for(&settings).accent, hex("#e82127"));
+        settings.theme = "ferrari".into();
+        assert_eq!(theme_for(&settings).text, hex("#0c0c0c"));
+        settings.theme = "bogus".into();
+        assert_eq!(theme_for(&settings).bg, dark.bg);
+    }
+
+    #[test]
+    fn formatting_helpers() {
+        assert_eq!(fmt_rate(None), "0.0");
+        assert_eq!(fmt_rate(Some(12.34)), "12.3");
+        assert_eq!(fmt_rate(Some(123.6)), "124");
+        assert_eq!(fmt_frame("0"), "--");
+        assert_eq!(fmt_frame("0.0"), "0.0");
+        assert_eq!(fmt_frame("16.7"), "16.7");
+        assert_eq!(fmt_clock(9, 5), "09:05");
+        assert_eq!(fmt_date(2026, 12, 23), "2026/12 23");
+        assert_eq!(mem_usage_pct(Some(8192.0), Some(8192.0)), Some(50.0));
+        assert_eq!(mem_usage_pct(Some(0.0), Some(0.0)), None);
+        assert_eq!(mem_usage_pct(None, Some(1.0)), None);
+        // VRAM：SVMEMUSAGE 优先；为 0 时按已用/(已用+空闲) 算。
+        assert_eq!(vram_usage_pct(Some(62.0), Some(1.0), Some(1.0)), Some(62.0));
+        assert_eq!(vram_usage_pct(Some(0.0), Some(3.0), Some(1.0)), Some(75.0));
+        assert_eq!(vram_usage_pct(None, Some(0.0), Some(0.0)), Some(0.0));
+    }
+
+    #[test]
+    fn threshold_colors() {
+        let theme = theme_for(&Settings::default());
+        assert_eq!(value_color(&theme, Some(50.0), Metric::Temp), theme.text);
+        assert_eq!(value_color(&theme, Some(60.0), Metric::Temp), theme.good);
+        assert_eq!(value_color(&theme, Some(75.0), Metric::Temp), theme.warn);
+        assert_eq!(value_color(&theme, Some(85.0), Metric::Temp), theme.bad);
+        // dimm 跳过 success 档。
+        assert_eq!(value_color(&theme, Some(44.0), Metric::Dimm), theme.text);
+        assert_eq!(value_color(&theme, Some(46.0), Metric::Dimm), theme.warn);
+        assert_eq!(value_color(&theme, None, Metric::Temp), theme.muted);
+        // glow 第一档 accent。
+        assert_eq!(glow_color(&theme, Some(40.0), Metric::Temp), theme.accent);
+    }
+
+    #[test]
+    fn status_light_rules() {
+        assert_eq!(
+            status_color(ConnStatus::Disconnected, Some("ok")),
+            hex("#FF0055")
+        );
+        assert_eq!(status_color(ConnStatus::Unknown, None), hex("#FF0055"));
+        assert_eq!(
+            status_color(ConnStatus::Connected, Some("missing")),
+            hex("#FFB347")
+        );
+        assert_eq!(
+            status_color(ConnStatus::Connected, Some("unknown")),
+            hex("#FFB347")
+        );
+        assert_eq!(status_color(ConnStatus::Connected, None), hex("#FFB347"));
+        assert_eq!(
+            status_color(ConnStatus::Connected, Some("ok")),
+            hex("#00FF00")
+        );
+    }
+
+    #[test]
+    fn series_points_clamp_and_right_align() {
+        let values: VecDeque<f32> = [0.0, 75.0, 300.0].into_iter().collect();
+        let rect = RectF::new(0.0, 0.0, 118.0, 100.0);
+        let pts = series_points(&values, rect, 150.0, 60);
+        assert_eq!(pts.len(), 3);
+        assert_eq!(pts[2].0, 118.0); // 最新贴右缘
+        assert_eq!(pts[2].1, 0.0); // 超量程钳到顶
+        assert_eq!(pts[0].1, 100.0);
+        assert!(series_points(&VecDeque::new(), rect, 150.0, 60).is_empty());
+    }
+
+    #[test]
+    fn civil_from_unix_known_date() {
+        // 2026-12-23 01:15:00 UTC
+        assert_eq!(civil_from_unix(1797988500), (2026, 12, 23, 1, 15));
+        assert_eq!(civil_from_unix(0), (1970, 1, 1, 0, 0));
+    }
 }
