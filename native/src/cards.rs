@@ -1716,17 +1716,8 @@ fn draw_frames(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         let val = fmt_frame(&raw);
         let st = style(15.0, *color, FontFamily::Digital);
         let vw = r.measure_text(val, &st).0;
-        let unit_w = if val != "--" { 16.0 } else { 0.0 };
-        let vx = cx + (cell_w - vw - unit_w).max(0.0) / 2.0;
+        let vx = cx + (cell_w - vw).max(0.0) / 2.0;
         text(r, RectF::new(vx, cy + 13.0, vw + 4.0, 20.0), val, st);
-        if val != "--" {
-            text(
-                r,
-                RectF::new(vx + vw + 2.0, cy + 18.0, 16.0, 12.0),
-                "ms",
-                style(9.0, theme.muted.with_alpha(0.7), FontFamily::Mono),
-            );
-        }
     }
 }
 
