@@ -1316,9 +1316,10 @@ impl App {
             let cur = window_rect(hwnd);
             let (mut w, mut h) = (rect_w(&cur), rect_h(&cur));
             if resize {
-                if let Some(r) = ws.attached_width_ratio.filter(|r| *r > 0.0) {
-                    w = ((mw as f64 * r).round() as i32).max(50);
-                }
+                // 贴附后宽度随抽屉（主窗内容宽 = 主窗宽 - 两侧 PAD），
+                // 不保留分离时的缩放宽度（实机反馈）。
+                let pad_px = (32.0 * dpi_scale(self.main_hwnd) * self.main_zoom()).round() as i32;
+                w = (mw - pad_px).max(50);
                 if let Some(r) = ws.attached_height_ratio.filter(|r| *r > 0.0) {
                     h = ((mh as f64 * r).round() as i32).max(50);
                 }
@@ -1398,7 +1399,7 @@ impl App {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
             }
-            self.sync_attached_cards(false);
+            self.sync_attached_cards(true);
         } else {
             entry.clear_attachment();
             unsafe {
@@ -1583,7 +1584,37 @@ impl App {
         // 先恢复最小化/显示，再弱限位（最小化时矩形是 -32000，
         // ensure_partially_visible 会直接跳过、拉不回屏外窗口）。
         show_and_focus(self.main_hwnd);
+        // 贴附卡片显式跟随（运行时改 owner 后 owned 显隐跟随不可靠，
+        // 实机反馈主窗隐藏后贴附卡片仍在、看着像没法隐藏）。
+        for card in &self.cards {
+            let attached = self
+                .widget_states
+                .get(card.kind.id())
+                .map_or(false, |ws| ws.attached_to_main);
+            if attached {
+                unsafe {
+                    let _ = ShowWindow(card.hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+        }
+        self.sync_attached_cards(true);
         self.ensure_partially_visible(self.main_hwnd);
+        self.recompute_pause();
+    }
+
+    fn hide_main(&mut self) {
+        unsafe {
+            let _ = ShowWindow(self.main_hwnd, SW_HIDE);
+            for card in &self.cards {
+                let attached = self
+                    .widget_states
+                    .get(card.kind.id())
+                    .map_or(false, |ws| ws.attached_to_main);
+                if attached {
+                    let _ = ShowWindow(card.hwnd, SW_HIDE);
+                }
+            }
+        }
         self.recompute_pause();
     }
 
@@ -2176,7 +2207,15 @@ impl App {
     fn on_tray_event(&mut self, lparam: LPARAM) {
         // lParam 低字为鼠标消息（window.rs 约定）。
         match (lparam.0 as u32) & 0xffff {
-            WM_LBUTTONUP => self.show_main(),
+            WM_LBUTTONUP => {
+                if unsafe { IsWindowVisible(self.main_hwnd) }.as_bool()
+                    && !unsafe { IsIconic(self.main_hwnd) }.as_bool()
+                {
+                    self.hide_main();
+                } else {
+                    self.show_main();
+                }
+            }
             WM_RBUTTONUP => self.show_tray_menu(),
             _ => {}
         }
@@ -2391,14 +2430,10 @@ impl App {
             }
             CMD_TOGGLE_VISIBLE => {
                 if unsafe { IsWindowVisible(self.main_hwnd) }.as_bool() {
-                    unsafe {
-                        let _ = ShowWindow(self.main_hwnd, SW_HIDE);
-                    }
+                    self.hide_main();
                 } else {
                     self.show_main();
-                    return;
                 }
-                self.recompute_pause();
             }
             CMD_QUIT => self.shutdown(),
             c if (CMD_THEME_BASE..CMD_THEME_BASE + THEMES.len()).contains(&c) => {

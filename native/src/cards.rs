@@ -1069,7 +1069,7 @@ fn draw_cpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         );
     }
 
-    let compact = rect.w < 210.0;
+    let compact = rect.w < 265.0;
     processor_rows(
         r,
         ctx,
@@ -1077,19 +1077,19 @@ fn draw_cpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         top_y + 40.0,
         [
             (
-                if compact { "VOLT" } else { "VOLTAGE:" },
+                if compact { "VOLT:" } else { "VOLTAGE:" },
                 ctx.disp("VCPU", "0"),
                 "V",
                 value_color(theme, ctx.num("VCPU"), Metric::VoltCpu),
             ),
             (
-                if compact { "PWR" } else { "POWER:" },
+                if compact { "PWR:" } else { "POWER:" },
                 ctx.disp("PCPUPKG", "0"),
                 "W",
                 theme.text,
             ),
             (
-                if compact { "CLK" } else { "CLOCK:" },
+                if compact { "CLK:" } else { "CLOCK:" },
                 pair(ctx.disp("SCPUCLKEFF", "0"), ctx.disp("SCPUCLK", "0")),
                 "MHZ",
                 theme.text,
@@ -1150,8 +1150,8 @@ fn draw_gpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         value_color(theme, temp, Metric::Temp),
         36.0,
     );
-    // VRAM 温度（24px + MEM 小标签），窄卡时省略以免与风扇列重叠。
-    if rect.w >= 240.0 {
+    // VRAM 温度（MEM 小标签）：窄卡也显示（字号缩小），不省略。
+    {
         let mx = inner.x + 22.0 + used + 2.0;
         text(
             r,
@@ -1166,7 +1166,13 @@ fn draw_gpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
             top_y + 9.0,
             &ctx.disp("TGPU1MEM", "0"),
             value_color(theme, ctx.num("TGPU1MEM"), Metric::Temp),
-            if rect.w < 300.0 { 20.0 } else { 24.0 },
+            if rect.w < 240.0 {
+                17.0
+            } else if rect.w < 300.0 {
+                20.0
+            } else {
+                24.0
+            },
         );
     }
     // 右侧两风扇（无单位文字，旧版原文）。
@@ -1175,9 +1181,9 @@ fn draw_gpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         // 风扇图标矢量绘制（旧版 Lucide Fan；文本字形 ✣ 实机渲染像加号）。
         draw_fan_icon(
             r,
-            inner.right() - 58.0,
+            inner.right() - 56.0,
             y + 7.5,
-            6.0,
+            4.0,
             theme.muted.with_alpha(0.6),
         );
         text(
@@ -1193,7 +1199,7 @@ fn draw_gpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         );
     }
 
-    let compact = rect.w < 210.0;
+    let compact = rect.w < 265.0;
     let pcie = pair(
         format!("{}", ctx.num("SPCIE1RX").unwrap_or(0.0).round() as i64),
         format!("{}", ctx.num("SPCIE1TX").unwrap_or(0.0).round() as i64),
@@ -1210,19 +1216,19 @@ fn draw_gpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         top_y + 40.0,
         [
             (
-                if compact { "VOLT" } else { "VOLTAGE:" },
+                if compact { "VOLT:" } else { "VOLTAGE:" },
                 ctx.disp("VGPU1", "0"),
                 "V",
                 value_color(theme, ctx.num("VGPU1"), Metric::VoltGpu),
             ),
             (
-                if compact { "PWR" } else { "POWER:" },
+                if compact { "PWR:" } else { "POWER:" },
                 ctx.disp("PGPU1", "0"),
                 "W",
                 theme.text,
             ),
             (
-                if compact { "CLK" } else { "CLOCK:" },
+                if compact { "CLK:" } else { "CLOCK:" },
                 pair(ctx.disp("SGPU1CLK", "0"), ctx.disp("SGPU1MEMCLK", "0")),
                 "MHZ",
                 theme.text,
@@ -1331,6 +1337,7 @@ fn net_box(
     rect: RectF,
     arrow: &str,
     value: &str,
+    unit: &str,
     color: Color,
     active: bool,
     highlight: bool,
@@ -1361,7 +1368,7 @@ fn net_box(
         style(11.0, icon_color, FontFamily::Ui),
     );
     let unit_style = style(9.0, theme.muted, FontFamily::Mono);
-    let unit_w = r.measure_text("KB/s", &unit_style).0 + 2.0;
+    let unit_w = r.measure_text(unit, &unit_style).0 + 2.0;
     text(
         r,
         RectF::new(
@@ -1376,7 +1383,7 @@ fn net_box(
     text(
         r,
         RectF::new(rect.right() - unit_w, rect.y + 2.0, unit_w, rect.h - 2.0),
-        "KB/s",
+        unit,
         unit_style,
     );
 }
@@ -1411,6 +1418,21 @@ fn effective_nic(state: &AppState, selected: i32) -> Option<i32> {
     }
 }
 
+/// 网速显示：KB/s 原值；≥10MB/s（10240 KB/s）换 MB/s 缩短宽度。
+fn fmt_net_rate(raw: &str, rate_kb: Option<f64>) -> (String, &'static str) {
+    match rate_kb.filter(|v| v.is_finite() && *v >= 10240.0) {
+        Some(v) => {
+            let mb = v / 1024.0;
+            if mb >= 100.0 {
+                (format!("{mb:.0}"), "MB/s")
+            } else {
+                (format!("{mb:.1}"), "MB/s")
+            }
+        }
+        None => (raw.to_string(), "KB/s"),
+    }
+}
+
 /// 网络段内容（不含 header）：下载/上传两格。返回占用高度。
 fn net_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32, highlight: bool) -> f32 {
     let (dl, ul, dl_rate, ul_rate) = match effective_nic(ctx.state, ctx.settings.nic_index) {
@@ -1424,12 +1446,15 @@ fn net_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32, highlight: b
     };
     let box_w = (w - 8.0) / 2.0;
     // 活跃判定：速率 >100 KB/s（§2.5）。
+    let (dl_text, dl_unit) = fmt_net_rate(&dl, dl_rate);
+    let (ul_text, ul_unit) = fmt_net_rate(&ul, ul_rate);
     net_box(
         r,
         ctx,
         RectF::new(x, y, box_w, 26.0),
         "↓",
-        &dl,
+        &dl_text,
+        dl_unit,
         ctx.theme.accent,
         dl_rate.is_some_and(|v| v > 100.0),
         highlight,
@@ -1439,7 +1464,8 @@ fn net_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32, highlight: b
         ctx,
         RectF::new(x + box_w + 8.0, y, box_w, 26.0),
         "↑",
-        &ul,
+        &ul_text,
+        ul_unit,
         ctx.extras.accent2,
         ul_rate.is_some_and(|v| v > 100.0),
         highlight,
@@ -1451,7 +1477,20 @@ fn net_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32, highlight: b
 fn nic_total(ctx: &Ctx) -> String {
     match effective_nic(ctx.state, ctx.settings.nic_index) {
         None => "—".to_string(),
-        Some(nic) => format!("{} MB", ctx.disp(&format!("SNIC{nic}TOTDL"), "0")),
+        Some(nic) => {
+            let mb = ctx.num(&format!("SNIC{nic}TOTDL"));
+            match mb.filter(|v| v.is_finite() && *v >= 1024.0) {
+                Some(v) => {
+                    let gb = v / 1024.0;
+                    if gb >= 100.0 {
+                        format!("{gb:.1} GB")
+                    } else {
+                        format!("{gb:.2} GB")
+                    }
+                }
+                _ => format!("{} MB", ctx.disp(&format!("SNIC{nic}TOTDL"), "0")),
+            }
+        }
     }
 }
 
@@ -1634,7 +1673,7 @@ fn draw_frames(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     let inner = rect.inset(10.0, 0.0);
     // 左：FPS 大字（SRTSSFPS，"0" → "--"）。
     let fps_raw = ctx.disp("SRTSSFPS", "0");
-    let fps_w = (inner.w * 0.34).clamp(76.0, 150.0);
+    let fps_w = (inner.w * 0.26).clamp(58.0, 104.0);
     text(
         r,
         RectF::new(inner.x, rect.y + 8.0, fps_w, 13.0),
@@ -1645,7 +1684,7 @@ fn draw_frames(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         r,
         RectF::new(inner.x, rect.y + 20.0, fps_w, rect.h - 24.0),
         fmt_frame(&fps_raw),
-        style(34.0, ctx.extras.chart_fps, FontFamily::Digital),
+        style(30.0, ctx.extras.chart_fps, FontFamily::Digital),
     );
     // 分隔线。
     let div_x = inner.x + fps_w + 6.0;
@@ -1766,7 +1805,7 @@ fn draw_history(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     let (reading_h, graph) = history_layout(rect, landscape, left_w);
     // 读数区字号/间距随高度缩放（自然高 42 时 scale=1）。
     let scale = (reading_h / 42.0).clamp(0.5, 1.0);
-    let col_w = (left_w - 20.0) / 3.0;
+    let col_w = ((left_w - 20.0).max(0.0)) / 3.0;
     for (i, (label, value, unit, color)) in readings.iter().enumerate() {
         let cx = inner_x + i as f32 * col_w;
         if i > 0 {
@@ -2068,6 +2107,22 @@ mod tests {
         assert_eq!(value_color(&theme, None, Metric::Temp), theme.muted);
         // glow 第一档 accent。
         assert_eq!(glow_color(&theme, Some(40.0), Metric::Temp), theme.accent);
+    }
+
+    #[test]
+    fn net_rate_switches_to_mb() {
+        assert_eq!(
+            fmt_net_rate("641.76", Some(641.76)),
+            ("641.76".into(), "KB/s")
+        );
+        assert_eq!(
+            fmt_net_rate("10240", Some(10240.0)),
+            ("10.0".into(), "MB/s")
+        );
+        assert_eq!(
+            fmt_net_rate("204800", Some(204800.0)),
+            ("200".into(), "MB/s")
+        );
     }
 
     #[test]
