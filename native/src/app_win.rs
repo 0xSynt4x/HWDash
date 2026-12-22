@@ -1318,7 +1318,7 @@ impl App {
             if resize {
                 // 贴附后宽度随抽屉（主窗内容宽 = 主窗宽 - 两侧 PAD），
                 // 不保留分离时的缩放宽度（实机反馈）。
-                let pad_px = (32.0 * dpi_scale(self.main_hwnd) * self.main_zoom()).round() as i32;
+                let pad_px = (16.0 * dpi_scale(self.main_hwnd) * self.main_zoom()).round() as i32;
                 w = (mw - pad_px).max(50);
                 if let Some(natural) = cards::card_natural_height(kind) {
                     h = (natural * dpi_scale(self.main_hwnd) * self.main_zoom()).round() as i32;
