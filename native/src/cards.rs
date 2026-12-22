@@ -877,7 +877,7 @@ pub fn draw_main(renderer: &mut Renderer, state: &AppState, size: (f32, f32)) {
 fn header_layout(width: f32) -> (f32, f32, f32) {
     let width = width.max(0.0);
     // 右侧状态灯预留 16，天气与时钟之间留 8 间隙。
-    let clock_w = (width * 0.44).clamp(84.0, 130.0).min(width);
+    let clock_w = (width * 0.48).clamp(102.0, 130.0).min(width);
     let weather_w = (width - clock_w - 16.0 - 8.0).max(0.0);
     let icon_w = (weather_w * 0.38).clamp(0.0, 40.0);
     let text_w = (weather_w - icon_w - 2.0).max(0.0);
@@ -952,11 +952,12 @@ fn draw_header(r: &mut Renderer, ctx: &Ctx, canvas_w: f32) {
     // 右：时钟 + 日期（给状态灯留 16px）。
     let (year, month, day, hour, minute) = local_now();
     let clock_right = right_edge - 16.0;
+    let clock_size = (clock_w / 3.0).clamp(24.0, 34.0);
     text(
         r,
         RectF::new(clock_right - clock_w, y, clock_w, 36.0),
         &fmt_clock(hour, minute),
-        style(34.0, ctx.theme.text, FontFamily::Digital)
+        style(clock_size, ctx.theme.text, FontFamily::Digital)
             .bold()
             .align(TextAlign::Right),
     );
