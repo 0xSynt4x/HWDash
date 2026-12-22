@@ -204,6 +204,13 @@ fn queue_pending(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
 
 /// 重放暂存消息（借用已释放时调用；DRAINING 防递归，逐条弹出保证 Box 只回收一次）。
 fn drain_pending() {
+    // 🔴 APP 仍被借用（模态菜单/ChooseColorW 期间）绝不能重放：
+    // handle_message 会把关键消息重新入队，drain 循环弹出同一条再入队，
+    // 无限自旋冻死界面（实机：托盘菜单点退出即卡死，菜单不返回）。
+    // with_app 在借用失败时也会走到这里，所以必须先查 app_busy。
+    if app_busy() {
+        return;
+    }
     let already = DRAINING.with(|d| {
         let mut d = d.borrow_mut();
         let was = *d;
