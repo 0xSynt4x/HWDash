@@ -9,6 +9,10 @@
 - 硬件覆盖：AMD Zen CPU（SMU PM 表按表版本精确匹配，未知版本不套相邻布局）、NVIDIA GPU、主板仅 IT8696E。Intel CPU、AMD/Intel GPU、其他 SuperIO 未覆盖，对应键显示缺失，不编造读数。
 - PawnIO 官方安装器嵌入 exe（`scripts/fetch-pawnio.ps1` 构建前下载+哈希校验到 `native/resources/pawnio/`，gitignore 不进仓库，build.rs 嵌入；CI 设 HWDASH_REQUIRE_PAWNIO_SETUP=1 保证真嵌入）：设置开关打开时才释放临时文件静默安装、装完即删（驱动已装默认开、未装默认关，关闭停用采集不卸载）；卸载不移除 PawnIO。驱动缺失时内核传感器显示缺失、其余正常。PawnIO 模块 .bin 以 `include_bytes!` 嵌入、只调用只读入口；模块为 LGPL-2.1-or-later，声明在 `native/resources/pawnio/NOTICE.md` + `COPYING`，分发必须随包保留。
 
+## 设计决策（开工前必读）
+
+- 改采集、刷新频率、落盘、驱动安装、渲染或发布流程前，先读 `docs/design-decisions.md`。其中机械盘双击刷新、天气 10 分钟与条件变量唤醒、2Hz 上限、零落盘、传感器不许占位、PawnIO 开关安装、NVML 保留、GPU Busy 全局回退、DMI 不硬门控等均为已拍板设计；确需改变时同一提交更新该文档与 `CHANGELOG.md` 并说明实机证据。
+
 ## 铁律
 
 - **不写 AppData / 注册表** —— 所有用户数据落 **exe 同目录**：`settings.json`、`window-state.json`、`widget-window-state.json`。配置原子写、损坏备份、逐字段容错。
