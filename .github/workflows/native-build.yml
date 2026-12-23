@@ -2,13 +2,15 @@ name: Native build
 
 # HWDash（native/，Rust 单 exe）的 Windows 构建与打包。
 # 无 sidecar / .NET / PresentMon；PawnIO 模块与官方安装器均嵌入 exe（构建前下载+哈希校验）。
-# 产物发布到 native-preview 预发布，下载链接固定不变，每次推送覆盖更新。
+# 产物发布为正式版 v<version>（version 唯一来源 native/Cargo.toml），同版本重复构建覆盖资产；
+# 发布成功后删除旧的 native-preview 预发布及其 tag。
 on:
   push:
     branches: [main]
     paths:
       - "native/**"
       - "scripts/**"
+      - "CHANGELOG.md"
       - ".github/workflows/native-build.yml"
   workflow_dispatch:
 
@@ -39,18 +41,13 @@ jobs:
           cargo build --release --target x86_64-pc-windows-msvc 2>&1 | Tee-Object -FilePath ..\build.log
           exit $LASTEXITCODE
 
-      - name: Publish build log on failure
+      - name: Upload build log on failure
         if: failure()
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release view native-preview *> $null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create native-preview --prerelease --target $env:GITHUB_SHA `
-              --title "HWDash native preview" --notes "HWDash 原生构建（Rust 单 exe，无需 .NET Runtime）。"
-          }
-          gh release upload native-preview build.log --clobber
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
 
       - name: Stage package
         shell: pwsh
@@ -73,23 +70,70 @@ jobs:
         run: |
           choco install nsis --no-progress -y | Out-Null
           & "C:\Program Files (x86)\NSIS\makensis.exe" "-DSTAGE=$PWD\native\dist-native" "-DVERSION=${{ steps.ver.outputs.version }}" native\installer\HWDash.nsi
-          Move-Item "native\installer\HWDash_${{ steps.ver.outputs.version }}_x64-setup.exe" "HWDash_${{ steps.ver.outputs.version }}-native_x64-setup.exe"
+          Move-Item "native\installer\HWDash_${{ steps.ver.outputs.version }}_x64-setup.exe" "HWDash_${{ steps.ver.outputs.version }}_x64-setup.exe"
 
       - name: Portable zip
         shell: pwsh
-        run: Compress-Archive -Path native/dist-native/* -DestinationPath "HWDash_${{ steps.ver.outputs.version }}-native_portable.zip"
+        run: Compress-Archive -Path native/dist-native/* -DestinationPath "HWDash_${{ steps.ver.outputs.version }}_portable.zip"
 
-      - name: Publish to native-preview prerelease
+      - name: Release notes
+        shell: pwsh
+        run: |
+          $version = "${{ steps.ver.outputs.version }}"
+          $changelog = Get-Content CHANGELOG.md -Raw
+          $pattern = "(?ms)^## \[" + [regex]::Escape($version) + "\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
+          $m = [regex]::Match($changelog, $pattern)
+          $body = if ($m.Success) { $m.Groups[1].Value.Trim() } else { "HWDash v$version 正式版。" }
+          $notes = @"
+          ## HWDash v$version
+
+          $body
+
+          ## 硬件覆盖
+
+          - CPU：AMD Zen（SMN/SMU 表精确匹配）；Intel 未覆盖
+          - GPU：NVIDIA（NVAPI + NVML 整卡功耗/PCIe）；AMD/Intel 未覆盖
+          - 主板：IT8696E（CHIP/VRM/电压/风扇）；其他 SuperIO 未覆盖
+          - 内存：占用 + DDR5 内存条温度；网卡/硬盘：速率累计 + NVMe/SATA SMART 温度
+          - 帧指标：进程内 ETW（FPS/FrameTime/GPU Busy/GPU Lat/CPU Busy）
+
+          未覆盖的硬件对应读数显示缺失，不编造数值。
+
+          ## PawnIO
+
+          官方安装器已嵌入 HWDash.exe，无需手动下载。设置里打开「内核传感器」开关时自动静默安装驱动（驱动已装默认开、未装默认关，关闭停用采集不卸载驱动）；卸载 HWDash 不移除 PawnIO。
+
+          运行要求：Windows 10/11 x64 + 管理员权限，无需 .NET Runtime。
+          "@
+          Set-Content -Path release-notes.md -Value $notes -Encoding utf8
+          Get-Content release-notes.md
+
+      - name: Publish formal release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $assets = @("HWDash_${{ steps.ver.outputs.version }}-native_x64-setup.exe",
-                      "HWDash_${{ steps.ver.outputs.version }}-native_portable.zip")
-          gh release view native-preview *> $null
+          $version = "${{ steps.ver.outputs.version }}"
+          $tag = "v$version"
+          $assets = @("HWDash_${version}_x64-setup.exe",
+                      "HWDash_${version}_portable.zip")
+          gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create native-preview --prerelease --target $env:GITHUB_SHA `
-              --title "HWDash native preview" `
-              --notes "HWDash 原生构建（Rust 单 exe，无需 .NET Runtime）。"
+            gh release create $tag @assets --target $env:GITHUB_SHA `
+              --title "HWDash $tag" --notes-file release-notes.md
+          } else {
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -eq 0) {
+              gh release edit $tag --title "HWDash $tag" --notes-file release-notes.md --prerelease=false
+            }
           }
-          gh release upload native-preview @assets --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 正式版发布成功后清理旧预发布；删除失败不阻塞本次发布。
+          gh release view native-preview *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release delete native-preview --cleanup-tag -y
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "native-preview 删除失败，忽略（下次发布会重试）。"
+            }
+          }
+          exit 0
