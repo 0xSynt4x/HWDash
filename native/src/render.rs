@@ -837,9 +837,9 @@ mod imp {
             if self.formats.len() > 256 {
                 self.formats.clear();
             }
-            // Digital 用嵌入的 Digital-7 Mono（七段数码管字形偏小，
-            // 字号放大 1.25 倍对齐原 Consolas 视觉高度）；集合加载
-            // 失败回落 Consolas。中文/标签仍走 Ui/Mono 系统字体。
+            // Digital 用嵌入的 Digital-7 Mono，字号与旧版 WebView2
+            // 一致（不放大：1.25 倍在窄窗下全线溢出，实机已证）；
+            // 集合加载失败回落 Consolas。中文/标签仍走 Ui/Mono。
             let digital = matches!(style.family, FontFamily::Digital)
                 .then(|| digital_collection(&self.dwrite))
                 .flatten();
@@ -855,8 +855,7 @@ mod imp {
             } else {
                 DWRITE_FONT_WEIGHT_NORMAL
             };
-            let size =
-                (size_key as f32 / 2.0).max(1.0) * if digital.is_some() { 1.25 } else { 1.0 };
+            let size = (size_key as f32 / 2.0).max(1.0);
             let locale = wide("zh-CN");
             let create = |name: &str| {
                 let name = wide(name);

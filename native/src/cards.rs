@@ -309,17 +309,20 @@ fn series_points(
 // ---------------------------------------------------------------------------
 
 const PAD: f32 = 16.0;
-const HEADER_H: f32 = 56.0;
+// 60：日期（y+38 起 16 高）与底边框线（HEADER_H-4）拉开间距，
+// 原 56 时线贴着日期数字下沿（用户实机反馈）。
+const HEADER_H: f32 = 60.0;
 const GAP: f32 = 8.0;
 const CPU_GPU_H: f32 = 164.0;
-const FRAMES_H: f32 = 52.0;
+// 44：帧卡高度压缩（原 52 上下留白多），标签/数值字号各 +2（12/15）。
+const FRAMES_H: f32 = 44.0;
 const MEMORY_H: f32 = 46.0;
 const NETWORK_H: f32 = 66.0;
 const HISTORY_MIN_V: f32 = 88.0;
 const HISTORY_MIN_H: f32 = 76.0;
 
 /// 独立卡片最小尺寸（逻辑像素）：按各卡自然高度，不一刀切 110
-/// （帧指标卡自然高只有 52，110 会留大片空白）。
+/// （帧指标卡自然高只有 44，110 会留大片空白）。
 pub fn card_min_size(kind: CardKind) -> (f32, f32) {
     match kind {
         CardKind::Cpu | CardKind::Gpu => (200.0, 140.0),
@@ -358,7 +361,7 @@ fn disk_indices(state: &AppState) -> Vec<u32> {
 /// 高度必须按同一列数算，否则窄卡丢盘）。
 /// 入参为存储段内宽（卡片内宽，system/storage 均为 rect.w-12）。
 fn storage_cols(inner_w: f32) -> usize {
-    if inner_w < 190.0 {
+    if inner_w < 150.0 {
         1
     } else {
         2
@@ -597,6 +600,17 @@ fn text(r: &mut Renderer, rect: RectF, s: &str, st: TextStyle) {
     r.text(rect, s, &st);
 }
 
+/// 文本自适应字号：实测宽超过可用宽时等比缩小（下限 8px），
+/// 窄窗不截断；放得下保持原字号（旧版字号口径）。
+fn fit_size(r: &mut Renderer, s: &str, st: &TextStyle, avail_w: f32) -> f32 {
+    let w = r.measure_text(s, st).0;
+    if w <= avail_w || w <= 0.0 {
+        st.size
+    } else {
+        (st.size * avail_w / w).clamp(8.0, st.size)
+    }
+}
+
 /// 卡片通用外观：圆角 6、panel 底、配色 tint、1px 边框（§1.4）。
 fn panel_bg(r: &mut Renderer, ctx: &Ctx, kind: CardKind, rect: RectF) {
     r.fill_rounded(rect, 6.0, ctx.theme.panel);
@@ -610,29 +624,222 @@ fn panel_bg(r: &mut Renderer, ctx: &Ctx, kind: CardKind, rect: RectF) {
     r.stroke_rounded(rect.inset(0.5, 0.5), 6.0, ctx.theme.panel_border, 1.0);
 }
 
+/// 旧版 Lucide 图标（Widgets.tsx/UIComponents.tsx）的矢量近似：
+/// 24 网格坐标缩放绘制，线宽约 1.4，不引图标字体/图片资源。
+#[derive(Clone, Copy, PartialEq)]
+enum Icon {
+    Cpu,
+    HardDrive,
+    MemoryStick,
+    Globe,
+    Zap,
+    Plug,
+    Gauge,
+    Activity,
+    Fan,
+    ArrowLeftRight,
+    Download,
+    Upload,
+    Calendar,
+}
+
+fn draw_icon(r: &mut Renderer, icon: Icon, x: f32, y: f32, size: f32, color: Color) {
+    if size <= 0.0 {
+        return;
+    }
+    let u = size / 24.0;
+    let pt = |gx: f32, gy: f32| (x + gx * u, y + gy * u);
+    let line = |r: &mut Renderer, a: (f32, f32), b: (f32, f32)| {
+        let (x1, y1) = pt(a.0, a.1);
+        let (x2, y2) = pt(b.0, b.1);
+        r.line(x1, y1, x2, y2, color, 1.4);
+    };
+    let poly = |r: &mut Renderer, pts: &[(f32, f32)], close: bool| {
+        let mut v: Vec<(f32, f32)> = pts.iter().map(|&(gx, gy)| pt(gx, gy)).collect();
+        if close {
+            if let Some(&first) = v.first() {
+                v.push(first);
+            }
+        }
+        r.polyline(&v, color, 1.4, None, None);
+    };
+    let rect = |r: &mut Renderer, gx: f32, gy: f32, gw: f32, gh: f32, rad: f32| {
+        let (rx, ry) = pt(gx, gy);
+        r.stroke_rounded(RectF::new(rx, ry, gw * u, gh * u), rad * u, color, 1.4);
+    };
+    match icon {
+        Icon::Cpu => {
+            rect(r, 5.0, 5.0, 14.0, 14.0, 2.0);
+            rect(r, 9.5, 9.5, 5.0, 5.0, 1.0);
+            for g in [9.0, 12.0, 15.0] {
+                line(r, (g, 2.0), (g, 5.0));
+                line(r, (g, 19.0), (g, 22.0));
+                line(r, (2.0, g), (5.0, g));
+                line(r, (19.0, g), (22.0, g));
+            }
+        }
+        Icon::HardDrive => {
+            rect(r, 3.0, 5.0, 18.0, 14.0, 2.0);
+            line(r, (3.0, 15.0), (21.0, 15.0));
+            let (dx, dy) = pt(17.5, 17.5);
+            r.circle(dx, dy, 1.1 * u.max(0.6), Some(color), None);
+        }
+        Icon::MemoryStick => {
+            rect(r, 2.0, 7.0, 20.0, 9.0, 1.5);
+            for gx in [6.0, 10.5, 15.0] {
+                rect(r, gx, 10.0, 3.0, 3.5, 0.5);
+            }
+            for gx in [5.0, 9.0, 13.0, 17.0] {
+                line(r, (gx, 16.0), (gx, 19.0));
+            }
+        }
+        Icon::Globe => {
+            let (cx, cy) = pt(12.0, 12.0);
+            r.circle(cx, cy, 9.0 * u, None, Some((color, 1.4)));
+            line(r, (3.0, 12.0), (21.0, 12.0));
+            let ellipse: Vec<(f32, f32)> = (0..=20)
+                .map(|i| {
+                    let a = i as f32 * std::f32::consts::TAU / 20.0;
+                    (12.0 + 4.2 * a.cos(), 12.0 + 9.0 * a.sin())
+                })
+                .collect();
+            poly(r, &ellipse, false);
+        }
+        Icon::Zap => {
+            poly(
+                r,
+                &[
+                    (13.0, 2.0),
+                    (4.0, 14.0),
+                    (11.0, 14.0),
+                    (9.0, 22.0),
+                    (20.0, 9.0),
+                    (13.0, 9.0),
+                ],
+                true,
+            );
+        }
+        Icon::Plug => {
+            line(r, (9.0, 2.0), (9.0, 7.0));
+            line(r, (15.0, 2.0), (15.0, 7.0));
+            poly(
+                r,
+                &[
+                    (6.0, 7.0),
+                    (18.0, 7.0),
+                    (18.0, 11.0),
+                    (15.5, 15.0),
+                    (12.0, 16.0),
+                    (8.5, 15.0),
+                    (6.0, 11.0),
+                ],
+                true,
+            );
+            line(r, (12.0, 16.0), (12.0, 22.0));
+        }
+        Icon::Gauge => {
+            let arc: Vec<(f32, f32)> = (0..=16)
+                .map(|i| {
+                    let a = std::f32::consts::PI * (1.0 - i as f32 / 16.0);
+                    (12.0 + 9.0 * a.cos(), 16.0 - 9.0 * a.sin())
+                })
+                .collect();
+            poly(r, &arc, false);
+            line(r, (12.0, 16.0), (16.5, 10.5));
+            let (cx, cy) = pt(12.0, 16.0);
+            r.circle(cx, cy, 1.2 * u.max(0.6), Some(color), None);
+            line(r, (4.0, 20.0), (20.0, 20.0));
+        }
+        Icon::Activity => {
+            poly(
+                r,
+                &[
+                    (2.0, 12.0),
+                    (7.0, 12.0),
+                    (10.0, 5.0),
+                    (14.0, 19.0),
+                    (17.0, 12.0),
+                    (22.0, 12.0),
+                ],
+                false,
+            );
+        }
+        Icon::Fan => {
+            let (cx, cy) = pt(12.0, 12.0);
+            draw_fan_icon(r, cx, cy, 9.0 * u, color);
+        }
+        Icon::ArrowLeftRight => {
+            line(r, (4.0, 8.0), (20.0, 8.0));
+            poly(r, &[(16.0, 4.0), (20.0, 8.0), (16.0, 12.0)], false);
+            line(r, (20.0, 16.0), (4.0, 16.0));
+            poly(r, &[(8.0, 12.0), (4.0, 16.0), (8.0, 20.0)], false);
+        }
+        Icon::Download => {
+            line(r, (12.0, 3.0), (12.0, 15.0));
+            poly(r, &[(6.0, 10.0), (12.0, 16.0), (18.0, 10.0)], false);
+            poly(
+                r,
+                &[(4.0, 19.0), (4.0, 21.0), (20.0, 21.0), (20.0, 19.0)],
+                false,
+            );
+        }
+        Icon::Upload => {
+            line(r, (12.0, 15.0), (12.0, 3.0));
+            poly(r, &[(6.0, 8.0), (12.0, 2.0), (18.0, 8.0)], false);
+            poly(
+                r,
+                &[(4.0, 19.0), (4.0, 21.0), (20.0, 21.0), (20.0, 19.0)],
+                false,
+            );
+        }
+        Icon::Calendar => {
+            rect(r, 3.0, 5.0, 18.0, 16.0, 2.0);
+            line(r, (3.0, 10.0), (21.0, 10.0));
+            line(r, (8.0, 3.0), (8.0, 7.0));
+            line(r, (16.0, 3.0), (16.0, 7.0));
+        }
+    }
+}
+
 /// PanelHeader：15px 等宽大写标题（accent）+ 右侧文本 + 底边框。返回内容起始 y。
 fn panel_header(
     r: &mut Renderer,
     ctx: &Ctx,
     rect: RectF,
+    icon: Icon,
     title: &str,
     right: Option<(&str, Color)>,
 ) -> f32 {
     let inner = rect.inset(10.0, 0.0);
     let y = rect.y + 4.0;
     let right_w = if right.is_some() { inner.w * 0.45 } else { 0.0 };
+    // 旧版 PanelHeader 图标 13px、opacity-80，标题在其右侧。
+    draw_icon(
+        r,
+        icon,
+        inner.x,
+        y + 2.0,
+        13.0,
+        ctx.theme.accent.with_alpha(0.8),
+    );
+    let title_x = inner.x + 17.0;
+    let title = title.to_uppercase();
+    let title_style = style(15.0, ctx.theme.accent, FontFamily::Mono).bold();
+    let title_size = fit_size(r, &title, &title_style, (inner.w - right_w - 17.0).max(0.0));
     text(
         r,
-        RectF::new(inner.x, y, inner.w - right_w, 18.0),
-        &title.to_uppercase(),
-        style(15.0, ctx.theme.accent, FontFamily::Mono).bold(),
+        RectF::new(title_x, y, (inner.w - right_w - 17.0).max(0.0), 18.0),
+        &title,
+        style(title_size, ctx.theme.accent, FontFamily::Mono).bold(),
     );
     if let Some((s, color)) = right {
+        let right_style = style(12.0, color, FontFamily::Digital);
+        let right_size = fit_size(r, s, &right_style, right_w.max(0.0));
         text(
             r,
             RectF::new(inner.right() - right_w, y + 3.0, right_w, 14.0),
             s,
-            style(11.0, color, FontFamily::Digital).align(TextAlign::Right),
+            style(right_size, color, FontFamily::Digital).align(TextAlign::Right),
         );
     }
     let line_y = y + 19.0;
@@ -658,42 +865,49 @@ fn stat_row(
     y: f32,
     w: f32,
     h: f32,
+    icon: Icon,
     label: &str,
+    label_w: f32,
     value: &str,
     unit: &str,
     color: Color,
+    value_size: f32,
 ) {
-    // 短标签（VOLT:/PWR:/CLK: 等）只占 52，给数值留宽（显存频率 pair 不截断）。
-    let label_w = if w < 210.0 || label.len() <= 6 {
-        52.0
-    } else {
-        96.0
-    };
+    // 旧版 StatRow 图标 12px、opacity-60，标签在其右侧。
+    draw_icon(
+        r,
+        icon,
+        x + 4.0,
+        y + (h - 12.0).max(0.0) / 2.0,
+        12.0,
+        ctx.theme.muted.with_alpha(0.6),
+    );
+    // 标签列宽由调用方按五行最长标签实测宽给定（见 processor_rows），
+    // 不写死 52：放大/字体回落时实测宽可能超过 52，写死会把标签截断，
+    // 而卡内其实还有宽度。框宽再 +4 容错，数值区从 label_w 后起算。
     text(
         r,
-        RectF::new(x + 4.0, y, label_w, h),
+        RectF::new(x + 20.0, y, label_w + 4.0, h),
         label,
         style(14.0, ctx.theme.muted, FontFamily::Mono),
     );
-    let unit_style = style(11.0, ctx.theme.muted.with_alpha(0.7), FontFamily::Mono);
-    let unit_w = if unit.is_empty() {
-        0.0
-    } else {
-        r.measure_text(unit, &unit_style).0 + 3.0
-    };
-    let vx = x + label_w + 4.0;
+    let unit_style = style(13.0, ctx.theme.muted.with_alpha(0.7), FontFamily::Mono);
+    // 单位列固定宽（按最宽单位 MHZ 实测）：数字右边缘对齐到单位列左侧，
+    // 不随 °C/W/V/MHZ/%/RPM/MB 等单位字宽漂移；单位右边缘对齐卡片右内边距。
+    let unit_col_w = r.measure_text("MHZ", &unit_style).0 + 3.0;
+    let vx = x + label_w + 20.0;
     text(
         r,
-        RectF::new(vx, y, (x + w - unit_w - vx).max(0.0), h),
+        RectF::new(vx, y, (x + w - unit_col_w - vx).max(0.0), h),
         value,
-        style(14.0, color, FontFamily::Digital).align(TextAlign::Right),
+        style(value_size, color, FontFamily::Digital).align(TextAlign::Right),
     );
     if !unit.is_empty() {
         text(
             r,
-            RectF::new(x + w - unit_w + 3.0, y + 2.0, unit_w - 3.0, h - 2.0),
+            RectF::new(x + w - unit_col_w + 3.0, y + 2.0, unit_col_w - 3.0, h - 2.0),
             unit,
-            unit_style,
+            unit_style.align(TextAlign::Right),
         );
     }
 }
@@ -932,11 +1146,13 @@ fn draw_header(r: &mut Renderer, ctx: &Ctx, canvas_w: f32) {
         style((icon_w * 0.75).max(12.0), ctx.theme.accent, FontFamily::Ui),
     );
     let tx = x + icon_w + 2.0;
+    let temp_style = style(18.0, ctx.theme.muted, FontFamily::Digital);
+    let temp_size = fit_size(r, &temp, &temp_style, weather_text_w.max(0.0));
     text(
         r,
         RectF::new(tx, y + 2.0, weather_text_w, 22.0),
         &temp,
-        style(18.0, ctx.theme.muted, FontFamily::Digital),
+        style(temp_size, ctx.theme.muted, FontFamily::Digital),
     );
     let city_label = if stale {
         format!("{city} · 过期")
@@ -953,21 +1169,44 @@ fn draw_header(r: &mut Renderer, ctx: &Ctx, canvas_w: f32) {
     // 右：时钟 + 日期（给状态灯留 16px）。
     let (year, month, day, hour, minute) = local_now();
     let clock_right = right_edge - 16.0;
-    let clock_size = (clock_w / 3.0).clamp(24.0, 34.0);
+    // 旧版时钟 text-4xl=36、日期 text-base=16；窄宽按实测统一缩小不截断。
+    let clock_text = fmt_clock(hour, minute);
+    let clock_style = style(36.0, ctx.theme.text, FontFamily::Digital).bold();
+    let clock_size = fit_size(r, &clock_text, &clock_style, clock_w.max(0.0));
     text(
         r,
         RectF::new(clock_right - clock_w, y, clock_w, 36.0),
-        &fmt_clock(hour, minute),
+        &clock_text,
         style(clock_size, ctx.theme.text, FontFamily::Digital)
             .bold()
             .align(TextAlign::Right),
     );
+    let date_text = fmt_date(year, month, day);
+    let date_style = style(16.0, ctx.theme.muted, FontFamily::Digital);
+    let date_size = fit_size(r, &date_text, &date_style, clock_w.max(0.0));
     text(
         r,
         RectF::new(clock_right - clock_w, y + 38.0, clock_w, 16.0),
-        &fmt_date(year, month, day),
-        style(13.0, ctx.theme.muted, FontFamily::Digital).align(TextAlign::Right),
+        &date_text,
+        style(date_size, ctx.theme.muted, FontFamily::Digital).align(TextAlign::Right),
     );
+    // 旧版日期前 Calendar 图标，紧贴日期文本左侧。
+    let date_w = r
+        .measure_text(
+            &date_text,
+            &style(date_size, ctx.theme.muted, FontFamily::Digital),
+        )
+        .0;
+    if clock_w - date_w >= 16.0 {
+        draw_icon(
+            r,
+            Icon::Calendar,
+            clock_right - date_w - 16.0,
+            y + 39.0,
+            12.0,
+            ctx.theme.muted.with_alpha(0.8),
+        );
+    }
 
     // 底边框（border-color 50%）。
     let line_y = y + HEADER_H - 4.0;
@@ -1027,15 +1266,42 @@ fn processor_rows(
     ctx: &Ctx,
     rect: RectF,
     top_y: f32,
-    rows: [(&str, String, &str, Color); 5],
+    rows: [(Icon, &str, String, &str, Color); 5],
 ) {
     let inner = rect.inset(6.0, 0.0);
     let avail = (rect.bottom() - 4.0 - top_y).max(0.0);
     let row_h = processor_row_h(avail);
-    for (i, (label, value, unit, color)) in rows.iter().enumerate() {
+    // 五行数值统一字号：按最宽值在可用宽内能放下的字号（旧版 14px），
+    // 窄卡同号缩小，不逐行大小不一、不截断。
+    let unit_col_w = r
+        .measure_text("MHZ", &style(13.0, ctx.theme.muted, FontFamily::Mono))
+        .0
+        + 3.0;
+    // 标签列按五行最长标签实测宽（14px Mono）+6 间距，不写死：
+    // 写死 52 在放大/字体回落时截断标签。宽卡长标签（VOLTAGE: 等）
+    // 实测自然更宽，无需另设 96 档。
+    let label_style = style(14.0, ctx.theme.muted, FontFamily::Mono);
+    let label_w = rows
+        .iter()
+        .map(|(_, label, _, _, _)| r.measure_text(label, &label_style).0)
+        .fold(0.0f32, f32::max)
+        + 6.0;
+    let value_avail = (inner.w - label_w - 20.0 - unit_col_w).max(0.0);
+    let base = style(14.0, ctx.theme.text, FontFamily::Digital);
+    let max_value_w = rows
+        .iter()
+        .map(|(_, _, value, _, _)| r.measure_text(value, &base).0)
+        .fold(0.0f32, f32::max);
+    let value_size = if max_value_w > value_avail && max_value_w > 0.0 {
+        (14.0 * value_avail / max_value_w).clamp(9.0, 14.0)
+    } else {
+        14.0
+    };
+    for (i, (icon, label, value, unit, color)) in rows.iter().enumerate() {
         let y = top_y + i as f32 * row_h;
         stat_row(
-            r, ctx, inner.x, y, inner.w, row_h, label, value, unit, *color,
+            r, ctx, inner.x, y, inner.w, row_h, *icon, label, label_w, value, unit, *color,
+            value_size,
         );
     }
 }
@@ -1046,7 +1312,7 @@ fn pair(a: String, b: String) -> String {
 
 fn draw_cpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     let theme = &ctx.theme;
-    let content_y = panel_header(r, ctx, rect, &ctx.settings.cpu_name, None);
+    let content_y = panel_header(r, ctx, rect, Icon::Cpu, &ctx.settings.cpu_name, None);
     let inner = rect.inset(10.0, 0.0);
     let top_y = content_y + 2.0;
 
@@ -1070,32 +1336,42 @@ fn draw_cpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
             style(14.0, hex("#FF0055"), FontFamily::Ui),
         );
     }
-    // 右侧 CHIP / VRM 小字列。
+    // 右侧 CHIP / VRM 小字列：标签紧跟数值、°C 紧跟数值居右，
+    // 按实测宽相邻排列不留固定间隔列（原标签框 42 + 数值框 34
+    // 把标签与数值拉得太远）。数值/°C 右边缘两行对齐。
     for (i, (label, key)) in [("CHIP:", "TCHIP"), ("VRM:", "TVRM")].iter().enumerate() {
         let y = top_y + 2.0 + i as f32 * 17.0;
         let val = ctx.num(key);
+        let label_style = style(12.0, theme.muted.with_alpha(0.6), FontFamily::Mono);
+        let value_style = style(
+            13.0,
+            value_color(theme, val, Metric::Temp),
+            FontFamily::Digital,
+        );
+        let unit_style = style(10.0, theme.muted.with_alpha(0.6), FontFamily::Mono);
+        let disp = ctx.disp(key, "--");
+        let label_w = r.measure_text(label, &label_style).0;
+        let value_w = r.measure_text(&disp, &value_style).0;
+        let unit_w = r.measure_text("°C", &unit_style).0;
+        let unit_x = inner.right() - unit_w;
+        let value_x = unit_x - 2.0 - value_w;
         text(
             r,
-            RectF::new(inner.right() - 92.0, y, 42.0, 15.0),
+            RectF::new(value_x - 4.0 - label_w, y, label_w + 4.0, 15.0),
             label,
-            style(12.0, theme.muted.with_alpha(0.6), FontFamily::Mono),
+            label_style,
         );
         text(
             r,
-            RectF::new(inner.right() - 50.0, y, 34.0, 15.0),
-            &ctx.disp(key, "--"),
-            style(
-                13.0,
-                value_color(theme, val, Metric::Temp),
-                FontFamily::Digital,
-            )
-            .align(TextAlign::Right),
+            RectF::new(value_x, y, value_w + 4.0, 15.0),
+            &disp,
+            value_style,
         );
         text(
             r,
-            RectF::new(inner.right() - 15.0, y + 2.0, 15.0, 13.0),
+            RectF::new(unit_x, y + 2.0, unit_w + 4.0, 13.0),
             "°C",
-            style(10.0, theme.muted.with_alpha(0.6), FontFamily::Mono),
+            unit_style,
         );
     }
 
@@ -1107,30 +1383,35 @@ fn draw_cpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         top_y + 40.0,
         [
             (
+                Icon::Zap,
                 if compact { "VOLT:" } else { "VOLTAGE:" },
                 ctx.disp("VCPU", "0"),
                 "V",
                 value_color(theme, ctx.num("VCPU"), Metric::VoltCpu),
             ),
             (
+                Icon::Plug,
                 if compact { "PWR:" } else { "POWER:" },
                 ctx.disp("PCPUPKG", "0"),
                 "W",
                 theme.text,
             ),
             (
+                Icon::Gauge,
                 if compact { "CLK:" } else { "CLOCK:" },
                 pair(ctx.disp("SCPUCLKEFF", "0"), ctx.disp("SCPUCLK", "0")),
                 "MHZ",
                 theme.text,
             ),
             (
+                Icon::Activity,
                 "LOAD:",
                 pair(ctx.disp("SCPUUTI", "0"), ctx.disp("SCPUMAX", "0")),
                 "%",
                 value_color(theme, ctx.num("SCPUMAX"), Metric::Load),
             ),
             (
+                Icon::Fan,
                 "FAN:",
                 pair(ctx.disp("FCPU", "0"), ctx.disp("FCHA1", "0")),
                 "RPM",
@@ -1165,14 +1446,14 @@ fn draw_fan_icon(r: &mut Renderer, cx: f32, cy: f32, radius: f32, color: Color) 
 
 fn draw_gpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     let theme = &ctx.theme;
-    let content_y = panel_header(r, ctx, rect, &ctx.settings.gpu_name, None);
+    let content_y = panel_header(r, ctx, rect, Icon::HardDrive, &ctx.settings.gpu_name, None);
     let inner = rect.inset(10.0, 0.0);
     let top_y = content_y + 2.0;
 
     let temp = ctx.num("TGPU1");
     temp_bar(r, ctx, inner.x, top_y, temp);
-    // GPU 大温度 + VRAM 温度：两组各自量宽排版，中间细分隔线，
-    // MEM 标签顶对齐、数字与大温度下对齐，°C 不与相邻元素重叠。
+    // GPU 大温度 + VRAM 温度：两组各自量宽排版，无 MEM 标签/分隔线
+    // （用户要求去掉），显存温度数字与大温度下对齐。
     let gpu_val = ctx.disp("TGPU1", "0");
     let gpu_style = style(
         36.0,
@@ -1193,29 +1474,21 @@ fn draw_gpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         "°C",
         style(13.0, theme.muted.with_alpha(0.7), FontFamily::Mono),
     );
-    let div_x = gx + gpu_vw + 32.0;
-    r.line(
-        div_x,
-        top_y + 2.0,
-        div_x,
-        top_y + 34.0,
-        ctx.extras.border.with_alpha(0.6),
-        1.0,
-    );
-    let mx = div_x + 10.0;
-    let mem_size = if rect.w < 240.0 { 17.0 } else { 20.0 };
-    text(
-        r,
-        RectF::new(mx, top_y, 40.0, 11.0),
-        "MEM",
-        style(9.0, theme.accent.with_alpha(0.7), FontFamily::Mono),
-    );
+    let mx = gx + gpu_vw + 36.0;
+    // 显存温度再放大两号（22→24 / 26→28）；窄卡按右侧风扇前可用宽适配不重叠。
+    let mem_base = if rect.w < 240.0 { 24.0 } else { 28.0 };
     let mem_val = ctx.disp("TGPU1MEM", "0");
-    let mem_style = style(
-        mem_size,
-        value_color(theme, ctx.num("TGPU1MEM"), Metric::Temp),
-        FontFamily::Digital,
-    );
+    let mem_color = value_color(theme, ctx.num("TGPU1MEM"), Metric::Temp);
+    let mem_avail = (inner.right() - 56.0 - mx - 18.0).max(0.0);
+    let mem_base_w = r
+        .measure_text(&mem_val, &style(mem_base, mem_color, FontFamily::Digital))
+        .0;
+    let mem_size = if mem_base_w > mem_avail && mem_base_w > 0.0 {
+        (mem_base * mem_avail / mem_base_w).clamp(16.0, mem_base)
+    } else {
+        mem_base
+    };
+    let mem_style = style(mem_size, mem_color, FontFamily::Digital);
     let mem_vw = r.measure_text(&mem_val, &mem_style).0;
     let mem_y = top_y + 36.0 - mem_size;
     text(
@@ -1271,25 +1544,29 @@ fn draw_gpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         top_y + 40.0,
         [
             (
+                Icon::Zap,
                 if compact { "VOLT:" } else { "VOLTAGE:" },
                 ctx.disp("VGPU1", "0"),
                 "V",
                 value_color(theme, ctx.num("VGPU1"), Metric::VoltGpu),
             ),
             (
+                Icon::Plug,
                 if compact { "PWR:" } else { "POWER:" },
                 ctx.disp("PGPU1", "0"),
                 "W",
                 theme.text,
             ),
             (
+                Icon::Gauge,
                 if compact { "CLK:" } else { "CLOCK:" },
                 pair(ctx.disp("SGPU1CLK", "0"), ctx.disp("SGPU1MEMCLK", "0")),
                 "MHZ",
                 theme.text,
             ),
-            ("PCIE:", pcie, "MB/S", theme.text),
+            (Icon::ArrowLeftRight, "PCIE:", pcie, "MB", theme.text),
             (
+                Icon::Activity,
                 "VRAM:",
                 ctx.disp("SUSEDVMEM", "0"),
                 "MB",
@@ -1329,11 +1606,13 @@ fn mem_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32) -> f32 {
     match (used, free, pct) {
         (Some(u), Some(f), Some(p)) => {
             let left = format!("{:.1} / {:.1} GB", u / 1024.0, (u + f) / 1024.0);
+            let left_style = style(12.0, theme.text, FontFamily::Digital);
+            let left_size = fit_size(r, &left, &left_style, (w * 0.62).max(0.0));
             text(
                 r,
                 RectF::new(x + 4.0, y, w * 0.62, 17.0),
                 &left,
-                style(13.0, theme.text, FontFamily::Digital),
+                style(left_size, theme.text, FontFamily::Digital),
             );
             text(
                 r,
@@ -1390,7 +1669,7 @@ fn net_box(
     r: &mut Renderer,
     ctx: &Ctx,
     rect: RectF,
-    arrow: &str,
+    icon: Icon,
     value: &str,
     unit: &str,
     color: Color,
@@ -1416,30 +1695,41 @@ fn net_box(
     } else {
         color.with_alpha(0.85)
     };
-    text(
+    draw_icon(
         r,
-        RectF::new(rect.x + 5.0, rect.y, 14.0, rect.h),
-        arrow,
-        style(11.0, icon_color, FontFamily::Ui),
+        icon,
+        rect.x + 5.0,
+        rect.y + (rect.h - 12.0).max(0.0) / 2.0,
+        12.0,
+        icon_color,
     );
     let unit_style = style(9.0, theme.muted, FontFamily::Mono);
-    let unit_w = r.measure_text(unit, &unit_style).0 + 2.0;
+    // 单位列宽按 KB/MB 实测最宽（不截断），数值与单位留 4px 间隔，
+    // 单位右边缘留 3px 内边距。
+    let unit_w = r
+        .measure_text("KB", &unit_style)
+        .0
+        .max(r.measure_text("MB", &unit_style).0);
+    let gap = 4.0;
+    let value_w = (rect.w - 19.0 - gap - unit_w - 3.0).max(0.0);
+    let value_style = style(12.0, theme.text, FontFamily::Digital);
+    let value_size = fit_size(r, value, &value_style, value_w);
+    text(
+        r,
+        RectF::new(rect.x + 19.0, rect.y, value_w, rect.h),
+        value,
+        style(value_size, theme.text, FontFamily::Digital).align(TextAlign::Right),
+    );
     text(
         r,
         RectF::new(
-            rect.x + 19.0,
-            rect.y,
-            (rect.w - 19.0 - unit_w).max(0.0),
-            rect.h,
+            rect.right() - 3.0 - unit_w,
+            rect.y + 2.0,
+            unit_w,
+            rect.h - 2.0,
         ),
-        value,
-        style(12.0, theme.text, FontFamily::Digital).align(TextAlign::Right),
-    );
-    text(
-        r,
-        RectF::new(rect.right() - unit_w, rect.y + 2.0, unit_w, rect.h - 2.0),
         unit,
-        unit_style,
+        unit_style.align(TextAlign::Right),
     );
 }
 
@@ -1473,18 +1763,19 @@ fn effective_nic(state: &AppState, selected: i32) -> Option<i32> {
     }
 }
 
-/// 网速显示：KB/s 原值；≥10MB/s（10240 KB/s）换 MB/s 缩短宽度。
+/// 网速显示：KB 原值；≥10MB（10240 KB/s）换 MB 缩短宽度。
+/// 单位只显示 KB/MB 不带 /s（用户要求，数值不再被单位挤截断）。
 fn fmt_net_rate(raw: &str, rate_kb: Option<f64>) -> (String, &'static str) {
     match rate_kb.filter(|v| v.is_finite() && *v >= 10240.0) {
         Some(v) => {
             let mb = v / 1024.0;
             if mb >= 100.0 {
-                (format!("{mb:.0}"), "MB/s")
+                (format!("{mb:.0}"), "MB")
             } else {
-                (format!("{mb:.1}"), "MB/s")
+                (format!("{mb:.1}"), "MB")
             }
         }
-        None => (raw.to_string(), "KB/s"),
+        None => (raw.to_string(), "KB"),
     }
 }
 
@@ -1507,7 +1798,7 @@ fn net_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32, highlight: b
         r,
         ctx,
         RectF::new(x, y, box_w, 26.0),
-        "↓",
+        Icon::Download,
         &dl_text,
         dl_unit,
         ctx.theme.accent,
@@ -1518,7 +1809,7 @@ fn net_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32, highlight: b
         r,
         ctx,
         RectF::new(x + box_w + 8.0, y, box_w, 26.0),
-        "↑",
+        Icon::Upload,
         &ul_text,
         ul_unit,
         ctx.extras.accent2,
@@ -1571,26 +1862,33 @@ fn storage_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32, max_h: f
         let cx = x + 4.0 + (idx % cols) as f32 * col_w;
         let cy = y + (idx / cols) as f32 * row_h;
         let letter = ctx.disp(&format!("SDISK{i}LETTER"), "");
+        let letter_style = style(11.0, theme.accent.with_alpha(0.8), FontFamily::Mono).bold();
+        let letter_w = r.measure_text(&letter, &letter_style).0;
         text(
             r,
-            RectF::new(cx, cy, 18.0, row_h),
+            RectF::new(cx, cy, letter_w + 2.0, row_h),
             &letter,
-            style(11.0, theme.accent.with_alpha(0.8), FontFamily::Mono).bold(),
+            letter_style,
         );
+        // 盘符与温度紧凑排列（颜色已区分，不留固定间隔列）。
         let temp = ctx.num(&format!("TDISK{i}"));
+        let temp_str = ctx.disp(&format!("TDISK{i}"), "--");
+        let temp_style = style(
+            12.0,
+            value_color(theme, temp, Metric::Temp),
+            FontFamily::Digital,
+        );
+        let temp_w = r.measure_text(&temp_str, &temp_style).0;
+        let temp_x = cx + letter_w + 3.0;
         text(
             r,
-            RectF::new(cx + 19.0, cy, 22.0, row_h),
-            &ctx.disp(&format!("TDISK{i}"), "--"),
-            style(
-                12.0,
-                value_color(theme, temp, Metric::Temp),
-                FontFamily::Digital,
-            ),
+            RectF::new(temp_x, cy, temp_w + 2.0, row_h),
+            &temp_str,
+            temp_style,
         );
         text(
             r,
-            RectF::new(cx + 39.0, cy + 2.0, 14.0, row_h - 2.0),
+            RectF::new(temp_x + temp_w + 1.0, cy + 2.0, 14.0, row_h - 2.0),
             "°C",
             style(9.0, theme.muted.with_alpha(0.6), FontFamily::Mono),
         );
@@ -1599,11 +1897,15 @@ fn storage_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32, max_h: f
             fmt_rate(ctx.num(&format!("SDISK{i}R"))),
             fmt_rate(ctx.num(&format!("SDISK{i}W")))
         );
+        let rates_x = temp_x + temp_w + 15.0;
+        let rates_avail = (cx + col_w - 4.0 - rates_x).max(0.0);
+        let rates_style = style(10.0, theme.muted, FontFamily::Digital);
+        let rates_size = fit_size(r, &rates, &rates_style, rates_avail);
         text(
             r,
-            RectF::new(cx + 50.0, cy, (col_w - 54.0).max(0.0), row_h),
+            RectF::new(rates_x, cy, rates_avail, row_h),
             &rates,
-            style(10.0, theme.muted, FontFamily::Digital).align(TextAlign::Right),
+            style(rates_size, theme.muted, FontFamily::Digital).align(TextAlign::Right),
         );
     }
     rows as f32 * row_h
@@ -1611,7 +1913,7 @@ fn storage_section(r: &mut Renderer, ctx: &Ctx, x: f32, y: f32, w: f32, max_h: f
 
 fn draw_system(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     // 三段堆叠，每段自己的 header（§2.4）。段高按剩余空间分配，存储吃剩余。
-    let mut y = panel_header(r, ctx, rect, "MEM", None);
+    let mut y = panel_header(r, ctx, rect, Icon::MemoryStick, "MEM", None);
     let inner = rect.inset(6.0, 0.0);
     y += mem_section(r, ctx, inner.x, y, inner.w) + 2.0;
 
@@ -1623,6 +1925,7 @@ fn draw_system(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         r,
         ctx,
         seg,
+        Icon::Globe,
         &ctx.settings.network_name,
         Some((&nic_total(ctx), ctx.theme.muted)),
     );
@@ -1636,6 +1939,7 @@ fn draw_system(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         r,
         ctx,
         seg,
+        Icon::HardDrive,
         "STORAGE",
         Some(("MB/S R/W", ctx.theme.muted.with_alpha(0.6))),
     );
@@ -1668,7 +1972,7 @@ fn draw_memory(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
             value_color(&ctx.theme, Some(*max), Metric::Dimm),
         )
     });
-    let y = panel_header(r, ctx, rect, "MEMORY", right);
+    let y = panel_header(r, ctx, rect, Icon::MemoryStick, "MEMORY", right);
     let inner = rect.inset(6.0, 0.0);
     // 独立卡补已用/总量与占用条（旧版仅背景条表达，见文件头说明）。
     if rect.h >= 64.0 {
@@ -1688,6 +1992,7 @@ fn draw_network(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         r,
         ctx,
         rect,
+        Icon::Globe,
         &ctx.settings.network_name,
         Some((&nic_total(ctx), ctx.theme.muted)),
     );
@@ -1715,6 +2020,7 @@ fn draw_storage(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         r,
         ctx,
         rect,
+        Icon::HardDrive,
         "STORAGE",
         Some(("MB/S R/W", ctx.theme.muted.with_alpha(0.6))),
     );
@@ -1723,33 +2029,65 @@ fn draw_storage(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     storage_section(r, ctx, inner.x, y, inner.w, max_h);
 }
 
+/// 标签字号适配：文本在基准字号下宽于可用宽时等比缩小，
+/// 下限 6px 保持可读；放得下时保持基准字号。
+fn fit_label_size(measured_w: f32, base_size: f32, avail_w: f32) -> f32 {
+    if measured_w <= avail_w || measured_w <= 0.0 {
+        return base_size;
+    }
+    (base_size * avail_w / measured_w).clamp(6.0, base_size)
+}
+
 fn draw_frames(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     // 旧版 FrameMetricsWidget：四列单行，名称在上数值在下，无大号 FPS
     // （FPS 在 UPTIME 卡）。窄面板也排得下。
     let theme = &ctx.theme;
     let inner = rect.inset(10.0, 0.0);
     let metrics: [(&str, &str, Color); 4] = [
-        ("FRAMETIME", "SFRAMETIME", ctx.extras.chart_fps),
+        ("FRAME TIME", "SFRAMETIME", ctx.extras.chart_fps),
         ("GPU BUSY", "SGPUBUSY", ctx.extras.chart_gpu),
         ("GPU LAT", "SGPULATENCY", ctx.extras.chart_gpu),
         ("CPU BUSY", "SCPUBUSY", ctx.extras.chart_cpu),
     ];
     let cell_w = inner.w / 4.0;
+    // 内容高 = 标签 16 + 数值 18 = 34，卡高 44 时上下各留 5。
     let cy = rect.y + (rect.h - 34.0).max(0.0) / 2.0;
-    for (i, (label, key, color)) in metrics.iter().enumerate() {
+    // 四标签统一字号：按最长标签（FRAME TIME）在列宽内能放下的字号，
+    // 四列同号，不只缩一个；基准 14px（用户要求再放大 2 号），窄卡等比缩。
+    let base = style(14.0, theme.accent, FontFamily::Mono);
+    let max_label_w = metrics
+        .iter()
+        .map(|(label, _, _)| r.measure_text(label, &base).0)
+        .fold(0.0f32, f32::max);
+    let size = fit_label_size(max_label_w, 14.0, (cell_w - 4.0).max(0.0));
+    // 数值基准 15px（放大 2 号），四列统一字号按最宽值适配列宽。
+    let values: Vec<String> = metrics
+        .iter()
+        .map(|(_, key, _)| fmt_frame(&ctx.disp(key, "0")).to_string())
+        .collect();
+    let value_base = style(15.0, theme.text, FontFamily::Digital);
+    let max_value_w = values
+        .iter()
+        .map(|v| r.measure_text(v, &value_base).0)
+        .fold(0.0f32, f32::max);
+    let value_size = if max_value_w > cell_w - 4.0 && max_value_w > 0.0 {
+        (15.0 * (cell_w - 4.0) / max_value_w).clamp(8.0, 15.0)
+    } else {
+        15.0
+    };
+    for (i, (label, _, color)) in metrics.iter().enumerate() {
         let cx = inner.x + i as f32 * cell_w;
         text(
             r,
-            RectF::new(cx, cy, cell_w - 2.0, 12.0),
+            RectF::new(cx, cy, cell_w - 2.0, 16.0),
             label,
-            style(9.0, theme.accent, FontFamily::Mono).align(TextAlign::Center),
+            style(size, theme.accent, FontFamily::Mono).align(TextAlign::Center),
         );
-        let raw = ctx.disp(key, "0");
-        let val = fmt_frame(&raw);
-        let st = style(15.0, *color, FontFamily::Digital);
+        let val = &values[i];
+        let st = style(value_size, *color, FontFamily::Digital);
         let vw = r.measure_text(val, &st).0;
         let vx = cx + (cell_w - vw).max(0.0) / 2.0;
-        text(r, RectF::new(vx, cy + 13.0, vw + 4.0, 20.0), val, st);
+        text(r, RectF::new(vx, cy + 16.0, vw + 4.0, 18.0), val, st);
     }
 }
 
@@ -1831,19 +2169,29 @@ fn draw_history(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
                 1.0,
             );
         }
-        r.circle(cx + 3.0, read_y + 7.0 * scale, 2.5, Some(*color), None);
+        // 列内水平居中：标签（无圆点，放大一号）与数值+单位分别居中。
+        let label_style = style((11.0 * scale).max(9.0), *color, FontFamily::Mono);
+        let label_w = r.measure_text(label, &label_style).0;
+        let head_x = cx + ((col_w - label_w) / 2.0).max(0.0);
         text(
             r,
-            RectF::new(cx + 10.0, read_y, col_w - 12.0, 14.0 * scale + 2.0),
+            RectF::new(head_x, read_y, label_w + 4.0, 14.0 * scale + 2.0),
             label,
-            style((10.0 * scale).max(8.0), *color, FontFamily::Mono),
+            label_style,
         );
         let st = style((20.0 * scale).max(12.0), *color, FontFamily::Digital);
         let vw = r.measure_text(value, &st).0;
+        let unit_style = style(10.0, color.with_alpha(0.75), FontFamily::Mono);
+        let unit_w = if unit.is_empty() {
+            0.0
+        } else {
+            r.measure_text(unit, &unit_style).0 + 3.0
+        };
+        let val_x = cx + ((col_w - vw - unit_w) / 2.0).max(0.0);
         text(
             r,
             RectF::new(
-                cx,
+                val_x,
                 read_y + 14.0 * scale,
                 vw + 4.0,
                 reading_h - 14.0 * scale,
@@ -1851,12 +2199,14 @@ fn draw_history(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
             value,
             st,
         );
-        text(
-            r,
-            RectF::new(cx + vw + 3.0, read_y + 22.0 * scale, 16.0, 13.0),
-            unit,
-            style(10.0, color.with_alpha(0.75), FontFamily::Mono),
-        );
+        if !unit.is_empty() {
+            text(
+                r,
+                RectF::new(val_x + vw + 3.0, read_y + 22.0 * scale, 16.0, 13.0),
+                unit,
+                unit_style,
+            );
+        }
     }
 
     // 曲线区：横向版在右列，纵向版在读数下方（至少约 24px，见
@@ -2101,16 +2451,10 @@ mod tests {
     fn net_rate_switches_to_mb() {
         assert_eq!(
             fmt_net_rate("641.76", Some(641.76)),
-            ("641.76".into(), "KB/s")
+            ("641.76".into(), "KB")
         );
-        assert_eq!(
-            fmt_net_rate("10240", Some(10240.0)),
-            ("10.0".into(), "MB/s")
-        );
-        assert_eq!(
-            fmt_net_rate("204800", Some(204800.0)),
-            ("200".into(), "MB/s")
-        );
+        assert_eq!(fmt_net_rate("10240", Some(10240.0)), ("10.0".into(), "MB"));
+        assert_eq!(fmt_net_rate("204800", Some(204800.0)), ("200".into(), "MB"));
     }
 
     #[test]
@@ -2216,15 +2560,15 @@ mod tests {
 
     #[test]
     fn storage_cols_shared_by_height_and_draw() {
-        assert_eq!(storage_cols(189.0), 1);
-        assert_eq!(storage_cols(190.0), 2);
-        // 窄卡（内宽 168）4 盘单列 4 行，高度按 4 行算不丢盘；
-        // 宽卡双列 2 行。
+        assert_eq!(storage_cols(149.0), 1);
+        assert_eq!(storage_cols(150.0), 2);
+        // 旧版恒两列：窄卡内宽 168 仍双列 2 行；极窄单列 4 行不丢盘。
         let mut s = state("vertical", &[]);
         s.hardware.values = (1..=4)
             .map(|i| (format!("SDISK{i}NAME"), format!("Disk{i}")))
             .collect();
-        assert_eq!(disk_rows(&s, storage_cols(168.0)), 4);
+        assert_eq!(disk_rows(&s, storage_cols(168.0)), 2);
+        assert_eq!(disk_rows(&s, storage_cols(140.0)), 4);
         assert_eq!(disk_rows(&s, storage_cols(236.0)), 2);
         assert!(storage_height(4) > storage_height(2));
     }
@@ -2248,6 +2592,15 @@ mod tests {
         assert_eq!(effective_nic(&s, 7), Some(1));
         assert_eq!(effective_nic(&s, 3), Some(1));
         assert_eq!(effective_nic(&s, 0), Some(1));
+    }
+
+    #[test]
+    fn fit_label_size_shrinks_only_when_needed() {
+        // 放得下保持 9px；FRAME TIME 窄列等比缩小；极窄下限 6px。
+        assert_eq!(fit_label_size(40.0, 9.0, 51.0), 9.0);
+        assert!((fit_label_size(54.0, 9.0, 45.0) - 7.5).abs() < 0.01);
+        assert_eq!(fit_label_size(200.0, 9.0, 40.0), 6.0);
+        assert_eq!(fit_label_size(0.0, 9.0, 40.0), 9.0);
     }
 
     #[test]
