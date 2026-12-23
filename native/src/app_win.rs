@@ -2020,6 +2020,20 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
                     {
                         invalidate(app.main_hwnd);
                     }
+                    // 每分钟合并进程堆碎片，把空闲段归还系统（真实削减
+                    // 私有 commit，非工作集假象）。
+                    static TICKS: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    if TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 60 == 59 {
+                        unsafe {
+                            use windows::Win32::System::Memory::{
+                                GetProcessHeap, HeapCompact, HEAP_FLAGS,
+                            };
+                            if let Ok(heap) = GetProcessHeap() {
+                                let _ = HeapCompact(heap, HEAP_FLAGS(0));
+                            }
+                        }
+                    }
                     // 规范：不写磁盘。窗口状态只在退出/用户操作时落盘，不做定时刷盘。
                 });
             }

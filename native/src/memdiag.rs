@@ -58,6 +58,8 @@ pub struct Attribution {
     pub commit_image: u64,
     pub commit_other: u64,
     pub reserved: u64,
+    /// 最大 commit 区域 (size, type, resident)，降序 top10。
+    pub top_regions: Vec<(u64, RegionType, u64)>,
 }
 
 impl Attribution {
@@ -99,6 +101,8 @@ pub fn attribute(regions: &[Region], modules: &[ModuleRange]) -> Attribution {
         if !r.committed {
             continue;
         }
+        let resident = r.pages.iter().filter(|&&(v, _)| v).count() as u64 * PAGE_SIZE;
+        a.top_regions.push((r.size, r.ty, resident));
         match r.ty {
             RegionType::Private => a.commit_private += r.size,
             RegionType::Mapped => a.commit_mapped += r.size,
@@ -126,6 +130,8 @@ pub fn attribute(regions: &[Region], modules: &[ModuleRange]) -> Attribution {
             }
         }
     }
+    a.top_regions.sort_by(|x, y| y.0.cmp(&x.0));
+    a.top_regions.truncate(10);
     a
 }
 
@@ -194,6 +200,16 @@ pub fn format_target(t: &TargetReport) -> String {
         mb(a.image_resident),
         mb(a.other_resident)
     ));
+    out.push_str("top_regions_mb (commit/resident/type):\n");
+    for (size, ty, resident) in &a.top_regions {
+        let ty = match ty {
+            RegionType::Private => "private",
+            RegionType::Mapped => "mapped",
+            RegionType::Image => "image",
+            RegionType::Other => "other",
+        };
+        out.push_str(&format!("  {}/{}/{} \n", mb(*size), mb(*resident), ty));
+    }
     out.push_str("module_private_resident_mb (top25):\n");
     for (name, bytes) in a.modules_sorted().into_iter().take(25) {
         out.push_str(&format!("  {} {}\n", mb(bytes), name));
@@ -203,7 +219,12 @@ pub fn format_target(t: &TargetReport) -> String {
 
 /// == memory == 段全文（纯格式化）。
 pub fn format_section(targets: &[TargetReport], self_baseline: &TargetReport) -> String {
-    let mut out = String::from("== memory ==\n");
+    let mut out = format!(
+        "== memory ==\nconfig etw_buffer_kb={} etw_buffers={}..{} global_intervals_cap=4096 contexts_cap=256 ring_cap=240\n",
+        crate::frames::ETW_BUFFER_KB,
+        crate::frames::ETW_MIN_BUFFERS,
+        crate::frames::ETW_MAX_BUFFERS
+    );
     if targets.is_empty() {
         out.push_str("no running HWDash instance found (start the installed HWDash first, then run --diag)\n");
     }

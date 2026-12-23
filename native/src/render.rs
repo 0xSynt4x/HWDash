@@ -138,11 +138,17 @@ mod imp {
     }
 
     thread_local! {
+        /// 存活 DIB 总字节（diag 内存段报告；窗口线程维护）。
+        static DIB_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// D2D/DWrite 工厂全进程共享一份（单例）：Renderer 只在窗口线程
         /// 创建/使用，SINGLE_THREADED 工厂足够；每窗口只剩一个 DC
         /// RenderTarget + 一块 DIB，不再各建图形设备。
         static FACTORIES: RefCell<Option<(ID2D1Factory, IDWriteFactory)>> =
             const { RefCell::new(None) };
+    }
+
+    pub fn dib_bytes() -> u64 {
+        DIB_BYTES.with(|c| c.get())
     }
 
     fn factories() -> Result<(ID2D1Factory, IDWriteFactory), String> {
@@ -178,6 +184,7 @@ mod imp {
         dc: HDC,
         dib: HBITMAP,
         old_bitmap: HGDIOBJ,
+        bytes: u64,
     }
 
     impl Surface {
@@ -223,16 +230,20 @@ mod imp {
                 }
                 return Err("SelectObject(DIB) failed".to_string());
             }
+            let bytes = width as u64 * height as u64 * 4;
+            DIB_BYTES.with(|c| c.set(c.get() + bytes));
             Ok(Self {
                 dc,
                 dib,
                 old_bitmap,
+                bytes,
             })
         }
     }
 
     impl Drop for Surface {
         fn drop(&mut self) {
+            DIB_BYTES.with(|c| c.set(c.get().saturating_sub(self.bytes)));
             unsafe {
                 // 先把旧位图选回去，DIB 才能被删除。
                 SelectObject(self.dc, self.old_bitmap);
@@ -253,6 +264,8 @@ mod imp {
         // 字段声明序即 drop 序：先画刷/裁剪等目标相关资源，再 render
         // target，最后 GDI surface（target 释放后才删内存 DC/DIB）。
         brushes: HashMap<u32, ID2D1SolidColorBrush>,
+        /// 复用的裁剪 layer（避免每帧每卡新建中间表面）。
+        layer_cache: Vec<ID2D1Layer>,
         formats: HashMap<(u8, bool, i32), IDWriteTextFormat>,
         clips: Vec<ClipEntry>,
         target: ID2D1DCRenderTarget,
@@ -314,6 +327,7 @@ mod imp {
             let surface = Surface::new(width, height)?;
             Ok(Self {
                 brushes: HashMap::new(),
+                layer_cache: Vec::new(),
                 formats: HashMap::new(),
                 clips: Vec::new(),
                 target,
@@ -375,7 +389,10 @@ mod imp {
             };
             let geometry = unsafe { self.d2d_factory.CreateRoundedRectangleGeometry(&rounded) }
                 .and_then(|g| g.cast::<ID2D1Geometry>());
-            let layer = unsafe { self.target.CreateLayer(None) };
+            let layer = match self.layer_cache.pop() {
+                Some(l) => Ok(l),
+                None => unsafe { self.target.CreateLayer(None) },
+            };
             if let (Ok(geometry), Ok(layer)) = (geometry, layer) {
                 let mut params = D2D1_LAYER_PARAMETERS {
                     contentBounds: rect_f(rect),
@@ -409,7 +426,12 @@ mod imp {
                 return;
             }
             match entry {
-                ClipEntry::Layer(_) => unsafe { self.target.PopLayer() },
+                ClipEntry::Layer(layer) => {
+                    unsafe { self.target.PopLayer() };
+                    if self.layer_cache.len() < 4 {
+                        self.layer_cache.push(layer);
+                    }
+                }
                 ClipEntry::AxisAligned => unsafe { self.target.PopAxisAlignedClip() },
                 ClipEntry::None => {}
             }
@@ -938,3 +960,16 @@ mod imp {
 }
 
 pub use imp::Renderer;
+
+/// 存活 DIB 总字节（本进程；diag 外部测时不可见，保留供后续自报）。
+#[allow(dead_code)]
+pub fn dib_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        imp::dib_bytes()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}

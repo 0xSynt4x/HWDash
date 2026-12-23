@@ -39,6 +39,10 @@ use std::collections::{HashMap, VecDeque};
 
 /// 每进程帧环容量（与 sidecar FrameRing 一致：240 帧 ≈ 4 秒 @60fps）。
 const RING_CAPACITY: usize = 240;
+/// ETW 缓冲配置（KB/个数），diag 内存段报告用。
+pub const ETW_BUFFER_KB: u32 = 16;
+pub const ETW_MIN_BUFFERS: u32 = 4;
+pub const ETW_MAX_BUFFERS: u32 = 32;
 /// 最多跟踪进程数（与 sidecar MaxTrackedPids 一致）。
 const MAX_TRACKED_PIDS: usize = 8;
 /// 帧环保留窗口（ms，与 sidecar Trim(2000) 一致）。
@@ -48,7 +52,7 @@ const QUERY_WINDOW_MS: f64 = 1000.0;
 /// GPU 执行区间保留时长（100ns 单位，2 秒）。
 const INTERVAL_KEEP_100NS: i64 = 20_000_000;
 /// 最多跟踪的 GPU 上下文数（超出淘汰最久未活动的，防无界增长）。
-const MAX_CONTEXTS: usize = 512;
+const MAX_CONTEXTS: usize = 256;
 /// 查询时效：最新帧超过 2 秒（100ns 单位）视为无帧回 "0"，
 /// 不拿暂停/切走前的旧帧冒充当前帧率。
 const QUERY_STALE_100NS: i64 = 20_000_000;
@@ -625,7 +629,7 @@ impl Aggregator {
             self.global_intervals.extend(done_intervals.iter().copied());
             self.global_intervals
                 .retain(|(s, _)| ts - s <= INTERVAL_KEEP_100NS);
-            while self.global_intervals.len() > 16384 {
+            while self.global_intervals.len() > 4096 {
                 self.global_intervals.pop_front();
             }
             if let Some(ctx) = self.contexts.get_mut(&(h_context, is_dma)) {
@@ -1269,9 +1273,9 @@ mod win {
                 boxed.props.Wnode.Guid = session_guid;
                 boxed.props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
                 boxed.props.Wnode.ClientContext = 2; // 系统时间 100ns
-                boxed.props.BufferSize = 64; // KB
-                boxed.props.MinimumBuffers = 8;
-                boxed.props.MaximumBuffers = 64;
+                boxed.props.BufferSize = super::ETW_BUFFER_KB; // KB（事件已内核过滤，量小；64KB×64 上限映射过大）
+                boxed.props.MinimumBuffers = super::ETW_MIN_BUFFERS;
+                boxed.props.MaximumBuffers = super::ETW_MAX_BUFFERS;
                 boxed.props.LogFileMode =
                     EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING;
                 boxed.props.FlushTimer = 1;
