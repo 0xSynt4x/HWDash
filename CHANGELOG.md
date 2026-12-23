@@ -1,6 +1,6 @@
 # 更新日志
 
-## [Unreleased]
+## [0.7.0] - 2026-12-23
 
 - 嵌入 Digital-7 Mono 字体（34KB，freeware 署名随包）：面板数字改七段数码管字形，DWrite 内存字体集合加载不落盘，失败回落 Consolas；中文/标签字体不变。
 
