@@ -36,6 +36,10 @@
 
 未覆盖的硬件对应读数显示缺失，不会套用相邻型号的布局编造数值。
 
+## 在其他硬件上运行（移植）
+
+当前覆盖范围以作者机器为准。在 Intel CPU、AMD/Intel GPU 或其他 SuperIO 主板上想读全传感器，按 [docs/porting.md](docs/porting.md) 自行适配：先跑 `--diag` 看识别与缺口，再按缺口加数据路径（IntelMSR / ADLX / SuperIO 寄存器表），并与 HWiNFO 实机对照验证。文档末尾附一段可直接丢给 AI 编程助手的 prompt。适配时不得违背 [docs/design-decisions.md](docs/design-decisions.md) 的既定规范（零落盘、2Hz 上限、机械盘双击刷新、传感器不编造、PawnIO 开关安装）。
+
 ## 使用
 
 下载便携包解压到任意目录，运行 `HWDash.exe` 即可；或运行安装包（perMachine，默认装到 `Program Files\HWDash`）。
@@ -87,7 +91,7 @@ powershell -ExecutionPolicy Bypass -File native\build-release.ps1
 native/           Rust 单 exe（窗口、渲染、卡片、设置、配置、采集层）
   resources/      PawnIO 签名模块与许可声明
   installer/      NSIS 安装脚本
-docs/             数据契约、验收状态、采集层设计记录
+docs/             数据契约、设计决策、移植指南、验收状态、采集层设计记录
 scripts/          版本递增与资源占用测量脚本
 ```
 
