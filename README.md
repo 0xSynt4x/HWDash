@@ -99,4 +99,4 @@ scripts/          版本递增与资源占用测量脚本
 
 - [PawnIO](https://pawnio.eu/) — 内核驱动通信；随包嵌入的 PawnIO.Modules 签名模块为 LGPL-2.1-or-later，声明与许可证全文见 `native/resources/pawnio/NOTICE.md` 与同目录 `COPYING`，随包分发
 - Digital-7 Mono 字体（Sizenko Alexander / Style-7）嵌入 exe 用于数字显示；freeware 许可（freeware 软件使用须署名、允许 embedding），声明与原许可见 `native/resources/fonts/NOTICE.md`，随包分发
-- 传感器寄存器布局参考了 LibreHardwareMonitor 与 Argus 的公开资料（未复制其代码）；帧指标口径对齐 PresentMon 的指标定义
+- 传感器寄存器布局参考了 LibreHardwareMonitor 与 Argus 的公开资料（未复制其代码）；帧指标 ETW 处理与聚合逻辑对照移植自 PresentMon（MIT，声明见 `native/resources/presentmon/NOTICE.md`）

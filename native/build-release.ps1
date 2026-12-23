@@ -19,6 +19,7 @@ try {
 # staging：单 exe + PawnIO/Digital-7 许可文本（模块与字体已嵌入 exe，声明须随包分发）
 New-Item -ItemType Directory -Force (Join-Path $stage 'pawnio') | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $stage 'fonts') | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $stage 'presentmon') | Out-Null
 # 清掉旧架构在 staging 的残留，避免混入安装包/便携包
 foreach ($stale in 'hwdash-sidecar.exe', 'PresentMon64.exe',
         'PresentMon-LICENSE.txt', 'PresentMon-THIRD-PARTY.txt') {
@@ -30,6 +31,8 @@ Copy-Item (Join-Path $nativeDir 'resources\pawnio\NOTICE.md') (Join-Path $stage 
 Copy-Item (Join-Path $nativeDir 'resources\pawnio\COPYING') (Join-Path $stage 'pawnio') -Force
 Copy-Item (Join-Path $nativeDir 'resources\fonts\NOTICE.md') (Join-Path $stage 'fonts') -Force
 Copy-Item (Join-Path $nativeDir 'resources\fonts\Digital-7-readme.txt') (Join-Path $stage 'fonts') -Force
+Copy-Item (Join-Path $nativeDir 'resources\presentmon\NOTICE.md') (Join-Path $stage 'presentmon') -Force
+Copy-Item (Join-Path $nativeDir 'resources\presentmon\LICENSE.txt') (Join-Path $stage 'presentmon') -Force
 # PawnIO 安装器已嵌入 exe，staging 不再单独放 setup（清旧残留）
 Remove-Item (Join-Path $stage 'pawnio\PawnIO_setup.exe') -Force -ErrorAction SilentlyContinue
 

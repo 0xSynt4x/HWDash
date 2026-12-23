@@ -1,3 +1,5 @@
+//! 帧指标逻辑对照移植自 PresentMon (MIT, Intel)，声明见
+//! native/resources/presentmon/NOTICE.md。
 //! 帧指标 ETW 采集（替代 PresentMon；契约见 docs/contracts.md）。
 //!
 //! 事件选择（接口事实参考 PresentMon 的 ETW provider 定义，MIT）：
@@ -44,7 +46,7 @@ pub const ETW_BUFFER_KB: u32 = 16;
 pub const ETW_MIN_BUFFERS: u32 = 4;
 pub const ETW_MAX_BUFFERS: u32 = 32;
 /// 最多跟踪进程数（与 sidecar MaxTrackedPids 一致）。
-const MAX_TRACKED_PIDS: usize = 8;
+const MAX_TRACKED_PIDS: usize = 32;
 /// 帧环保留窗口（ms，与 sidecar Trim(2000) 一致）。
 const RING_WINDOW_MS: f64 = 2000.0;
 /// 查询窗口（ms，与 sidecar Query 累计约 1 秒一致）。
@@ -52,7 +54,7 @@ const QUERY_WINDOW_MS: f64 = 1000.0;
 /// GPU 执行区间保留时长（100ns 单位，2 秒）。
 const INTERVAL_KEEP_100NS: i64 = 20_000_000;
 /// 最多跟踪的 GPU 上下文数（超出淘汰最久未活动的，防无界增长）。
-const MAX_CONTEXTS: usize = 256;
+const MAX_CONTEXTS: usize = 1024;
 /// 查询时效：最新帧超过 2 秒（100ns 单位）视为无帧回 "0"，
 /// 不拿暂停/切走前的旧帧冒充当前帧率。
 const QUERY_STALE_100NS: i64 = 20_000_000;
@@ -337,6 +339,13 @@ pub struct Aggregator {
     /// --diag 计数：DMA 完成 seq 匹配成功数、生成区间总数、
     /// 已交付 PidState 区间数（差值=暂存/被淘汰）。
     dma_matched: u64,
+    /// 完成事件无上下文/seq 不在队列的次数（diag 定位区间丢失）。
+    complete_unmatched: u64,
+    /// 上下文/队列溢出淘汰次数。
+    evictions: u64,
+    /// 最近一次查询选中的帧环 pid 与前台 pid（diag）。
+    last_selected_pid: std::cell::Cell<u32>,
+    last_fg_pid: std::cell::Cell<u32>,
     intervals_total: u64,
     intervals_delivered: u64,
     /// 全局 GPU 执行区间（所有上下文，不分 pid）：帧 pid 与区间
@@ -458,6 +467,20 @@ impl Aggregator {
         }
     }
 
+    /// HwQueue_Start/DCStart：QueuePacket 的 hContext 是
+    /// ParentDxgHwQueue 而非 Context_Start 的 hContext（硬件
+    /// 队列/视频解码路径，PresentMon RegisterHwQueueContext
+    /// 同款）。把父队列映射到上下文归属 pid，队列包区间才能
+    /// 交付到帧 pid。
+    pub fn on_hwqueue_start(&mut self, h_context: u64, parent_hwqueue: u64) {
+        if parent_hwqueue == 0 || parent_hwqueue == h_context {
+            return;
+        }
+        if let Some(&pid) = self.context_pids.get(&h_context) {
+            self.learn_context_pid(parent_hwqueue, pid, false);
+        }
+    }
+
     /// QueuePacket 路径的 pid 解析：已有映射优先，头 pid 只补登记。
     fn resolve_pid(&mut self, h_context: u64, header_pid: u32) -> u32 {
         if let Some(&pid) = self.context_pids.get(&h_context) {
@@ -554,6 +577,7 @@ impl Aggregator {
                 .map(|(h, _)| *h)
             {
                 self.contexts.remove(&oldest);
+                self.evictions += 1;
             }
         }
         let ctx = self.contexts.entry(key).or_insert_with(|| CtxQueue {
@@ -571,8 +595,9 @@ impl Aggregator {
         ctx.last_update = ts;
         ctx.queue.push_back((submit_sequence, ts, flag));
         // 队列异常堆积（完成事件丢失）时丢最旧的，防无界增长。
-        while ctx.queue.len() > 1024 {
+        while ctx.queue.len() > 4096 {
             ctx.queue.pop_front();
+            self.evictions += 1;
         }
     }
 
@@ -589,14 +614,25 @@ impl Aggregator {
 
     fn complete_packet(&mut self, h_context: u64, is_dma: bool, submit_sequence: u32, ts: i64) {
         let Some(ctx) = self.contexts.get_mut(&(h_context, is_dma)) else {
+            self.complete_unmatched += 1;
             return;
         };
         let pid = ctx.pid;
+        // 精确匹配优先；找不到时按序号单调性完成所有 seq<=完成
+        // seq 的包（提交事件被过滤/淘汰或监控栅栏包乱序完成时，
+        // PresentMon 同款容错；Edge 视频解码队列包形态下精确
+        // 匹配失败会让区间整段丢失、GPU Busy 显示 --）。
         let pos = ctx
             .queue
             .iter()
-            .position(|(seq, _, _)| *seq == submit_sequence);
+            .position(|(seq, _, _)| *seq == submit_sequence)
+            .or_else(|| {
+                ctx.queue
+                    .iter()
+                    .rposition(|(seq, _, _)| submit_sequence.wrapping_sub(*seq) < 0x8000_0000)
+            });
         let Some(pos) = pos else {
+            self.complete_unmatched += 1;
             return;
         };
         if is_dma {
@@ -684,21 +720,43 @@ impl Aggregator {
         dwm_pid: Option<u32>,
         now_ts: i64,
     ) -> FrameValues {
-        let ring = match self.pids.get(&fg_pid) {
-            Some(st) if Self::fresh(st, now_ts) => Some(&st.ring),
-            _ => descendants
-                .iter()
-                .filter_map(|p| self.pids.get(p))
-                .filter(|st| Self::fresh(st, now_ts))
-                .max_by_key(|st| st.ring.len())
-                .map(|st| &st.ring)
-                .or_else(|| {
-                    dwm_pid
-                        .and_then(|p| self.pids.get(&p))
-                        .filter(|st| Self::fresh(st, now_ts))
-                        .map(|st| &st.ring)
-                }),
-        };
+        self.last_fg_pid.set(fg_pid);
+        // 前台进程树内选帧环：浏览器主进程有 UI 帧、GPU/渲染
+        // 子进程才有视频帧与 GPU 区间（Edge 播放视频时主进程
+        // 帧环 gpu_busy 恒 0 显示 --）。优先选带 GPU 区间的环，
+        // 其次帧数多者；主进程环仅在无更好候选时用。
+        let mut candidates: Vec<(u32, &PidState)> = Vec::new();
+        if let Some(st) = self.pids.get(&fg_pid) {
+            if Self::fresh(st, now_ts) {
+                candidates.push((fg_pid, st));
+            }
+        }
+        for p in descendants {
+            if let Some(st) = self.pids.get(p) {
+                if Self::fresh(st, now_ts) {
+                    candidates.push((*p, st));
+                }
+            }
+        }
+        let ring = candidates
+            .iter()
+            .max_by_key(|(_, st)| {
+                let has_gpu = st.ring.iter().rev().take(60).any(|fr| fr.gpu_busy_ms > 0.0);
+                (has_gpu, st.ring.len())
+            })
+            .map(|(pid, st)| {
+                self.last_selected_pid.set(*pid);
+                &st.ring
+            })
+            .or_else(|| {
+                dwm_pid
+                    .and_then(|p| self.pids.get(&p).map(|st| (p, st)))
+                    .filter(|(_, st)| Self::fresh(st, now_ts))
+                    .map(|(pid, st)| {
+                        self.last_selected_pid.set(pid);
+                        &st.ring
+                    })
+            });
         let Some(ring) = ring.filter(|r| r.len() >= 2) else {
             return FrameValues::zero();
         };
@@ -825,7 +883,7 @@ impl Aggregator {
             .collect::<Vec<_>>()
             .join(" ");
         format!(
-            "agg dma_matched={} intervals_total={} intervals_delivered={} intervals_pending={} global_intervals={} busy_source={} context_pids={} contexts={}\npid_top [{}]",
+            "agg dma_matched={} intervals_total={} intervals_delivered={} intervals_pending={} global_intervals={} busy_source={} context_pids={} contexts={} complete_unmatched={} evictions={} fg_pid={} selected_pid={}\npid_top [{}]",
             self.dma_matched,
             self.intervals_total,
             self.intervals_delivered,
@@ -839,11 +897,16 @@ impl Aggregator {
             },
             self.context_pids.len(),
             self.contexts.len(),
+            self.complete_unmatched,
+            self.evictions,
+            self.last_fg_pid.get(),
+            self.last_selected_pid.get(),
             top
         )
     }
 
-    /// 前台主进程是否有足够的新鲜帧（决定调用方要不要枚举子孙进程）。
+    /// 前台主进程是否有足够的新鲜帧。
+    #[cfg(test)]
     pub fn has_frames(&self, pid: u32, now_ts: i64) -> bool {
         self.pids
             .get(&pid)
@@ -888,6 +951,8 @@ mod win {
         queue_stop: AtomicU64,
         dma_start: AtomicU64,
         dma_stop: AtomicU64,
+        dma_seq_zero: AtomicU64,
+        dma_samples: Mutex<Vec<String>>,
         kernel_present: AtomicU64,
         /// 事件 ID 直方图（diag 实机确认真实 ID；dxgi/d3d9 全量，
         /// dxgkrnl 只计相关 ID 防 30 万事件刷爆）。
@@ -909,6 +974,8 @@ mod win {
                 queue_stop: AtomicU64::new(0),
                 dma_start: AtomicU64::new(0),
                 dma_stop: AtomicU64::new(0),
+                dma_seq_zero: AtomicU64::new(0),
+                dma_samples: Mutex::new(Vec::new()),
                 kernel_present: AtomicU64::new(0),
                 dxgi_ids: std::array::from_fn(|_| AtomicU64::new(0)),
                 d3d9_ids: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -940,7 +1007,7 @@ mod win {
         }
         fn describe(&self) -> String {
             format!(
-                "events dxgi={} d3d9={} dxgkrnl={} present_start={} present_stop={} queue_start={} queue_stop={} dma_start={} dma_stop={} kernel_present={} queue_parse_fail={}\nids dxgi[{}] d3d9[{}] dxgkrnl[{}]",
+                "events dxgi={} d3d9={} dxgkrnl={} present_start={} present_stop={} queue_start={} queue_stop={} dma_start={} dma_stop={} dma_seq_zero={} kernel_present={} queue_parse_fail={}\ndma_samples [{}]\nids dxgi[{}] d3d9[{}] dxgkrnl[{}]",
                 self.dxgi_raw.load(Ordering::Relaxed),
                 self.d3d9_raw.load(Ordering::Relaxed),
                 self.dxgkrnl_raw.load(Ordering::Relaxed),
@@ -950,8 +1017,13 @@ mod win {
                 self.queue_stop.load(Ordering::Relaxed),
                 self.dma_start.load(Ordering::Relaxed),
                 self.dma_stop.load(Ordering::Relaxed),
+                self.dma_seq_zero.load(Ordering::Relaxed),
                 self.kernel_present.load(Ordering::Relaxed),
                 self.queue_parse_fail.load(Ordering::Relaxed),
+                self.dma_samples
+                    .lock()
+                    .map(|v| v.join(" "))
+                    .unwrap_or_default(),
                 histogram(&self.dxgi_ids),
                 histogram(&self.d3d9_ids),
                 histogram(&self.dxgkrnl_ids),
@@ -1086,6 +1158,25 @@ mod win {
         b'e' as u16,
         0,
     ];
+    const NAME_PARENT_HWQUEUE: &[u16] = &[
+        b'P' as u16,
+        b'a' as u16,
+        b'r' as u16,
+        b'e' as u16,
+        b'n' as u16,
+        b't' as u16,
+        b'D' as u16,
+        b'x' as u16,
+        b'g' as u16,
+        b'H' as u16,
+        b'w' as u16,
+        b'Q' as u16,
+        b'u' as u16,
+        b'e' as u16,
+        b'u' as u16,
+        b'e' as u16,
+        0,
+    ];
     const NAME_BRESENT: &[u16] = &[
         b'b' as u16,
         b'P' as u16,
@@ -1114,29 +1205,16 @@ mod win {
         Some(std::ptr::read_unaligned(buf.as_ptr().cast::<T>()))
     }
 
-    /// TDH 一次取 hContext(u64)+seq(u32)：单次 TdhGetProperty
-    /// 两描述符，省一半 TDH 解析调用。
+    /// TDH 取 hContext(u64)+seq(u32)：两次单独 TdhGetProperty。
+    /// 不可合并为两描述符单次调用：实机 seq 全解析为 0（描述符
+    /// 输出布局与假设的紧凑 12 字节不符），dma_matched 全灭
+    /// （2026-12-23 晚 diag：dma_start=stop=624、matched=0、
+    /// complete_unmatched=0，即 seq=0 提前 return）。合并前
+    /// matched=166 正常。省一半调用不值得丢全部 GPU 区间。
     unsafe fn tdh_context_seq(record: *const EVENT_RECORD, seq_name: &[u16]) -> Option<(u64, u32)> {
-        let descs = [
-            PROPERTY_DATA_DESCRIPTOR {
-                PropertyName: NAME_HCONTEXT.as_ptr() as u64,
-                ArrayIndex: u32::MAX,
-                Reserved: 0,
-            },
-            PROPERTY_DATA_DESCRIPTOR {
-                PropertyName: seq_name.as_ptr() as u64,
-                ArrayIndex: u32::MAX,
-                Reserved: 0,
-            },
-        ];
-        let mut buf = [0u8; 12];
-        if TdhGetProperty(record, None, &descs, &mut buf) != 0 {
-            return None;
-        }
-        Some((
-            u64::from_le_bytes(buf[0..8].try_into().unwrap()),
-            u32::from_le_bytes(buf[8..12].try_into().unwrap()),
-        ))
+        let h_context = tdh_scalar::<u64>(record, NAME_HCONTEXT)?;
+        let seq = tdh_scalar::<u32>(record, seq_name)?;
+        Some((h_context, seq))
     }
 
     unsafe extern "system" fn event_callback(record: *mut EVENT_RECORD) {
@@ -1201,6 +1279,16 @@ mod win {
                     }
                     return;
                 }
+                if matches!(id, 0x1a6 | 0x1a8) {
+                    // HwQueue_Start/DCStart：父队列归属映射。
+                    if let (Some(h_context), Some(parent)) = (
+                        tdh_scalar::<u64>(record, NAME_HCONTEXT),
+                        tdh_scalar::<u64>(record, NAME_PARENT_HWQUEUE),
+                    ) {
+                        lock_agg(&ctx.agg).on_hwqueue_start(h_context, parent);
+                    }
+                    return;
+                }
                 if matches!(id, DXGK_DMA_PACKET_START | DXGK_DMA_PACKET_INFO) {
                     let is_start = id == DXGK_DMA_PACKET_START;
                     if is_start {
@@ -1214,8 +1302,19 @@ mod win {
                             .fetch_add(1, Ordering::Relaxed);
                         return;
                     };
+                    if let Ok(mut v) = ctx.counters.dma_samples.lock() {
+                        if v.len() < 8 {
+                            v.push(format!(
+                                "{}:ctx={:#x},seq={}",
+                                if is_start { "start" } else { "stop" },
+                                h_context,
+                                seq
+                            ));
+                        }
+                    }
                     // seq=0 为抢占/通知包，无 GPU 工作（PresentMon 同款）。
                     if seq == 0 {
+                        ctx.counters.dma_seq_zero.fetch_add(1, Ordering::Relaxed);
                         return;
                     }
                     let mut agg = lock_agg(&ctx.agg);
@@ -1667,12 +1766,10 @@ mod win {
                 return FrameValues::zero();
             };
             let now_ts = now_100ns();
-            let need_descendants = !lock_agg(&self.agg).has_frames(fg_pid, now_ts);
-            let descendants = if need_descendants {
-                self.descendants(fg_pid)
-            } else {
-                Vec::new()
-            };
+            // 始终枚举子孙（2s 缓存）：浏览器主进程有帧时 GPU
+            // 子进程才是视频帧/GPU 区间所在，只在主进程无帧时
+            // 枚举会漏掉它（Edge 视频 GPU BUSY 显示 --）。
+            let descendants = self.descendants(fg_pid);
             let dwm = match self.dwm_cache {
                 Some((at, pid)) if at.elapsed() < Duration::from_secs(30) => pid,
                 _ => {
@@ -1722,7 +1819,11 @@ mod win {
                 self.last_error
             ));
             out.push_str(&format!("{}\n", self.counters.describe()));
-            out.push_str(&format!("fg_pid={:?}\n", foreground_pid()));
+            let fg = foreground_pid();
+            out.push_str(&format!("fg_pid={fg:?}\n"));
+            if let Some(fg) = fg {
+                out.push_str(&format!("fg_tree={:?}\n", self.descendants(fg)));
+            }
             let (pids, frames, last_ts) = lock_agg(&self.agg).stats();
             let age_ms = last_ts.map(|ts| (now_100ns() - ts) as f64 / 10_000.0);
             out.push_str(&format!(
@@ -2141,5 +2242,63 @@ mod tests {
         assert!(agg
             .contexts
             .contains_key(&(0x10000 + MAX_CONTEXTS as u64 + 9, false)));
+    }
+    /// Edge 形态：主进程有 UI 帧但无 GPU 区间，GPU 子进程有
+    /// 视频帧+区间。查询应选子进程帧环，GPU Busy 不显示 --。
+    #[test]
+    fn query_prefers_descendant_ring_with_gpu() {
+        let mut agg = Aggregator::new();
+        let (main_pid, gpu_pid, ctx) = (100u32, 101u32, 0x9000u64);
+        agg.on_context_start(ctx, gpu_pid);
+        for frame in 0..150i64 {
+            let t = frame * 16 * MS;
+            agg.on_present_start(main_pid, t);
+            agg.on_present_stop(main_pid, t + MS);
+            agg.on_dma_enqueue(4, ctx, (frame + 1) as u32, t + MS);
+            agg.on_present_start(gpu_pid, t + 2 * MS);
+            agg.on_present_stop(gpu_pid, t + 3 * MS);
+            agg.on_dma_complete(ctx, (frame + 1) as u32, t + 7 * MS);
+        }
+        let v = agg.query(main_pid, &[gpu_pid], 2400 * MS);
+        assert_ne!(v.gpu_busy, "0");
+        assert!(agg.diag_stats().contains("selected_pid=101"));
+    }
+
+    /// 完成 seq 与队列不精确匹配（提交事件丢失/栅栏乱序）：
+    /// 按序号单调性完成，区间不整段丢失。
+    #[test]
+    fn complete_with_unmatched_seq_still_counts() {
+        let mut agg = Aggregator::new();
+        let (pid, ctx) = (55u32, 0xa000u64);
+        agg.on_context_start(ctx, pid);
+        for frame in 0..150i64 {
+            let t = frame * 16 * MS;
+            agg.on_queue_submit(pid, ctx, (frame * 2) as u32, false, t + MS);
+            agg.on_present_start(pid, t + 4 * MS);
+            agg.on_present_stop(pid, t + 5 * MS);
+            // 完成事件 seq 跳号（奇数从未提交）。
+            agg.on_queue_complete(ctx, (frame * 2 + 1) as u32, t + 7 * MS);
+        }
+        let v = agg.query(pid, &[], 2400 * MS);
+        assert_ne!(v.gpu_busy, "0");
+    }
+
+    /// HwQueue 父队列映射：QueuePacket hContext=ParentDxgHwQueue
+    /// 时区间交付到上下文归属 pid。
+    #[test]
+    fn hwqueue_parent_maps_to_context_pid() {
+        let mut agg = Aggregator::new();
+        let (pid, ctx, parent) = (66u32, 0xb000u64, 0xb100u64);
+        agg.on_context_start(ctx, pid);
+        agg.on_hwqueue_start(ctx, parent);
+        for frame in 0..150i64 {
+            let t = frame * 16 * MS;
+            agg.on_queue_submit(pid, parent, (frame + 1) as u32, false, t + MS);
+            agg.on_present_start(pid, t + 4 * MS);
+            agg.on_present_stop(pid, t + 5 * MS);
+            agg.on_queue_complete(parent, (frame + 1) as u32, t + 7 * MS);
+        }
+        let v = agg.query(pid, &[], 2400 * MS);
+        assert_ne!(v.gpu_busy, "0");
     }
 }

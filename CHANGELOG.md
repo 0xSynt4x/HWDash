@@ -1,5 +1,10 @@
 # 更新日志
 
+## [0.7.1] - 2026-12-23
+
+- 帧指标修复（TDH 属性分开读：合并两描述符时 seq 恒为 0 导致 DMA 匹配全灭，改回逐属性解析）；PresentMon MIT 许可声明随包。
+- 帧指标修复（Edge 播放视频 GPU BUSY/LAT 显示 --）：查询始终枚举前台进程树并优先选带 GPU 区间的子进程帧环；HwQueue 父队列归属映射（视频解码硬件队列）；完成 seq 不精确匹配时按序号单调性完成；跟踪 pid/上下文上限放宽。diag frames 段新增 fg_tree/selected_pid/complete_unmatched/evictions。
+
 ## [0.7.0] - 2026-12-23
 
 - 嵌入 Digital-7 Mono 字体（34KB，freeware 署名随包）：面板数字改七段数码管字形，DWrite 内存字体集合加载不落盘，失败回落 Consolas；中文/标签字体不变。
