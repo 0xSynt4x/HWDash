@@ -28,6 +28,7 @@
 - 一键打包：`native\build-release.ps1`（cargo 构建 + NSIS 安装包，NSIS 需在 PATH）
 - PawnIO 模块与许可声明在 `native/resources/pawnio/`，图标 `native/icon.ico`
 - 验证：`cargo fmt && cargo check --target x86_64-pc-windows-msvc && cargo test`
+- Linux 交叉打 verify 包（llvm-mingw + `x86_64-pc-windows-gnu`）：必须静态链接 unwind，否则 exe 导入 `libunwind.dll` 实机起不来。做法：`RUSTFLAGS="-C link-arg=<app-res.o> -C target-feature=+crt-static -L <shim目录>"`，shim 目录放 `libgcc_eh.a`（llvm-mingw 的 `libunwind.a` 副本）与空 `libgcc.a`（crt-static 时 rustc 会找 -lgcc_eh/-lgcc，llvm-mingw 没有）。`-static` 不可用（clang 找 -lgcc 失败）。打包前用 `llvm-objdump -p` 查导入表，只允许系统 DLL 与 api-ms-*。
 
 ## 版本约定
 

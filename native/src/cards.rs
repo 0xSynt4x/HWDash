@@ -314,15 +314,15 @@ const PAD: f32 = 16.0;
 const HEADER_H: f32 = 60.0;
 const GAP: f32 = 8.0;
 const CPU_GPU_H: f32 = 164.0;
-// 44：帧卡高度压缩（原 52 上下留白多），标签/数值字号各 +2（12/15）。
-const FRAMES_H: f32 = 44.0;
+// 56：标签 16px + 数值 19px，数值在标签下方剩余空间居中。
+const FRAMES_H: f32 = 56.0;
 const MEMORY_H: f32 = 46.0;
 const NETWORK_H: f32 = 66.0;
 const HISTORY_MIN_V: f32 = 88.0;
 const HISTORY_MIN_H: f32 = 76.0;
 
 /// 独立卡片最小尺寸（逻辑像素）：按各卡自然高度，不一刀切 110
-/// （帧指标卡自然高只有 44，110 会留大片空白）。
+/// （帧指标卡自然高只有 50，110 会留大片空白）。
 pub fn card_min_size(kind: CardKind) -> (f32, f32) {
     match kind {
         CardKind::Cpu | CardKind::Gpu => (200.0, 140.0),
@@ -1336,9 +1336,11 @@ fn draw_cpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
             style(14.0, hex("#FF0055"), FontFamily::Ui),
         );
     }
-    // 右侧 CHIP / VRM 小字列：标签紧跟数值、°C 紧跟数值居右，
-    // 按实测宽相邻排列不留固定间隔列（原标签框 42 + 数值框 34
-    // 把标签与数值拉得太远）。数值/°C 右边缘两行对齐。
+    // 右侧 CHIP / VRM 小字列：标签紧跟数值，按实测宽相邻排列
+    // 不留固定间隔列（原标签框 42 + 数值框 34 把标签与数值拉得太远）。
+    // °C 右边缘与下方五行单位列对齐：processor_rows 内边距 6，
+    // 单位右边缘在 rect.right()-6（此处 inner 内边距 10，不能用
+    // inner.right()，会比下方 V/W 左 4px）；数字与 °C 留 4px 间隔。
     for (i, (label, key)) in [("CHIP:", "TCHIP"), ("VRM:", "TVRM")].iter().enumerate() {
         let y = top_y + 2.0 + i as f32 * 17.0;
         let val = ctx.num(key);
@@ -1353,8 +1355,8 @@ fn draw_cpu(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         let label_w = r.measure_text(label, &label_style).0;
         let value_w = r.measure_text(&disp, &value_style).0;
         let unit_w = r.measure_text("°C", &unit_style).0;
-        let unit_x = inner.right() - unit_w;
-        let value_x = unit_x - 2.0 - value_w;
+        let unit_x = rect.right() - 6.0 - unit_w;
+        let value_x = unit_x - 4.0 - value_w;
         text(
             r,
             RectF::new(value_x - 4.0 - label_w, y, label_w + 4.0, 15.0),
@@ -2050,36 +2052,37 @@ fn draw_frames(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         ("CPU BUSY", "SCPUBUSY", ctx.extras.chart_cpu),
     ];
     let cell_w = inner.w / 4.0;
-    // 内容高 = 标签 16 + 数值 18 = 34，卡高 44 时上下各留 5。
-    let cy = rect.y + (rect.h - 34.0).max(0.0) / 2.0;
+    // 标签顶部留 4（高 18），数值在下方剩余空间（22..52）居中：
+    // 数值区高 24，y = 22 + (30-24)/2 = 25（相对卡顶）。
+    let cy = rect.y + 4.0;
     // 四标签统一字号：按最长标签（FRAME TIME）在列宽内能放下的字号，
-    // 四列同号，不只缩一个；基准 14px（用户要求再放大 2 号），窄卡等比缩。
-    let base = style(14.0, theme.accent, FontFamily::Mono);
+    // 四列同号，不只缩一个；基准 16px，窄卡等比缩。
+    let base = style(16.0, theme.accent, FontFamily::Mono);
     let max_label_w = metrics
         .iter()
         .map(|(label, _, _)| r.measure_text(label, &base).0)
         .fold(0.0f32, f32::max);
-    let size = fit_label_size(max_label_w, 14.0, (cell_w - 4.0).max(0.0));
-    // 数值基准 15px（放大 2 号），四列统一字号按最宽值适配列宽。
+    let size = fit_label_size(max_label_w, 16.0, (cell_w - 4.0).max(0.0));
+    // 数值基准 19px，四列统一字号按最宽值适配列宽。
     let values: Vec<String> = metrics
         .iter()
         .map(|(_, key, _)| fmt_frame(&ctx.disp(key, "0")).to_string())
         .collect();
-    let value_base = style(15.0, theme.text, FontFamily::Digital);
+    let value_base = style(19.0, theme.text, FontFamily::Digital);
     let max_value_w = values
         .iter()
         .map(|v| r.measure_text(v, &value_base).0)
         .fold(0.0f32, f32::max);
     let value_size = if max_value_w > cell_w - 4.0 && max_value_w > 0.0 {
-        (15.0 * (cell_w - 4.0) / max_value_w).clamp(8.0, 15.0)
+        (19.0 * (cell_w - 4.0) / max_value_w).clamp(8.0, 19.0)
     } else {
-        15.0
+        19.0
     };
     for (i, (label, _, color)) in metrics.iter().enumerate() {
         let cx = inner.x + i as f32 * cell_w;
         text(
             r,
-            RectF::new(cx, cy, cell_w - 2.0, 16.0),
+            RectF::new(cx, cy, cell_w - 2.0, 18.0),
             label,
             style(size, theme.accent, FontFamily::Mono).align(TextAlign::Center),
         );
@@ -2087,7 +2090,7 @@ fn draw_frames(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         let st = style(value_size, *color, FontFamily::Digital);
         let vw = r.measure_text(val, &st).0;
         let vx = cx + (cell_w - vw).max(0.0) / 2.0;
-        text(r, RectF::new(vx, cy + 16.0, vw + 4.0, 18.0), val, st);
+        text(r, RectF::new(vx, rect.y + 25.0, vw + 4.0, 24.0), val, st);
     }
 }
 
