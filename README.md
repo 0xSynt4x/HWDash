@@ -2,6 +2,10 @@
 
 原生 Win32 硬件监控面板，跑在副屏上实时显示 CPU / GPU / 内存 / 网络 / 存储 / 帧指标。**单 exe**：Rust 原生窗口 + Direct2D 软件光栅渲染，**不占用显存**，无 WebView2、无浏览器内核；传感器采集内嵌在同一进程，无 sidecar、无 .NET 依赖。
 
+## 下载
+
+正式版在 [Releases](https://github.com/0xSynt4x/HWDash/releases/latest)：`HWDash_<版本>_x64-setup.exe` 为安装包，`HWDash_<版本>_portable.zip` 为便携包（解压即用）。
+
 ## 功能
 
 - **监控卡片**：CPU（温度/电压/功耗/频率/负载/风扇）、GPU（核心与显存温度、电压/功耗/频率/PCIe/显存）、内存（含 DDR5 内存条温度）、网络（速率与累计流量）、存储（各盘温度与读写速率）、帧指标（FrameTime / GPU Busy / GPU Lat / CPU Busy）、UPTIME（CPU/GPU 功耗与 FPS 历史曲线）

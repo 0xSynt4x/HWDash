@@ -29,4 +29,4 @@
 - 版本号唯一来源是 `native/Cargo.toml` 的 `version`，安装脚本与 CI 产物命名都读它，不要在别处写死。
 - 发版时递增：修复 +0.0.1（0.5.0 → 0.5.1），新功能 +0.1.0，破坏性变更 +1.0.0；同步更新 `native/installer/HWDash.nsi` 的 VERSION 与 `CHANGELOG.md` 新条目。
 - 用 `scripts/bump-version.ps1 -Patch|-Minor|-Major` 一键完成三处修改，不要手动逐个改。
-- CI 每次 main 构建覆盖发布到 native-preview 预发布；正式发版打 tag `v<版本>`。
+- CI 每次 main 构建发布正式版 `v<版本>`（非 prerelease，资产 `HWDash_<版本>_x64-setup.exe` / `HWDash_<版本>_portable.zip`，同版本重复构建覆盖资产并刷新 notes，notes 取 CHANGELOG 对应版本段落）；不再发 native-preview 预发布，旧 preview 由 CI 在正式版发布成功后自动删除。构建失败日志走 Actions artifact，不再挂 release。
