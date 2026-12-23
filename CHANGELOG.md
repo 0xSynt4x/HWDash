@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- 嵌入 Digital-7 Mono 字体（34KB，freeware 署名随包）：面板数字改七段数码管字形，DWrite 内存字体集合加载不落盘，失败回落 Consolas；中文/标签字体不变。
+
 - 新增 `docs/design-decisions.md` 设计决策记录，集中保存机械盘保护、天气与线程唤醒、2Hz 采样上限、零落盘、传感器完整性、PawnIO 开关安装、NVML 保留、GPU Busy 全局回退、DMI 不硬门控、软件渲染、版本与正式版发布、GitHub 推送分工等已拍板设计及理由；`AGENTS.md` 增加开工前必读指针，防止后续会话丢失设计背景。
 
 ## [0.6.4] - 2026-12-23
