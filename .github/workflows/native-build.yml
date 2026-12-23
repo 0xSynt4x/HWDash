@@ -68,9 +68,131 @@ jobs:
       - name: Installer (NSIS)
         shell: pwsh
         run: |
-          choco install nsis --no-progress -y | Out-Null
-          & "C:\Program Files (x86)\NSIS\makensis.exe" "-DSTAGE=$PWD\native\dist-native" "-DVERSION=${{ steps.ver.outputs.version }}" native\installer\HWDash.nsi
-          Move-Item "native\installer\HWDash_${{ steps.ver.outputs.version }}_x64-setup.exe" "HWDash_${{ steps.ver.outputs.version }}_x64-setup.exe"
+          $ErrorActionPreference = "Continue"
+          $version = "${{ steps.ver.outputs.version }}"
+          $log = Join-Path $PWD "nsis.log"
+          New-Item -ItemType File -Force $log | Out-Null
+
+          function Write-Log([string]$Message) {
+            Write-Host $Message
+            Add-Content -Path $log -Value $Message -Encoding utf8
+          }
+
+          function Find-MakeNsis {
+            $candidates = @()
+            $command = Get-Command makensis.exe -ErrorAction SilentlyContinue
+            if ($command) { $candidates += $command.Source }
+            if (${env:ProgramFiles(x86)}) {
+              $candidates += Join-Path ${env:ProgramFiles(x86)} "NSIS\makensis.exe"
+            }
+            if ($env:ProgramFiles) {
+              $candidates += Join-Path $env:ProgramFiles "NSIS\makensis.exe"
+            }
+            $candidates += "C:\ProgramData\chocolatey\bin\makensis.exe"
+            $candidates += "C:\ProgramData\chocolatey\lib\nsis\tools\makensis.exe"
+
+            foreach ($candidate in $candidates) {
+              Write-Log "Checking makensis: $candidate"
+              if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                return $candidate
+              }
+            }
+
+            $chocoNsis = "C:\ProgramData\chocolatey\lib\nsis"
+            if (Test-Path -LiteralPath $chocoNsis -PathType Container) {
+              $found = Get-ChildItem -LiteralPath $chocoNsis -Filter makensis.exe -File -Recurse -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+              if ($found) { return $found.FullName }
+            }
+            return $null
+          }
+
+          $makensis = Find-MakeNsis
+          if (-not $makensis) {
+            Write-Log "makensis.exe not found; installing NSIS with Chocolatey..."
+            if (-not (Get-Command choco.exe -ErrorAction SilentlyContinue)) {
+              Write-Log "ERROR: choco.exe not found; cannot install NSIS."
+              exit 1
+            }
+            choco install nsis --no-progress -y 2>&1 |
+              Tee-Object -FilePath $log -Append
+            $chocoExit = $LASTEXITCODE
+            if ($null -eq $chocoExit) { $chocoExit = 1 }
+            Write-Log "choco install nsis exit code: $chocoExit"
+            if ($chocoExit -ne 0) { exit $chocoExit }
+
+            # Chocolatey may update PATH for new shells only; refresh it here too.
+            $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" +
+              [Environment]::GetEnvironmentVariable("Path", "User")
+            $makensis = Find-MakeNsis
+          }
+
+          if (-not $makensis) {
+            Write-Log "ERROR: makensis.exe still not found after Chocolatey install."
+            foreach ($dir in @(
+              "C:\Program Files (x86)\NSIS",
+              "C:\Program Files\NSIS",
+              "C:\ProgramData\chocolatey\bin",
+              "C:\ProgramData\chocolatey\lib\nsis"
+            )) {
+              Write-Log "Directory listing: $dir"
+              if (Test-Path -LiteralPath $dir) {
+                Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue |
+                  Format-Table FullName, Length -AutoSize |
+                  Out-String -Width 240 |
+                  Tee-Object -FilePath $log -Append
+              } else {
+                Write-Log "(does not exist)"
+              }
+            }
+            exit 1
+          }
+
+          Write-Log "Using makensis: $makensis"
+          & $makensis /VERSION 2>&1 | Tee-Object -FilePath $log -Append
+          $versionExit = $LASTEXITCODE
+          Write-Log "makensis /VERSION exit code: $versionExit"
+          if ($versionExit -ne 0) { exit $versionExit }
+
+          $stage = Join-Path $PWD "native\dist-native"
+          $script = Join-Path $PWD "native\installer\HWDash.nsi"
+          Write-Log "Running makensis: -DSTAGE=$stage -DVERSION=$version $script"
+          & $makensis /V4 "-DSTAGE=$stage" "-DVERSION=$version" $script 2>&1 |
+            Tee-Object -FilePath $log -Append
+          $makensisExit = $LASTEXITCODE
+          Write-Log "makensis exit code: $makensisExit"
+          if ($makensisExit -ne 0) { exit $makensisExit }
+
+          Write-Log "Installer directory before Move-Item:"
+          Get-ChildItem -LiteralPath "native\installer" -File -Force |
+            Format-Table FullName, Length, LastWriteTime -AutoSize |
+            Out-String -Width 240 |
+            Tee-Object -FilePath $log -Append
+          Write-Log "Workspace root executables before Move-Item:"
+          Get-ChildItem -LiteralPath $PWD -Filter *.exe -File -Force -ErrorAction SilentlyContinue |
+            Format-Table FullName, Length, LastWriteTime -AutoSize |
+            Out-String -Width 240 |
+            Tee-Object -FilePath $log -Append
+
+          $builtInstaller = "native\installer\HWDash_${version}_x64-setup.exe"
+          if (-not (Test-Path -LiteralPath $builtInstaller -PathType Leaf)) {
+            Write-Log "ERROR: expected installer not found: $builtInstaller"
+            exit 1
+          }
+          Move-Item -LiteralPath $builtInstaller -Destination "HWDash_${version}_x64-setup.exe" -Force
+          Write-Log "Moved installer to: $PWD\HWDash_${version}_x64-setup.exe"
+          Get-Item -LiteralPath "HWDash_${version}_x64-setup.exe" |
+            Format-Table FullName, Length, LastWriteTime -AutoSize |
+            Out-String -Width 240 |
+            Tee-Object -FilePath $log -Append
+
+      - name: Upload NSIS log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nsis-log
+          path: nsis.log
+          if-no-files-found: ignore
 
       - name: Portable zip
         shell: pwsh
