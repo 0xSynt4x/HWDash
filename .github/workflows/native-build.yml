@@ -52,16 +52,9 @@ jobs:
       - name: Stage package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force native/dist-native/pawnio | Out-Null
-          New-Item -ItemType Directory -Force native/dist-native/fonts | Out-Null
-          New-Item -ItemType Directory -Force native/dist-native/presentmon | Out-Null
+          New-Item -ItemType Directory -Force native/dist-native | Out-Null
           Copy-Item native/target/x86_64-pc-windows-msvc/release/hwdash-native.exe native/dist-native/HWDash.exe
-          Copy-Item native/resources/pawnio/NOTICE.md native/dist-native/pawnio/
-          Copy-Item native/resources/pawnio/COPYING native/dist-native/pawnio/
-          Copy-Item native/resources/fonts/NOTICE.md native/dist-native/fonts/
-          Copy-Item native/resources/fonts/Digital-7-readme.txt native/dist-native/fonts/
-          Copy-Item native/resources/presentmon/NOTICE.md native/dist-native/presentmon/
-          Copy-Item native/resources/presentmon/LICENSE.txt native/dist-native/presentmon/
+          ./scripts/merge-licenses.ps1 -OutFile native/dist-native/THIRD-PARTY-LICENSES.txt
           Get-ChildItem native/dist-native -Recurse -File | Format-Table FullName, Length
 
       - name: Version
