@@ -60,8 +60,7 @@ Section "Install"
   SetOutPath "$INSTDIR"
   ; settings.json / window-state.json / widget-window-state.json 不安装、不覆盖：
   ; 原目录覆盖升级直接读回旧配置（应用数据落 exe 同目录，见 AGENTS.md 铁律）
-  ; PawnIO 驱动由 HWDash.exe 首次运行时检测缺失自动静默安装（安装器已嵌入）
-  ${EndIf}
+  ; PawnIO 驱动由 HWDash.exe 设置开关打开时静默安装（安装器已嵌入）
   WriteRegStr HKLM "Software\HWDash" "InstallDir" "$INSTDIR"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HWDash" "DisplayName" "HWDash"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HWDash" "DisplayVersion" "${VERSION}"
