@@ -103,7 +103,7 @@
 
 ## 文件契约
 
-- 不写 AppData / 注册表。所有用户数据落 exe 同目录三份 JSON：
+- 不写 AppData / 注册表。所有用户数据落 exe 同目录 `config/` 三份 JSON（旧版散在 exe 旁的文件自动迁移进 `config/`）：
   - `settings.json`：`Settings`（contract.rs），配色字段单独
     容错；解析失败备份原文件为 `.bak` 后回默认，不覆盖用户配置。
   - `window-state.json`：主窗物理坐标 + 显示器名/偏移，

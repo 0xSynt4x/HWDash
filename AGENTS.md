@@ -16,7 +16,7 @@
 
 ## 铁律
 
-- **不写 AppData / 注册表** —— 所有用户数据落 **exe 同目录**：`settings.json`、`window-state.json`、`widget-window-state.json`。配置原子写、损坏备份、逐字段容错。
+- **不写 AppData / 注册表** —— 所有用户数据落 **exe 同目录 `config/`**：`settings.json`、`window-state.json`、`widget-window-state.json`（旧版散在 exe 同目录的文件自动迁移进 `config/`）。配置原子写、损坏备份、逐字段容错。第三方声明随包放安装根目录单个 `THIRD-PARTY-LICENSES.txt`（源文件在 `native/resources/`，构建时 `scripts/merge-licenses.ps1` 合并）。
 - **平时不写磁盘** —— 仅报错/panic 往 exe 同目录 `hwdash-error.log` 写一行；窗口状态只在退出/用户操作时落盘。（例外：用户主动运行 `--diag`/`--diag-disks` 写诊断文件；用户打开内核传感器开关且驱动缺失时临时释放安装器、装完即删。）
 - 单实例、PerMonitorV2 DPI、requireAdministrator（读传感器与 ETW 需要）。
 - 卡片 ID：`cpu/gpu/system/memory/network/storage/frames/uptime`（历史卡 palette kind 为 `history`，widget ID 为 `uptime`）。UPTIME 三项是 CPU 功耗 / GPU 功耗 / FPS。

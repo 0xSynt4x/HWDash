@@ -14,7 +14,7 @@
 - 原生前端：透明圆角面板渲染、卡片分离/贴附/磁性吸附、托盘
   显隐与退出、设置窗口、天气 https、状态灯与 PawnIO 提示。
 - 软件渲染显存占用 0；平时不写磁盘（仅报错写
-  `hwdash-error.log` 一行），配置落 exe 同目录三份 JSON。
+  `hwdash-error.log` 一行），配置落 exe 同目录 `config/` 三份 JSON（旧位置自动迁移）；第三方声明合并为单个 `THIRD-PARTY-LICENSES.txt`。
 - PawnIO 缺失时内核传感器显示缺失、其余采集正常。
 
 ## 未覆盖 / 待验证
@@ -23,8 +23,9 @@
       未实现对应采集路径，未覆盖项显示缺失（见 contracts.md
       硬件覆盖与降级），无实机验证。
 - [ ] 24 小时长跑内存/句柄；驱动重置后界面自动恢复。
-- [ ] perMachine 干净安装 + 原目录覆盖升级（配置保留、
-      旧版 sidecar/PresentMon 文件清理）。
+- [ ] perMachine 干净安装 + 原目录覆盖升级（配置保留并迁移进
+      `config/`、旧声明目录清理为单文件 `THIRD-PARTY-LICENSES.txt`、旧版
+      sidecar/PresentMon 文件清理）。
 - [ ] 跨 DPI 显示器拖动、锁屏/全隐藏暂停采集的长时表现。
 
 ## 已知简化

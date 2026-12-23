@@ -16,10 +16,13 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed: $LASTEXITCODE" }
 } finally { Pop-Location }
 
-# staging：单 exe + PawnIO/Digital-7 许可文本（模块与字体已嵌入 exe，声明须随包分发）
-New-Item -ItemType Directory -Force (Join-Path $stage 'pawnio') | Out-Null
-New-Item -ItemType Directory -Force (Join-Path $stage 'fonts') | Out-Null
-New-Item -ItemType Directory -Force (Join-Path $stage 'presentmon') | Out-Null
+# staging：单 exe + THIRD-PARTY-LICENSES.txt 单文件第三方声明（模块/字体已嵌入
+# exe，声明须随包分发；源文件在 resources\，构建时合并）
+New-Item -ItemType Directory -Force $stage | Out-Null
+# 清旧版声明目录残留，避免混入安装包/便携包
+foreach ($staleDir in 'pawnio', 'fonts', 'presentmon', 'licenses') {
+    Remove-Item (Join-Path $stage $staleDir) -Recurse -Force -ErrorAction SilentlyContinue
+}
 # 清掉旧架构在 staging 的残留，避免混入安装包/便携包
 foreach ($stale in 'hwdash-sidecar.exe', 'PresentMon64.exe',
         'PresentMon-LICENSE.txt', 'PresentMon-THIRD-PARTY.txt') {
@@ -27,14 +30,7 @@ foreach ($stale in 'hwdash-sidecar.exe', 'PresentMon64.exe',
 }
 Copy-Item (Join-Path $nativeDir 'target\x86_64-pc-windows-msvc\release\hwdash-native.exe') `
     (Join-Path $stage 'HWDash.exe') -Force
-Copy-Item (Join-Path $nativeDir 'resources\pawnio\NOTICE.md') (Join-Path $stage 'pawnio') -Force
-Copy-Item (Join-Path $nativeDir 'resources\pawnio\COPYING') (Join-Path $stage 'pawnio') -Force
-Copy-Item (Join-Path $nativeDir 'resources\fonts\NOTICE.md') (Join-Path $stage 'fonts') -Force
-Copy-Item (Join-Path $nativeDir 'resources\fonts\Digital-7-readme.txt') (Join-Path $stage 'fonts') -Force
-Copy-Item (Join-Path $nativeDir 'resources\presentmon\NOTICE.md') (Join-Path $stage 'presentmon') -Force
-Copy-Item (Join-Path $nativeDir 'resources\presentmon\LICENSE.txt') (Join-Path $stage 'presentmon') -Force
-# PawnIO 安装器已嵌入 exe，staging 不再单独放 setup（清旧残留）
-Remove-Item (Join-Path $stage 'pawnio\PawnIO_setup.exe') -Force -ErrorAction SilentlyContinue
+& (Join-Path $nativeDir '..\scripts\merge-licenses.ps1') -OutFile (Join-Path $stage 'THIRD-PARTY-LICENSES.txt')
 
 Get-ChildItem $stage -Recurse -File | ForEach-Object {
     "{0,-32} {1,10:N0} bytes  sha256={2}" -f $_.Name, $_.Length,

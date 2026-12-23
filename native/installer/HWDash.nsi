@@ -1,7 +1,8 @@
 ; HWDash NSIS 安装脚本（perMachine）
 ; 构建：makensis /DSTAGE=<staging目录> HWDash.nsi
-; staging 需含 HWDash.exe（Rust 单 exe，PawnIO 模块已嵌入）、
-; pawnio\NOTICE.md、pawnio\COPYING（LGPL 随包分发）。
+; staging 需含 HWDash.exe（Rust 单 exe，PawnIO 模块已嵌入）与
+; THIRD-PARTY-LICENSES.txt 单文件第三方声明（PawnIO LGPL / Digital-7 / PresentMon MIT，
+; 构建时由 scripts/merge-licenses.ps1 从 resources 源文件合并，随包分发）。
 ; PawnIO 官方安装器已嵌入 HWDash.exe，运行时驱动缺失自动静默安装。
 ; 覆盖升级不触碰三份 JSON 配置，并清理旧版 sidecar/PresentMon 残留。
 
@@ -13,7 +14,7 @@ SetCompressor /SOLID lzma
   !define STAGE "..\dist-native"
 !endif
 !ifndef VERSION
-  !define VERSION "0.7.1"
+  !define VERSION "0.7.2"
 !endif
 
 Name "HWDash"
@@ -54,18 +55,28 @@ Section "Install"
   Delete "$INSTDIR\PresentMon-LICENSE.txt"
   Delete "$INSTDIR\PresentMon-THIRD-PARTY.txt"
   File "${STAGE}\HWDash.exe"
-  SetOutPath "$INSTDIR\pawnio"
-  File "${STAGE}\pawnio\NOTICE.md"
-  File "${STAGE}\pawnio\COPYING"
-  SetOutPath "$INSTDIR\fonts"
-  File "${STAGE}\fonts\NOTICE.md"
-  File "${STAGE}\fonts\Digital-7-readme.txt"
-  SetOutPath "$INSTDIR\presentmon"
-  File "${STAGE}\presentmon\NOTICE.md"
-  File "${STAGE}\presentmon\LICENSE.txt"
-  SetOutPath "$INSTDIR"
-  ; settings.json / window-state.json / widget-window-state.json 不安装、不覆盖：
-  ; 原目录覆盖升级直接读回旧配置（应用数据落 exe 同目录，见 AGENTS.md 铁律）
+  ; 第三方声明单文件 THIRD-PARTY-LICENSES.txt（旧版 pawnio/fonts/presentmon 三目录
+  ; 及 licenses\ 目录一并清理）
+  Delete "$INSTDIR\pawnio\NOTICE.md"
+  Delete "$INSTDIR\pawnio\COPYING"
+  Delete "$INSTDIR\pawnio\PawnIO_setup.exe"
+  RMDir "$INSTDIR\pawnio"
+  Delete "$INSTDIR\fonts\NOTICE.md"
+  Delete "$INSTDIR\fonts\Digital-7-readme.txt"
+  RMDir "$INSTDIR\fonts"
+  Delete "$INSTDIR\presentmon\NOTICE.md"
+  Delete "$INSTDIR\presentmon\LICENSE.txt"
+  RMDir "$INSTDIR\presentmon"
+  Delete "$INSTDIR\licenses\pawnio-NOTICE.md"
+  Delete "$INSTDIR\licenses\pawnio-COPYING"
+  Delete "$INSTDIR\licenses\digital7-NOTICE.md"
+  Delete "$INSTDIR\licenses\Digital-7-readme.txt"
+  Delete "$INSTDIR\licenses\presentmon-NOTICE.md"
+  Delete "$INSTDIR\licenses\presentmon-LICENSE.txt"
+  RMDir "$INSTDIR\licenses"
+  File "${STAGE}\THIRD-PARTY-LICENSES.txt"
+  ; config\ 下三份 JSON 不安装、不覆盖：原目录覆盖升级直接读回旧配置
+  ; （旧版散在 exe 同目录的 JSON 由应用首次启动自动迁移进 config\）
   ; PawnIO 驱动由 HWDash.exe 设置开关打开时静默安装（安装器已嵌入）
   WriteRegStr HKLM "Software\HWDash" "InstallDir" "$INSTDIR"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HWDash" "DisplayName" "HWDash"
@@ -91,9 +102,20 @@ Section "Uninstall"
   nsExec::ExecToLog 'taskkill /IM PresentMon64.exe /F'
   Sleep 500
   Delete "$INSTDIR\HWDash.exe"
+  Delete "$INSTDIR\THIRD-PARTY-LICENSES.txt"
+  ; 旧版 licenses\ 目录兜底清理（覆盖升级时已清理）
+  Delete "$INSTDIR\licenses\pawnio-NOTICE.md"
+  Delete "$INSTDIR\licenses\pawnio-COPYING"
+  Delete "$INSTDIR\licenses\digital7-NOTICE.md"
+  Delete "$INSTDIR\licenses\Digital-7-readme.txt"
+  Delete "$INSTDIR\licenses\presentmon-NOTICE.md"
+  Delete "$INSTDIR\licenses\presentmon-LICENSE.txt"
+  RMDir "$INSTDIR\licenses"
+  ; 旧版三声明目录兜底清理（覆盖升级时已清理）
   Delete "$INSTDIR\pawnio\NOTICE.md"
   Delete "$INSTDIR\pawnio\COPYING"
   Delete "$INSTDIR\pawnio\PawnIO_setup.exe"
+  RMDir "$INSTDIR\pawnio"
   Delete "$INSTDIR\fonts\NOTICE.md"
   Delete "$INSTDIR\fonts\Digital-7-readme.txt"
   RMDir "$INSTDIR\fonts"
@@ -101,7 +123,6 @@ Section "Uninstall"
   Delete "$INSTDIR\presentmon\LICENSE.txt"
   RMDir "$INSTDIR\presentmon"
   ; 不卸载 PawnIO 驱动：共享组件，其他工具可能在用
-  RMDir "$INSTDIR\pawnio"
   ; 旧版残留文件（正常覆盖升级时已清理，此处兜底）
   Delete "$INSTDIR\hwdash-sidecar.exe"
   Delete "$INSTDIR\PresentMon64.exe"
@@ -112,7 +133,14 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\HWDash\HWDash.lnk"
   Delete "$SMPROGRAMS\HWDash\Uninstall.lnk"
   RMDir "$SMPROGRAMS\HWDash"
-  MessageBox MB_YESNO "是否保留配置文件（settings.json 等）？$\n选「否」将一并删除。" IDYES keep_config
+  MessageBox MB_YESNO "是否保留配置文件（config 目录）？$\n选「否」将一并删除。" IDYES keep_config
+  Delete "$INSTDIR\config\settings.json"
+  Delete "$INSTDIR\config\window-state.json"
+  Delete "$INSTDIR\config\widget-window-state.json"
+  Delete "$INSTDIR\config\settings.json.bak"
+  Delete "$INSTDIR\config\widget-window-state.json.bak"
+  RMDir "$INSTDIR\config"
+  ; 旧版散在 exe 同目录的 JSON 一并清
   Delete "$INSTDIR\settings.json"
   Delete "$INSTDIR\window-state.json"
   Delete "$INSTDIR\widget-window-state.json"

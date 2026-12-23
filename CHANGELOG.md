@@ -1,5 +1,11 @@
 # 更新日志
 
+## [Unreleased]
+
+## [0.7.2] - 2026-12-23
+
+- 安装目录整合：三份配置 JSON 移入 `config/` 子目录（旧版散在 exe 旁的文件首次启动自动迁移，含 .bak）；PawnIO/Digital-7/PresentMon 声明合并为安装根目录单个 `THIRD-PARTY-LICENSES.txt`。`hwdash-error.log` 仍在 exe 同目录。
+
 ## [0.7.1] - 2026-12-23
 
 - 帧指标修复（TDH 属性分开读：合并两描述符时 seq 恒为 0 导致 DMA 匹配全灭，改回逐属性解析）；PresentMon MIT 许可声明随包。

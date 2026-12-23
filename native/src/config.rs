@@ -7,7 +7,8 @@
 //! - 写盘用临时文件 + fsync + 真原子替换（Windows `MoveFileExW`
 //!   `REPLACE_EXISTING|WRITE_THROUGH`），旧版先删目标再 rename 有丢文件窗口。
 //!
-//! 三份文件都在 exe 同目录（便携模式，不写 AppData）。进程内用一把
+//! 三份文件都在 exe 同目录的 `config/` 子目录（便携模式，不写 AppData；
+//! 旧版散在 exe 同目录的文件首次访问时自动迁移进 `config/`）。进程内用一把
 //! `FILE_LOCK` 串行化三份文件的读写；跨进程靠单实例保证（见 contracts.md）。
 
 use crate::contract::{Settings, WidgetState, WidgetStates, WindowState};
@@ -121,12 +122,39 @@ pub fn parallel_file_name(base: &str, parallel: bool) -> String {
     }
 }
 
+/// 配置 JSON 路径：exe 同目录 `config/` 子目录。旧版文件散在 exe
+/// 同目录时自动迁移（新位置已有则以新位置为准、旧文件不动）；
+/// 迁移失败（权限等）回退旧路径继续读写，不丢配置。
+/// `.bak` 备份随主文件一并迁移。
+fn migrate_legacy_config(dir: &Path, name: &str) -> PathBuf {
+    let new_path = dir.join("config").join(name);
+    let old_path = dir.join(name);
+    if !new_path.exists() && old_path.is_file() {
+        let moved = new_path
+            .parent()
+            .map(fs::create_dir_all)
+            .transpose()
+            .is_ok()
+            && fs::rename(&old_path, &new_path).is_ok();
+        if moved {
+            let old_bak = dir.join(format!("{name}.bak"));
+            let new_bak = dir.join("config").join(format!("{name}.bak"));
+            if old_bak.is_file() && !new_bak.exists() {
+                let _ = fs::rename(&old_bak, &new_bak);
+            }
+        }
+    }
+    if new_path.exists() || !old_path.is_file() {
+        new_path
+    } else {
+        old_path
+    }
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 fn config_path(base: &str) -> PathBuf {
-    exe_dir().join(parallel_file_name(
-        base,
-        crate::collector::parallel_enabled(),
-    ))
+    let name = parallel_file_name(base, crate::collector::parallel_enabled());
+    migrate_legacy_config(&exe_dir(), &name)
 }
 
 pub fn settings_path() -> PathBuf {
@@ -141,10 +169,14 @@ pub fn widget_state_path() -> PathBuf {
     config_path("widget-window-state.json")
 }
 
-/// 报错日志路径（并行模式同样加后缀隔离）。
+/// 报错日志路径：留在 exe 同目录（不进 config/，出问题时一眼可见；
+/// 并行模式同样加后缀隔离）。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn error_log_path() -> PathBuf {
-    config_path("hwdash-error.log")
+    exe_dir().join(parallel_file_name(
+        "hwdash-error.log",
+        crate::collector::parallel_enabled(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1700,6 +1732,40 @@ mod tests {
         let result = atomic_write_json(&path, &Settings::default());
         assert!(result.is_err(), "expected Err, got {result:?}");
         assert_eq!(dir.file_names(), vec!["settings.json"]);
+    }
+
+    #[test]
+    fn migrate_legacy_config_moves_json_and_bak() {
+        let dir = TempDir::new("migrate");
+        fs::write(dir.join("settings.json"), "{}").unwrap();
+        fs::write(dir.join("settings.json.bak"), "bak").unwrap();
+        let path = migrate_legacy_config(&dir.0, "settings.json");
+        assert_eq!(path, dir.join("config/settings.json"));
+        assert!(path.is_file());
+        assert!(dir.join("config/settings.json.bak").is_file());
+        assert!(!dir.join("settings.json").exists());
+    }
+
+    #[test]
+    fn migrate_legacy_config_prefers_new_location() {
+        let dir = TempDir::new("migrate-new");
+        fs::create_dir_all(dir.join("config")).unwrap();
+        fs::write(dir.join("config/settings.json"), "new").unwrap();
+        fs::write(dir.join("settings.json"), "old").unwrap();
+        let path = migrate_legacy_config(&dir.0, "settings.json");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        // 旧文件不删不覆盖，留给用户自行处置
+        assert_eq!(
+            fs::read_to_string(dir.join("settings.json")).unwrap(),
+            "old"
+        );
+    }
+
+    #[test]
+    fn migrate_legacy_config_fresh_install_uses_config_dir() {
+        let dir = TempDir::new("migrate-fresh");
+        let path = migrate_legacy_config(&dir.0, "settings.json");
+        assert_eq!(path, dir.join("config/settings.json"));
     }
 
     #[test]

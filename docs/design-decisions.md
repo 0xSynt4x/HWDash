@@ -38,7 +38,8 @@
 
 - 平时不写磁盘：不写常规日志，不周期保存状态，不把缓存或诊断数据落盘。
 - 唯一常规例外是报错或 panic 时向 exe 同目录 `hwdash-error.log` 追加一行。
-- 窗口状态只在退出或用户操作时写入；`settings.json`、`window-state.json`、`widget-window-state.json` 均落 exe 同目录，不写 AppData 或注册表。配置写入须原子化并容忍损坏与逐字段缺失。
+- 窗口状态只在退出或用户操作时写入；`settings.json`、`window-state.json`、`widget-window-state.json` 均落 exe 同目录 `config/` 子目录，不写 AppData 或注册表。配置写入须原子化并容忍损坏与逐字段缺失。
+- 安装目录整合（2026-12-23 用户要求）：三份 JSON 不散在 exe 旁、第三方声明（PawnIO/Digital-7/PresentMon）合并为安装根目录单个 `THIRD-PARTY-LICENSES.txt`（源文件保留在 resources，构建时 scripts/merge-licenses.ps1 合并，本地与 CI 共用防漂移）；旧版散放的 JSON 首次访问自动迁移进 `config/`（含 `.bak`，新位置已有则以新为准、迁移失败回退旧路径不丢配置），覆盖升级时安装器清理旧声明目录（含 licenses/）。`hwdash-error.log` 仍留 exe 同目录，出问题一眼可见。
 - 用户主动运行 `--diag` / `--diag-disks` 时可写诊断文件，这是用户明确触发的例外。
 - 用户打开「内核传感器」开关且 PawnIO 驱动缺失时，可临时释放嵌入的官方安装器，静默安装后立即删除；不得把安装器长期留在磁盘上。
 
