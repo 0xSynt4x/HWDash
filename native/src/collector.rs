@@ -38,6 +38,28 @@ pub fn parallel_enabled() -> bool {
 }
 
 /// 窗口标题/托盘提示名（并行模式加"对照版"便于区分）。
+/// 内核传感器（PawnIO）开关状态：设置里打开才启用并触发静默安装；
+/// 未设置（None）时驱动已装默认开、未装默认关，不自动安装。
+static KERNEL_SENSORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn kernel_sensors_enabled() -> bool {
+    KERNEL_SENSORS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 应用设置开关：Some(true) 启用（驱动缺失时后台静默安装嵌入的
+/// 官方安装器）；Some(false) 停用采集（不卸载驱动）；
+/// None 按驱动存在性定默认。启动/预览/保存/取消时调用。
+pub fn set_kernel_sensors(setting: Option<bool>) {
+    let enabled = match setting {
+        Some(v) => v,
+        None => win::pawnio_driver_present(),
+    };
+    KERNEL_SENSORS.store(enabled, std::sync::atomic::Ordering::SeqCst);
+    if enabled && setting == Some(true) {
+        win::install_pawnio_if_missing();
+    }
+}
+
 pub fn app_display_name() -> &'static str {
     if parallel_enabled() {
         "HWDash 对照版"
@@ -783,7 +805,9 @@ impl Collector {
     /// PawnIO 状态灯：任一路证明已装即 "installed"；无已装证据且
     /// CPU 路明确缺失才 "missing"；其余 "unknown"。
     fn pawnio_status(&self) -> &'static str {
-        if self.pawnio_cpu == Some(true) || self.pawnio_board || self.pawnio_dimm {
+        if !kernel_sensors_enabled() {
+            "disabled"
+        } else if self.pawnio_cpu == Some(true) || self.pawnio_board || self.pawnio_dimm {
             "installed"
         } else if self.pawnio_cpu == Some(false) {
             "missing"
@@ -2293,6 +2317,63 @@ mod win {
     const LPCIO_BIN: &[u8] = include_bytes!("../resources/pawnio/LpcIO.bin");
     const SMBUS_PIIX4_BIN: &[u8] = include_bytes!("../resources/pawnio/SmbusPIIX4.bin");
     const SMBUS_I801_BIN: &[u8] = include_bytes!("../resources/pawnio/SmbusI801.bin");
+    // PawnIO 官方安装器（build.rs 生成；本地无文件时为空数组）。
+    include!(concat!(env!("OUT_DIR"), "/pawnio_setup.rs"));
+
+    /// 驱动缺失时自动静默安装（进程内只试一次）。
+    /// PawnIO 设备是否存在（驱动已装且服务运行）。
+    pub fn pawnio_driver_present() -> bool {
+        let w = wide(r"\\?\GLOBALROOT\Device\PawnIO");
+        let h = unsafe {
+            CreateFileW(
+                w.as_ptr(),
+                GENERIC_READ | 0x4000_0000,
+                FILE_SHARE_ALL,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                0,
+            )
+        };
+        if h != -1 && h != 0 {
+            unsafe { CloseHandle(h) };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 用户在设置里打开开关时调用：驱动缺失才后台静默安装，
+    /// 不阻塞 UI；失败不重试轰炸（下次打开开关再试）。
+    pub fn install_pawnio_if_missing() {
+        if PAWNIO_SETUP.is_empty() || pawnio_driver_present() {
+            return;
+        }
+        static INSTALLING: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if INSTALLING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        std::thread::spawn(|| {
+            install_pawnio_blocking();
+            INSTALLING.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
+    fn install_pawnio_blocking() {
+        // 不写磁盘规范的安装例外：仅用户打开开关且驱动缺失时临时
+        // 释放嵌入的官方安装器，静默安装后即删。
+        {
+            let path = std::env::temp_dir()
+                .join(format!("HWDash-PawnIO_setup-{}.exe", std::process::id()));
+            if std::fs::write(&path, PAWNIO_SETUP).is_ok() {
+                let _ = std::process::Command::new(&path)
+                    .args(["-install", "-silent"])
+                    .status();
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
 
     /// 一个已加载模块的设备句柄（关闭即卸载）。
     struct PawnModule(isize);
@@ -2303,6 +2384,14 @@ mod win {
     }
     impl PawnModule {
         fn open(blob: &[u8]) -> Option<Self> {
+            // 开关关：不碰 PawnIO（不安装、不采集）。
+            if !super::kernel_sensors_enabled() {
+                return None;
+            }
+            Self::open_once(blob)
+        }
+
+        fn open_once(blob: &[u8]) -> Option<Self> {
             // PawnIO 需读写打开（与磁盘只读打开不同）。
             let w = wide(r"\\?\GLOBALROOT\Device\PawnIO");
             let h = unsafe {
@@ -3458,6 +3547,10 @@ mod win {
 mod win {
     use super::{DiskRow, NicRow};
     use std::collections::HashMap;
+    pub fn pawnio_driver_present() -> bool {
+        false
+    }
+    pub fn install_pawnio_if_missing() {}
     pub fn memory_mb() -> (f64, f64) {
         (0.0, 0.0)
     }
@@ -3922,6 +4015,10 @@ mod tests {
     #[test]
     fn pawnio_status_or_of_three_sources() {
         let mut c = Collector::new();
+        // 开关关时 disabled；打开后三路取或。
+        KERNEL_SENSORS.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(c.pawnio_status(), "disabled");
+        KERNEL_SENSORS.store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(c.pawnio_status(), "unknown");
         c.pawnio_cpu = Some(false);
         assert_eq!(c.pawnio_status(), "missing");

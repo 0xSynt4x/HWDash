@@ -7,6 +7,9 @@ $stage = Join-Path $nativeDir 'dist-native'
 $version = (Select-String -Path (Join-Path $nativeDir 'Cargo.toml') -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 Write-Host "HWDash native $version"
 
+# PawnIO 安装器先下载校验，build.rs 嵌入 exe（REQUIRE 保证真嵌入）
+& (Join-Path $nativeDir '..\scripts\fetch-pawnio.ps1') -OutDir (Join-Path $nativeDir 'resources\pawnio')
+$env:HWDASH_REQUIRE_PAWNIO_SETUP = '1'
 Push-Location $nativeDir
 try {
     cargo build --release --target x86_64-pc-windows-msvc
@@ -24,8 +27,8 @@ Copy-Item (Join-Path $nativeDir 'target\x86_64-pc-windows-msvc\release\hwdash-na
     (Join-Path $stage 'HWDash.exe') -Force
 Copy-Item (Join-Path $nativeDir 'resources\pawnio\NOTICE.md') (Join-Path $stage 'pawnio') -Force
 Copy-Item (Join-Path $nativeDir 'resources\pawnio\COPYING') (Join-Path $stage 'pawnio') -Force
-# PawnIO 官方安装器随包（下载+哈希校验，二进制不进仓库）
-& (Join-Path $nativeDir '..\scripts\fetch-pawnio.ps1') -OutDir (Join-Path $stage 'pawnio')
+# PawnIO 安装器已嵌入 exe，staging 不再单独放 setup（清旧残留）
+Remove-Item (Join-Path $stage 'pawnio\PawnIO_setup.exe') -Force -ErrorAction SilentlyContinue
 
 Get-ChildItem $stage -Recurse -File | ForEach-Object {
     "{0,-32} {1,10:N0} bytes  sha256={2}" -f $_.Name, $_.Length,

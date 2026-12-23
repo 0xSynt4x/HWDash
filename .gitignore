@@ -4,6 +4,7 @@ native/target/
 
 # 打包产物
 native/dist-native/
+native/resources/pawnio/PawnIO_setup.exe
 native/installer/*.exe
 *.zip
 

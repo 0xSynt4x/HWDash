@@ -3,9 +3,9 @@
 //! 签名冻结（见 docs/contracts.md）。
 //!
 //! 与 app 层的约定：
-//! - `draw` 传入的 rect 为设置窗口客户区逻辑像素矩形（约 520×640）；
+//! - `draw` 传入的 rect 为设置窗口客户区逻辑像素矩形（约 520×677）；
 //!   `on_click`/`on_drag` 的坐标须与该 rect 同一坐标系。本模块记住最近一次
-//!   `draw` 的 rect 做命中测试（未绘制过时按 520×640 原点假设）。
+//!   `draw` 的 rect 做命中测试（未绘制过时按 520×677 原点假设）。
 //! - `text_fields(rect)` 给出需放置原生 EDIT 的字段矩形与当前值，EDIT 应恰好
 //!   覆盖该矩形（本模块在矩形内自绘的底框/文字只是 EDIT 未就位时的兜底）。
 //!   EDIT 内容变化时 app 调 `set_text_field` 回填；草稿变化（含预设/配色等
@@ -84,6 +84,7 @@ enum Control {
     Preset(usize),
     NicMinus,
     NicPlus,
+    KernelToggle,
     PaletteToggle,
     Swatch(usize), // PALETTE_KINDS 下标
     RestoreDefault,
@@ -113,6 +114,7 @@ const FOCUS_ORDER: &[Control] = &[
     Control::Preset(7),
     Control::NicMinus,
     Control::NicPlus,
+    Control::KernelToggle,
     Control::PaletteToggle,
     Control::Swatch(0),
     Control::Swatch(1),
@@ -134,7 +136,7 @@ enum Slider {
 pub struct SettingsUi {
     base: Settings,
     draft: Settings,
-    /// 最近一次 draw 的 rect，命中测试用；初始假设 520×640 原点。
+    /// 最近一次 draw 的 rect，命中测试用；初始假设 520×677 原点。
     last_rect: RectF,
     focus: usize, // FOCUS_ORDER 下标
     dragging: Option<Slider>,
@@ -154,7 +156,7 @@ impl SettingsUi {
         Self {
             base: sanitized.clone(),
             draft: sanitized,
-            last_rect: RectF::new(0.0, 0.0, 520.0, 640.0),
+            last_rect: RectF::new(0.0, 0.0, 520.0, 677.0),
             // 初始焦点落在「保存」，误按 Enter 不会改动设置。
             focus: FOCUS_ORDER.len() - 1,
             dragging: None,
@@ -378,6 +380,22 @@ impl SettingsUi {
         renderer.text(
             l.nic_hint,
             "索引 -1 为自动，范围 -1 至 7",
+            &TextStyle::new(11.0 * fs, c.muted),
+        );
+
+        // 内核传感器开关
+        row_label(renderer, l.kernel_label, "内核传感器", &c, fs);
+        toggle(
+            renderer,
+            l.kernel_toggle,
+            self.draft
+                .kernel_sensors
+                .unwrap_or_else(crate::collector::kernel_sensors_enabled),
+            &c,
+        );
+        renderer.text(
+            l.kernel_text,
+            "启用 PawnIO（CPU 温度/主板/内存条温度，打开时自动安装驱动）",
             &TextStyle::new(11.0 * fs, c.muted),
         );
 
@@ -668,6 +686,14 @@ impl SettingsUi {
                 };
                 self.preview_if_changed(before)
             }
+            Control::KernelToggle => {
+                let cur = self
+                    .draft
+                    .kernel_sensors
+                    .unwrap_or_else(crate::collector::kernel_sensors_enabled);
+                self.draft.kernel_sensors = Some(!cur);
+                self.preview_if_changed(before)
+            }
             Control::PaletteToggle => {
                 self.draft.card_palette.enabled = !self.draft.card_palette.enabled;
                 self.preview_if_changed(before)
@@ -764,7 +790,7 @@ fn slider_hit(track: RectF, x: f32, y: f32) -> bool {
 
 // ---------------------------------------------------------------------------
 // 布局：draw / text_fields / 命中测试共用同一计算。按 rect 自适应：
-// 纵向以 640 为基准缩放行高（下限 0.6），横向按宽度分配；保存/取消锚定底部。
+// 纵向以 677 为基准缩放行高（下限 0.6），横向按宽度分配；保存/取消锚定底部。
 // ---------------------------------------------------------------------------
 
 struct Layout {
@@ -797,6 +823,9 @@ struct Layout {
     nic_value: RectF,
     nic_plus: RectF,
     nic_hint: RectF,
+    kernel_label: RectF,
+    kernel_toggle: RectF,
+    kernel_text: RectF,
     divider_y: f32,
     palette_label: RectF,
     palette_toggle: RectF,
@@ -818,7 +847,7 @@ struct Layout {
 fn layout(rect: RectF) -> Layout {
     let w = rect.w.max(280.0);
     let h = rect.h.max(360.0);
-    let s = (h / 640.0).clamp(0.6, 1.0);
+    let s = (h / 677.0).clamp(0.6, 1.0);
     let pad = (w * 0.027).clamp(8.0, 16.0);
     let content_x = rect.x + pad;
     let content_w = w - pad * 2.0;
@@ -919,6 +948,17 @@ fn layout(rect: RectF) -> Layout {
         (ctrl_x + ctrl_w - nic_plus.right() - 10.0).max(0.0),
         row_h,
     );
+    y += row_h + gap;
+
+    // 内核传感器：开关 + 说明
+    let kernel_label = label_rect(y, row_h);
+    let kernel_toggle = RectF::new(ctrl_x, y + (row_h - 24.0 * s) / 2.0, 44.0, 24.0 * s);
+    let kernel_text = RectF::new(
+        kernel_toggle.right() + 8.0,
+        y,
+        (ctrl_x + ctrl_w - kernel_toggle.right() - 8.0).max(0.0),
+        row_h,
+    );
     y += row_h + 12.0 * s;
 
     // 配色头：开关 + 启用文字 + 浓度滑杆 + 数值
@@ -1007,6 +1047,9 @@ fn layout(rect: RectF) -> Layout {
         nic_value,
         nic_plus,
         nic_hint,
+        kernel_label,
+        kernel_toggle,
+        kernel_text,
         divider_y,
         palette_label,
         palette_toggle,
@@ -1036,6 +1079,7 @@ fn control_rect(l: &Layout, control: Control) -> RectF {
         Control::Preset(i) => l.preset_btns[i],
         Control::NicMinus => l.nic_minus,
         Control::NicPlus => l.nic_plus,
+        Control::KernelToggle => l.kernel_toggle,
         Control::PaletteToggle => l.palette_toggle,
         Control::Swatch(i) => l.swatches[i],
         Control::RestoreDefault => l.restore_btn,
@@ -1184,7 +1228,7 @@ fn toggle(r: &mut Renderer, rect: RectF, on: bool, c: &UiColors) {
 mod tests {
     use super::*;
 
-    const WIN: RectF = RectF::new(0.0, 0.0, 520.0, 640.0);
+    const WIN: RectF = RectF::new(0.0, 0.0, 520.0, 677.0);
 
     fn ui() -> SettingsUi {
         SettingsUi::new(&Settings::default())
@@ -1542,7 +1586,7 @@ mod tests {
         for win in [
             WIN,
             RectF::new(0.0, 0.0, 400.0, 480.0),
-            RectF::new(10.0, 20.0, 520.0, 640.0),
+            RectF::new(10.0, 20.0, 520.0, 677.0),
         ] {
             let l = layout(win);
             let mut rects: Vec<RectF> = FOCUS_ORDER.iter().map(|c| control_rect(&l, *c)).collect();

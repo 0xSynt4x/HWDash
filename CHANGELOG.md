@@ -1,5 +1,9 @@
 # 更新日志
 
+## [0.6.2] - 2026-12-23
+
+- PawnIO 官方安装器嵌入 HWDash.exe：设置里打开「内核传感器」开关时自动静默安装（驱动已装默认开、未装默认关，关闭停用采集不卸载驱动），便携包/安装包不再单独附 setup 文件，开箱即用。
+
 ## [0.6.1] - 2026-12-23
 
 - 帧指标修复：ETW 手写采集（弃 ferrisetw），FPS/FrameTime/CPU Busy/GPU Busy/GPU Lat 桌面与游戏均可显示；GPU Busy/Lat 走 DmaPacket 完成事件 + 全局区间回退。

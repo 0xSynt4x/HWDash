@@ -1,5 +1,5 @@
-# 下载 PawnIO 官方安装器（未修改）到指定目录并校验 SHA-256。
-# 用法：powershell -ExecutionPolicy Bypass -File scripts\fetch-pawnio.ps1 -OutDir native\dist-native\pawnio
+# 下载 PawnIO 官方安装器（未修改）到指定目录并校验 SHA-256，供 build.rs 嵌入 exe。
+# 用法：powershell -ExecutionPolicy Bypass -File scripts\fetch-pawnio.ps1 -OutDir native\resources\pawnio
 # 二进制不进仓库：CI / 本地打包时从官方 release 拉取，哈希钉死，版本升级改下面三行。
 param([Parameter(Mandatory = $true)][string]$OutDir)
 $ErrorActionPreference = 'Stop'

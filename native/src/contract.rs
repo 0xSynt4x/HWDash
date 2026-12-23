@@ -108,6 +108,10 @@ pub struct Settings {
     pub weather_city: String,
     #[serde(default)]
     pub card_palette: CardPaletteSettings,
+    /// 内核传感器（PawnIO）开关：None = 未设置（驱动已装默认开、
+    /// 未装默认关，等用户在设置里打开才静默安装）；Some 为用户选择。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_sensors: Option<bool>,
 }
 
 impl Default for Settings {
@@ -126,6 +130,7 @@ impl Default for Settings {
             weather_province: default_weather_province(),
             weather_city: default_weather_city(),
             card_palette: CardPaletteSettings::default(),
+            kernel_sensors: None,
         }
     }
 }

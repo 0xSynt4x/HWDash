@@ -121,7 +121,7 @@ const MAIN_MIN_VERTICAL: (f32, f32) = (240.0, 760.0);
 const MAIN_MIN_HORIZONTAL: (f32, f32) = (794.0, 360.0);
 /// 独立卡片默认逻辑尺寸（docs/contracts.md：360×220）。
 const CARD_DEFAULT_LOGICAL: (f32, f32) = (360.0, 220.0);
-const SETTINGS_LOGICAL: (f32, f32) = (520.0, 640.0);
+const SETTINGS_LOGICAL: (f32, f32) = (520.0, 677.0);
 /// 边缘缩放热区（物理像素）与圆角半径（逻辑像素）。
 const RESIZE_BORDER_PX: i32 = 6;
 const CORNER_RADIUS_LOGICAL: f32 = 8.0;
@@ -844,6 +844,7 @@ fn message_loop() -> i32 {
 /// 恢复独立卡片 -> 托盘 -> 定时器 -> 锁屏监听。
 fn startup() -> Result<(), String> {
     let settings = config::read_settings();
+    crate::collector::set_kernel_sensors(settings.kernel_sensors);
     let last_saved_settings = settings.clone();
     let widget_states = config::read_widget_states();
     let mut state = AppState::new(settings);
@@ -2541,6 +2542,7 @@ impl App {
         let layout_changed = merged.layout != prev_layout;
         self.last_saved_settings = merged.clone();
         self.state.settings = merged;
+        crate::collector::set_kernel_sensors(self.state.settings.kernel_sensors);
         self.settings_dirty = false;
         self.sync_weather_target();
         if layout_changed {
@@ -3355,6 +3357,7 @@ impl App {
         match action {
             SettingsAction::None => {}
             SettingsAction::Preview(draft) => {
+                crate::collector::set_kernel_sensors(draft.kernel_sensors);
                 self.state.draft = Some(draft);
                 self.invalidate_monitors();
             }
@@ -3497,6 +3500,7 @@ impl App {
     fn close_settings(&mut self, saved: bool) {
         if !saved {
             self.state.draft = None;
+            crate::collector::set_kernel_sensors(self.state.settings.kernel_sensors);
             self.invalidate_monitors();
         }
         if let Some(sw) = self.settings_win.take() {

@@ -372,6 +372,7 @@ fn parse_settings_tolerant(
     field!("weather_city", settings.weather_city);
     // card_palette 自身已是容错解析（From<Value>），任意类型都不会 Err。
     field!("card_palette", settings.card_palette);
+    field!("kernel_sensors", settings.kernel_sensors);
     Ok((settings, object))
 }
 
@@ -529,6 +530,7 @@ pub fn merge_settings(disk: &Settings, incoming: &Settings, base: &Settings) -> 
     merge_field!(weather_province);
     merge_field!(weather_city);
     merge_field!(card_palette);
+    merge_field!(kernel_sensors);
 
     merged
 }

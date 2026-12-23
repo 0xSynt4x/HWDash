@@ -19,6 +19,6 @@
 许可证副本 + 对应源码获取方式，上游链接即满足源码提供）。
 PawnIO 驱动本体经官方安装器 `PawnIO_setup.exe`（2.2.0，未修改，构建时从
 https://github.com/namazso/PawnIO.Setup/releases 下载并校验 SHA-256
-`1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032`）随包分发：
-安装包检测驱动缺失时静默安装（`-install -silent`），便携包附文件供手动安装；
-卸载 HWDash 不移除 PawnIO。
+`1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032`）嵌入 HWDash.exe 分发：
+用户在设置里打开「内核传感器」开关且驱动缺失时自动释放到临时目录
+静默安装（`-install -silent`，装完删除临时文件），驱动已装默认开；卸载 HWDash 不移除 PawnIO。

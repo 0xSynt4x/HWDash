@@ -1,8 +1,8 @@
 ; HWDash NSIS 安装脚本（perMachine）
 ; 构建：makensis /DSTAGE=<staging目录> HWDash.nsi
 ; staging 需含 HWDash.exe（Rust 单 exe，PawnIO 模块已嵌入）、
-; pawnio\NOTICE.md、pawnio\COPYING（LGPL 随包分发）及 pawnio\PawnIO_setup.exe
-; （PawnIO 官方安装器未修改版，由 scripts/fetch-pawnio.ps1 下载并校验哈希）。
+; pawnio\NOTICE.md、pawnio\COPYING（LGPL 随包分发）。
+; PawnIO 官方安装器已嵌入 HWDash.exe，运行时驱动缺失自动静默安装。
 ; 覆盖升级不触碰三份 JSON 配置，并清理旧版 sidecar/PresentMon 残留。
 
 Unicode True
@@ -13,7 +13,7 @@ SetCompressor /SOLID lzma
   !define STAGE "..\dist-native"
 !endif
 !ifndef VERSION
-  !define VERSION "0.6.1"
+  !define VERSION "0.6.2"
 !endif
 
 Name "HWDash"
@@ -57,21 +57,10 @@ Section "Install"
   SetOutPath "$INSTDIR\pawnio"
   File "${STAGE}\pawnio\NOTICE.md"
   File "${STAGE}\pawnio\COPYING"
-  File "${STAGE}\pawnio\PawnIO_setup.exe"
   SetOutPath "$INSTDIR"
   ; settings.json / window-state.json / widget-window-state.json 不安装、不覆盖：
   ; 原目录覆盖升级直接读回旧配置（应用数据落 exe 同目录，见 AGENTS.md 铁律）
-  ; PawnIO 驱动缺失时静默安装官方安装器（已装跳过，不降级/不覆盖现有版本）；
-  ; 卸载 HWDash 不卸载 PawnIO（其他工具如 FanControl/LHM 也在用）
-  ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\PawnIO" "ImagePath"
-  ${If} $0 == ""
-    DetailPrint "未检测到 PawnIO 驱动，正在静默安装…"
-    ExecWait '"$INSTDIR\pawnio\PawnIO_setup.exe" -install -silent' $1
-    ${If} $1 == 3010
-      MessageBox MB_OK|MB_ICONINFORMATION "PawnIO 驱动已安装，需要重启后内核传感器（CPU 温度/主板/内存条温度）才能显示。"
-    ${ElseIf} $1 != 0
-      MessageBox MB_OK|MB_ICONEXCLAMATION "PawnIO 驱动安装失败（错误码 $1），内核传感器将显示缺失，其余功能正常。可稍后手动运行 $INSTDIR\pawnio\PawnIO_setup.exe。"
-    ${EndIf}
+  ; PawnIO 驱动由 HWDash.exe 首次运行时检测缺失自动静默安装（安装器已嵌入）
   ${EndIf}
   WriteRegStr HKLM "Software\HWDash" "InstallDir" "$INSTDIR"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HWDash" "DisplayName" "HWDash"

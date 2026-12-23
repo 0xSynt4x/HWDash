@@ -1,6 +1,6 @@
 [package]
 name = "hwdash-native"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 description = "HWDash native Win32 frontend (Direct2D software rendering)"
 license = "MIT"
