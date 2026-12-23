@@ -303,7 +303,7 @@ impl SettingsUi {
             &format!("{:.2}×", self.draft.zoom_clamped()),
             &TextStyle::new(12.0 * fs, c.accent)
                 .align(TextAlign::Right)
-                .family(FontFamily::Mono),
+                .family(FontFamily::Digital),
         );
 
         // 卡片名称（三字段，EDIT 覆盖）
@@ -433,7 +433,7 @@ impl SettingsUi {
             &format!("{}%", trim_num(self.draft.card_palette.strength)),
             &TextStyle::new(12.0 * fs, c.accent)
                 .align(TextAlign::Right)
-                .family(FontFamily::Mono),
+                .family(FontFamily::Digital),
         );
 
         // 五色：色块 + 标签 + hex 字段（EDIT 覆盖）

@@ -936,7 +936,7 @@ fn draw_header(r: &mut Renderer, ctx: &Ctx, canvas_w: f32) {
         r,
         RectF::new(tx, y + 2.0, weather_text_w, 22.0),
         &temp,
-        style(18.0, ctx.theme.muted, FontFamily::Mono),
+        style(18.0, ctx.theme.muted, FontFamily::Digital),
     );
     let city_label = if stale {
         format!("{city} · 过期")
@@ -966,7 +966,7 @@ fn draw_header(r: &mut Renderer, ctx: &Ctx, canvas_w: f32) {
         r,
         RectF::new(clock_right - clock_w, y + 38.0, clock_w, 16.0),
         &fmt_date(year, month, day),
-        style(13.0, ctx.theme.muted, FontFamily::Mono).align(TextAlign::Right),
+        style(13.0, ctx.theme.muted, FontFamily::Digital).align(TextAlign::Right),
     );
 
     // 底边框（border-color 50%）。
