@@ -92,8 +92,9 @@ mod imp {
         D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
     };
     use windows::Win32::Graphics::DirectWrite::{
-        DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
-        IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
+        DWriteCreateFactory, IDWriteFactory, IDWriteFactory3, IDWriteFactory5,
+        IDWriteFontCollection, IDWriteInMemoryFontFileLoader, IDWriteTextFormat, IDWriteTextLayout,
+        DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_SIMULATIONS_NONE, DWRITE_FONT_STRETCH_NORMAL,
         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
         DWRITE_WORD_WRAPPING_NO_WRAP,
@@ -146,6 +147,11 @@ mod imp {
         /// RenderTarget + 一块 DIB，不再各建图形设备。
         static FACTORIES: RefCell<Option<(ID2D1Factory, IDWriteFactory)>> =
             const { RefCell::new(None) };
+        /// Digital-7 嵌入字体集合 + loader（loader 必须与集合同寿，
+        /// 否则内存字体文件失效）。None = 加载失败，Digital 回落 Consolas。
+        static DIGITAL_FONT: RefCell<
+            Option<Option<(IDWriteInMemoryFontFileLoader, IDWriteFontCollection)>>,
+        > = const { RefCell::new(None) };
     }
 
     pub fn dib_bytes() -> u64 {
@@ -166,6 +172,49 @@ mod imp {
             *slot = Some((d2d.clone(), dwrite.clone()));
             Ok((d2d, dwrite))
         })
+    }
+
+    /// Digital-7 Mono 嵌入字体（freeware，署名见 resources/fonts/NOTICE.md）：
+    /// IDWriteFactory5 内存加载器建自定义集合，不落盘、不装系统字体。
+    /// 任一步失败返回 None，调用方回落 Consolas。
+    fn digital_collection(dwrite: &IDWriteFactory) -> Option<IDWriteFontCollection> {
+        DIGITAL_FONT.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(load_digital_font(dwrite));
+            }
+            slot.as_ref().unwrap().as_ref().map(|(_, c)| c.clone())
+        })
+    }
+
+    fn load_digital_font(
+        dwrite: &IDWriteFactory,
+    ) -> Option<(IDWriteInMemoryFontFileLoader, IDWriteFontCollection)> {
+        use windows::core::Interface;
+        static FONT: &[u8] = include_bytes!("../resources/fonts/digital-7-mono.ttf");
+        let factory5: IDWriteFactory5 = dwrite.cast().ok()?;
+        let factory3: IDWriteFactory3 = dwrite.cast().ok()?;
+        unsafe {
+            let loader = factory5.CreateInMemoryFontFileLoader().ok()?;
+            dwrite.RegisterFontFileLoader(&loader).ok()?;
+            let file = loader
+                .CreateInMemoryFontFileReference(
+                    dwrite,
+                    FONT.as_ptr() as *const core::ffi::c_void,
+                    FONT.len() as u32,
+                    None::<&windows::core::IUnknown>,
+                )
+                .ok()?;
+            let builder = factory3.CreateFontSetBuilder().ok()?;
+            let face_ref = factory3
+                .CreateFontFaceReference(&file, 0, DWRITE_FONT_SIMULATIONS_NONE)
+                .ok()?;
+            builder.AddFontFaceReference2(&face_ref).ok()?;
+            let set = builder.CreateFontSet().ok()?;
+            let collection = factory3.CreateFontCollectionFromFontSet(&set).ok()?;
+            let collection: IDWriteFontCollection = collection.cast().ok()?;
+            Some((loader, collection))
+        }
     }
 
     /// 一次 push_clip_rounded 的实际实现，pop 时按种配对清理。
@@ -788,27 +837,33 @@ mod imp {
             if self.formats.len() > 256 {
                 self.formats.clear();
             }
-            // Digital 暂用 Consolas：Digital-7 嵌入字体（AddFontResourceEx /
-            // IDWriteFontCollectionLoader）留待 Windows 实机 spike 验证后接入。
+            // Digital 用嵌入的 Digital-7 Mono（七段数码管字形偏小，
+            // 字号放大 1.25 倍对齐原 Consolas 视觉高度）；集合加载
+            // 失败回落 Consolas。中文/标签仍走 Ui/Mono 系统字体。
+            let digital = matches!(style.family, FontFamily::Digital)
+                .then(|| digital_collection(&self.dwrite))
+                .flatten();
             let families: &[&str] = match style.family {
                 FontFamily::Ui => &["Microsoft YaHei UI", "Segoe UI", "Microsoft YaHei"],
+                FontFamily::Digital if digital.is_some() => &["Digital-7 Mono"],
                 FontFamily::Mono | FontFamily::Digital => {
                     &["Consolas", "Segoe UI", "Microsoft YaHei UI"]
                 }
             };
-            let weight = if style.bold {
+            let weight = if style.bold && digital.is_none() {
                 DWRITE_FONT_WEIGHT_BOLD
             } else {
                 DWRITE_FONT_WEIGHT_NORMAL
             };
-            let size = (size_key as f32 / 2.0).max(1.0);
+            let size =
+                (size_key as f32 / 2.0).max(1.0) * if digital.is_some() { 1.25 } else { 1.0 };
             let locale = wide("zh-CN");
             let create = |name: &str| {
                 let name = wide(name);
                 unsafe {
                     self.dwrite.CreateTextFormat(
                         PCWSTR(name.as_ptr()),
-                        None::<&IDWriteFontCollection>,
+                        digital.as_ref(),
                         weight,
                         DWRITE_FONT_STYLE_NORMAL,
                         DWRITE_FONT_STRETCH_NORMAL,

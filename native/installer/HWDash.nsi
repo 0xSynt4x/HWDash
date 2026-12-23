@@ -13,7 +13,7 @@ SetCompressor /SOLID lzma
   !define STAGE "..\dist-native"
 !endif
 !ifndef VERSION
-  !define VERSION "0.6.4"
+  !define VERSION "0.7.0"
 !endif
 
 Name "HWDash"
@@ -57,6 +57,9 @@ Section "Install"
   SetOutPath "$INSTDIR\pawnio"
   File "${STAGE}\pawnio\NOTICE.md"
   File "${STAGE}\pawnio\COPYING"
+  SetOutPath "$INSTDIR\fonts"
+  File "${STAGE}\fonts\NOTICE.md"
+  File "${STAGE}\fonts\Digital-7-readme.txt"
   SetOutPath "$INSTDIR"
   ; settings.json / window-state.json / widget-window-state.json 不安装、不覆盖：
   ; 原目录覆盖升级直接读回旧配置（应用数据落 exe 同目录，见 AGENTS.md 铁律）
@@ -88,6 +91,9 @@ Section "Uninstall"
   Delete "$INSTDIR\pawnio\NOTICE.md"
   Delete "$INSTDIR\pawnio\COPYING"
   Delete "$INSTDIR\pawnio\PawnIO_setup.exe"
+  Delete "$INSTDIR\fonts\NOTICE.md"
+  Delete "$INSTDIR\fonts\Digital-7-readme.txt"
+  RMDir "$INSTDIR\fonts"
   ; 不卸载 PawnIO 驱动：共享组件，其他工具可能在用
   RMDir "$INSTDIR\pawnio"
   ; 旧版残留文件（正常覆盖升级时已清理，此处兜底）
