@@ -13,7 +13,7 @@ SetCompressor /SOLID lzma
   !define STAGE "..\dist-native"
 !endif
 !ifndef VERSION
-  !define VERSION "0.6.3"
+  !define VERSION "0.6.4"
 !endif
 
 Name "HWDash"

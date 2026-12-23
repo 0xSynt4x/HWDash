@@ -2013,8 +2013,13 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
         WM_TIMER => {
             if wparam.0 == TIMER_ID {
                 with_app(|app| {
-                    // 时钟刷新：主窗可见且未锁时每秒重绘。
-                    if !app.locked
+                    // 时钟只显示 HH:MM：分钟变化才重绘（硬件快照 2Hz
+                    // 本就重绘，此前每秒定时器多一次全量重绘）。
+                    static LAST_MINUTE: std::sync::atomic::AtomicI64 =
+                        std::sync::atomic::AtomicI64::new(-1);
+                    let minute = (crate::contract::now_ms() / 60_000) as i64;
+                    if LAST_MINUTE.swap(minute, std::sync::atomic::Ordering::Relaxed) != minute
+                        && !app.locked
                         && unsafe { IsWindowVisible(app.main_hwnd) }.as_bool()
                         && !unsafe { IsIconic(app.main_hwnd) }.as_bool()
                     {

@@ -83,9 +83,41 @@ pub fn diag_report() -> String {
     out.push_str(&win::diag_gpu());
     out.push_str("\n== frames (ETW) ==\n");
     out.push_str(&crate::frames::diag_frames(parallel_enabled()));
+    out.push_str("\n== cpu (self-test) ==\n");
+    out.push_str(&diag_cpu());
     out.push_str("\n");
     out.push_str(&crate::memdiag::diag_memory());
     out
+}
+
+/// --diag CPU 自测段：本进程连采 20 轮（首轮预热不计），报单轮
+/// 耗时 avg/p95/max 与进程 CPU 时间增量，复测优化前后可直接对比。
+/// 采样节奏不变（500ms），单轮耗时即每轮 CPU 成本的近似上限
+/// （含 NVML PCIe 驱动内观察窗等待）。
+fn diag_cpu() -> String {
+    let mut collector = Collector::new();
+    let _ = collector.collect();
+    let cpu0 = win::process_cpu_ms();
+    let wall0 = Instant::now();
+    let mut ticks: Vec<f64> = Vec::new();
+    for _ in 0..20 {
+        let t0 = Instant::now();
+        let _ = collector.collect();
+        ticks.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let wall_ms = wall0.elapsed().as_secs_f64() * 1000.0;
+    let cpu_ms = match (cpu0, win::process_cpu_ms()) {
+        (Some(a), Some(b)) => Some(b.saturating_sub(a) as f64),
+        _ => None,
+    };
+    ticks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let avg = ticks.iter().sum::<f64>() / ticks.len() as f64;
+    let p95 = ticks[(ticks.len() * 95 / 100).min(ticks.len() - 1)];
+    let max = ticks[ticks.len() - 1];
+    format!(
+        "collect_ticks=20 avg_ms={avg:.2} p95_ms={p95:.2} max_ms={max:.2} wall_ms={wall_ms:.0} process_cpu_ms={cpu_ms:?} est_cpu_pct_one_core_at_2hz={:.2}\n",
+        avg * 2.0 / 10.0
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -709,7 +741,7 @@ pub fn dmi_board_matches(product: &str) -> bool {
     norm.contains("X870AORUSELITE") || norm.contains("X870EAORUSELITE")
 }
 
-/// 硬盘温度读取路径（按盘缓存成功路径，30s 刷新时优先复用）。
+/// 硬盘温度读取路径（按盘缓存成功路径，手动刷新时优先复用）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub enum DiskTempPath {
@@ -757,12 +789,20 @@ pub struct Collector {
     prev_nic: HashMap<u32, (u64, u64, Instant)>,
     /// 上一轮硬盘累计字节：物理磁盘号 → (read, write, 时刻)。
     prev_disk: HashMap<u32, (u64, u64, Instant)>,
-    /// 盘符映射缓存（物理磁盘号 → "C:"）。非空只查一次；空表不
-    /// 永久缓存，限频重试（启动早期卷未就绪时不至于整会话无盘符）。
+    /// 盘符映射缓存（物理磁盘号 → "C:"）。只在启动首采与双击
+    /// 手动刷新时查，平时不碰卷/物理盘（保护老 SATA/机械盘）。
     disk_letters: Option<HashMap<u32, String>>,
-    disk_letters_attempt: Option<Instant>,
-    /// 硬盘温度缓存（物理磁盘号 → 项），30s 刷新，perf 保持 2Hz。
+    /// 硬盘温度缓存（物理磁盘号 → 项）：机械盘启动读一次、之后
+    /// 仅双击存储卡片刷新（绝不周期发 SMART 激活/阻止休眠）；
+    /// SSD/NVMe 周期刷新（5s，旧版口径）。
     disk_temps: HashMap<u32, DiskTempCache>,
+    /// 硬盘静态信息（枚举/型号/盘符/温度）是否已首读。
+    disks_loaded: bool,
+    /// 双击请求的一次硬盘刷新，下一轮 collect 消费。
+    disk_refresh_pending: bool,
+    /// 机械盘冻结速率（物理磁盘号 → (读, 写) MB/s）：只在启动/
+    /// 双击时更新，平时不发 perf IOCTL（旧版 HDD 永不自动读）。
+    disk_frozen_rate: HashMap<u32, (f64, f64)>,
     /// GPU 数据源（NVAPI，懒加载；加载失败/核心全失败退避重试）。
     gpu: Option<win::GpuSource>,
     gpu_attempt: Option<Instant>,
@@ -816,22 +856,39 @@ impl Collector {
         }
     }
 
+    /// 双击存储卡片：下一轮 collect 强制重读硬盘静态信息与温度。
+    pub fn request_disk_refresh(&mut self) {
+        self.disk_refresh_pending = true;
+    }
+
     /// 采一轮快照。任何子项失败只让对应键缺失/回退，绝不整体报错。
     pub fn collect(&mut self) -> HardwareSnapshot {
         let mut v: Vec<(String, String)> = Vec::with_capacity(80);
         let mut push = |k: &str, val: String| v.push((k.to_string(), val));
 
-        // ---- CPU（PawnIO：温度/电压/功耗/请求与有效频率）----
-        let cpu = self.cpu_reading();
-        // ---- 主板 SuperIO（IT8696E：Vcore/CHIP/VRM/双风扇）----
+        // ---- 主板 SuperIO 先读：Vcore 在位时 CPU 路不必再读 SMU
+        // 电压表（VCPU 口径本就是 SuperIO 优先，SMU 仅回退）----
         let board = self.board_reading();
+        let need_smu_voltage = !matches!(
+            board.as_ref().and_then(|r| r.vcore_v),
+            Some(v) if v > 0.0
+        );
+        // ---- CPU（PawnIO：温度/电压/功耗/请求与有效频率）----
+        let cpu = self.cpu_reading(need_smu_voltage);
         let bpick = |f: fn(&BoardReading) -> Option<f64>| board.as_ref().and_then(f);
         let pick = |f: fn(&CpuReading) -> Option<f64>| cpu.as_ref().and_then(f);
         push(
             "TCPU",
             pick(|r| r.temp_c).map(fmt_f0).unwrap_or_else(|| "0".into()),
         );
-        let (cpu_load, cpu_clk) = self.cpu_load_and_clock();
+        let need_win_clock = !matches!(
+            cpu.as_ref().and_then(|r| r.clock_mhz),
+            Some(v) if v > 0.0
+        ) || !matches!(
+            cpu.as_ref().and_then(|r| r.effective_mhz),
+            Some(v) if v > 0.0
+        );
+        let (cpu_load, cpu_clk) = self.cpu_load_and_clock(need_win_clock);
         // 无数据（首轮/超窗/读不到）填 "0"，与 sidecar 缺失口径一致；
         // 有数据时哪怕为 0 也按 F1 格式化。
         push(
@@ -931,7 +988,7 @@ impl Collector {
         }
 
         // ---- 硬盘 / 网卡（动态键）----
-        let disks = self.disks();
+        let disks = self.disks(); // 内部按首读/双击决定是否真读盘
         let nics = self.nics();
         drop(push);
         v.extend(disks);
@@ -948,7 +1005,7 @@ impl Collector {
         }
     }
 
-    fn cpu_reading(&mut self) -> Option<CpuReading> {
+    fn cpu_reading(&mut self, need_voltage: bool) -> Option<CpuReading> {
         if self.cpu.is_none()
             && self
                 .cpu_attempt
@@ -963,7 +1020,7 @@ impl Collector {
                 _ => None,
             };
         }
-        self.cpu.as_mut().and_then(|c| c.read())
+        self.cpu.as_mut().and_then(|c| c.read(need_voltage))
     }
 
     fn board_reading(&mut self) -> Option<BoardReading> {
@@ -1065,9 +1122,10 @@ impl Collector {
 
     /// CPU 负载 (总, 单核最高) + Windows 当前频率。首轮/计数器变化/
     /// dt 超窗（暂停恢复的长时平均）返回 None 负载，只更新基线。
-    fn cpu_load_and_clock(&mut self) -> (Option<(f64, f64)>, f64) {
+    fn cpu_load_and_clock(&mut self, need_clock: bool) -> (Option<(f64, f64)>, f64) {
         let cur = cpu_times();
-        let clock = cpu_clock_mhz();
+        // Windows 频率仅作 PawnIO 缺失回退，在位时不调 CallNtPowerInformation。
+        let clock = if need_clock { cpu_clock_mhz() } else { 0.0 };
         let now = Instant::now();
         let dt_ok = self
             .prev_cpu_at
@@ -1140,22 +1198,25 @@ impl Collector {
     }
 
     fn disks(&mut self) -> Vec<(String, String)> {
-        // 盘符映射：非空缓存只查一次；空表限频（10s）重试。
-        let letters_due = match &self.disk_letters {
-            None => true,
-            Some(map) if map.is_empty() => self
-                .disk_letters_attempt
-                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(10)),
-            Some(_) => false,
-        };
-        if letters_due {
-            self.disk_letters_attempt = Some(Instant::now());
+        // 原设计（旧 sidecar）：只有机械盘双击刷新——启动读一次，
+        // 之后双击存储卡片才再读，平时零读取、不阻止休眠（SMART
+        // 命令会反复激活老机械盘）。SSD/NVMe 保持周期读取：
+        // 温度 5s、速率 2Hz（OS 计数器 IOCTL_DISK_PERFORMANCE，
+        // diskperf 维护的累计值，不向设备发命令）。枚举/型号/
+        // 盘符只在启动与双击时查（打开 PhysicalDrive 会碰到
+        // 机械盘句柄，热插拔靠双击）。
+        let refresh = !self.disks_loaded || self.disk_refresh_pending;
+        self.disk_refresh_pending = false;
+        if refresh {
             self.disk_letters = Some(disk_letters());
         }
-        let letters = self.disk_letters.clone().unwrap_or_default();
-        let mut disks = disk_rows();
-        for d in &mut disks {
-            d.letter = letters.get(&d.number).cloned().unwrap_or_default();
+        let mut disks = disk_rows(refresh);
+        if let Some(letters) = &self.disk_letters {
+            for d in &mut disks {
+                if let Some(letter) = letters.get(&d.number) {
+                    d.letter.clone_from(letter);
+                }
+            }
         }
         disks.sort_by(|a, b| match (a.letter.is_empty(), b.letter.is_empty()) {
             (false, false) => a.letter.cmp(&b.letter),
@@ -1164,47 +1225,67 @@ impl Collector {
             (true, true) => a.model.cmp(&b.model),
         });
         let now = Instant::now();
-        // 基线/温度缓存只保留当前磁盘集合。
         self.prev_disk
             .retain(|number, _| disks.iter().any(|d| d.number == *number));
         self.disk_temps
             .retain(|number, _| disks.iter().any(|d| d.number == *number));
+        self.disk_frozen_rate
+            .retain(|number, _| disks.iter().any(|d| d.number == *number));
         let mut out = Vec::new();
         for (i, d) in disks.iter().take(8).enumerate() {
             let idx = i + 1;
-            let (r_mbs, w_mbs) = match (d.read_bytes, d.write_bytes, self.prev_disk.get(&d.number))
-            {
-                (Some(r), Some(w), Some(&(pr, pw, at))) => {
-                    let dt = now.duration_since(at).as_secs_f64();
-                    (
-                        counter_rate(pr, r, dt) / 1_048_576.0,
-                        counter_rate(pw, w, dt) / 1_048_576.0,
-                    )
+            let (r_mbs, w_mbs) = if d.rotational && !refresh {
+                // 机械盘平时零读取：速率冻结。
+                self.disk_frozen_rate
+                    .get(&d.number)
+                    .copied()
+                    .unwrap_or((0.0, 0.0))
+            } else {
+                let rate = match (d.read_bytes, d.write_bytes, self.prev_disk.get(&d.number)) {
+                    (Some(r), Some(w), Some(&(pr, pw, at))) => {
+                        let dt = now.duration_since(at).as_secs_f64();
+                        // 双击刷新距上次基线太久时平均速率无意义，
+                        // 只重置基线显示 0.0（温度更新即视觉反馈）。
+                        if dt > 10.0 {
+                            (0.0, 0.0)
+                        } else {
+                            (
+                                counter_rate(pr, r, dt) / 1_048_576.0,
+                                counter_rate(pw, w, dt) / 1_048_576.0,
+                            )
+                        }
+                    }
+                    _ => (0.0, 0.0),
+                };
+                if let (Some(r), Some(w)) = (d.read_bytes, d.write_bytes) {
+                    self.prev_disk.insert(d.number, (r, w, now));
                 }
-                _ => (0.0, 0.0),
+                if d.rotational {
+                    self.disk_frozen_rate.insert(d.number, rate);
+                }
+                rate
             };
-            if let (Some(r), Some(w)) = (d.read_bytes, d.write_bytes) {
-                self.prev_disk.insert(d.number, (r, w, now));
-            }
-            // 温度 30s 刷新（成功路径+值缓存，失败负缓存同周期），
-            // perf 速率保持每轮 2Hz。
-            let temp_c = match self.disk_temps.get(&d.number) {
-                Some(cache) if cache.at.elapsed() < std::time::Duration::from_secs(30) => {
-                    cache.temp_c
-                }
-                cached => {
-                    let preferred = cached.and_then(|c| c.path);
-                    let (temp_c, path) = win::disk_temperature_for(d.number, d.bus, preferred);
-                    self.disk_temps.insert(
-                        d.number,
-                        DiskTempCache {
-                            temp_c,
-                            path,
-                            at: Instant::now(),
-                        },
-                    );
-                    temp_c
-                }
+            // 温度：机械盘仅首读/双击真读；SSD/NVMe 每 5s 周期读。
+            let temp_due = refresh
+                || (!d.rotational
+                    && self
+                        .disk_temps
+                        .get(&d.number)
+                        .is_none_or(|c| c.at.elapsed() >= std::time::Duration::from_secs(5)));
+            let temp_c = if temp_due {
+                let preferred = self.disk_temps.get(&d.number).and_then(|c| c.path);
+                let (temp_c, path) = win::disk_temperature_for(d.number, d.bus, preferred);
+                self.disk_temps.insert(
+                    d.number,
+                    DiskTempCache {
+                        temp_c,
+                        path,
+                        at: Instant::now(),
+                    },
+                );
+                temp_c
+            } else {
+                self.disk_temps.get(&d.number).and_then(|c| c.temp_c)
             };
             out.push((format!("SDISK{idx}NAME"), d.model.clone()));
             out.push((format!("SDISK{idx}LETTER"), d.letter.clone()));
@@ -1215,10 +1296,10 @@ impl Collector {
             out.push((format!("SDISK{idx}R"), fmt_f1(r_mbs)));
             out.push((format!("SDISK{idx}W"), fmt_f1(w_mbs)));
         }
+        self.disks_loaded = true;
         out
     }
 }
-
 struct NicRow {
     index: u32,
     name: String,
@@ -1232,6 +1313,8 @@ struct DiskRow {
     letter: String,
     /// STORAGE_BUS_TYPE（温度路径选择用，见 bus_allows_ata_passthrough）。
     bus: u32,
+    /// 机械盘（seek penalty）：平时零读取，速率冻结。
+    rotational: bool,
     read_bytes: Option<u64>,
     write_bytes: Option<u64>,
 }
@@ -1409,6 +1492,23 @@ mod win {
     }
 
     pub fn primary_ip() -> String {
+        // IP 变化不敏感：10s 缓存，避免每轮 GetAdaptersAddresses 全枚举。
+        static CACHE: std::sync::Mutex<Option<(Instant, String)>> = std::sync::Mutex::new(None);
+        if let Ok(guard) = CACHE.lock() {
+            if let Some((at, ip)) = guard.as_ref() {
+                if at.elapsed() < std::time::Duration::from_secs(10) {
+                    return ip.clone();
+                }
+            }
+        }
+        let ip = primary_ip_uncached();
+        if let Ok(mut guard) = CACHE.lock() {
+            *guard = Some((Instant::now(), ip.clone()));
+        }
+        ip
+    }
+
+    fn primary_ip_uncached() -> String {
         unsafe {
             let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
             // 缓冲按 usize 分配保证 IP_ADAPTER_ADDRESSES 对齐要求；
@@ -1630,30 +1730,91 @@ mod win {
         map
     }
 
-    pub fn disk_rows() -> Vec<DiskRow> {
-        let mut out = Vec::new();
-        for number in 0..16u32 {
-            let Some(h) = open_device(&format!("\\\\.\\PhysicalDrive{number}")) else {
-                continue;
-            };
-            let (model, bus) = disk_model_bus(h);
-            // 温度不在此每轮读：上层按盘 30s 缓存刷新
-            // （disk_temperature_for），perf 保持 2Hz。
-            let (read_bytes, write_bytes) = disk_perf(h);
-            unsafe { CloseHandle(h) };
-            if model.is_empty() && read_bytes.is_none() {
-                continue;
+    /// 已枚举磁盘缓存：只在启动首读/双击刷新（refresh=true）时
+    /// 打开 PhysicalDrive 枚举型号/总线/机械盘判定；平时绝不
+    /// 打开句柄、不重枚举（热插拔靠双击）。固态盘速率每轮走
+    /// 常开句柄的 IOCTL_DISK_PERFORMANCE——diskperf 驱动维护的
+    /// OS 累计计数器，不向设备发命令、不唤醒盘；机械盘平时
+    /// 连 perf 也不发（read/write=None，上层用冻结速率）。
+    struct CachedDisk {
+        number: u32,
+        model: String,
+        bus: u32,
+        rotational: bool,
+        handle: isize,
+    }
+    static DISK_CACHE: std::sync::Mutex<Option<Vec<CachedDisk>>> = std::sync::Mutex::new(None);
+
+    pub fn disk_rows(refresh: bool) -> Vec<DiskRow> {
+        let mut guard = DISK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if refresh || guard.is_none() {
+            if let Some(old) = guard.take() {
+                for d in old {
+                    unsafe { CloseHandle(d.handle) };
+                }
             }
-            out.push(DiskRow {
-                number,
-                model,
-                letter: String::new(),
-                bus,
-                read_bytes,
-                write_bytes,
-            });
+            let mut disks = Vec::new();
+            for number in 0..16u32 {
+                let Some(handle) = open_device(&format!(r"\\.\PhysicalDrive{number}")) else {
+                    continue;
+                };
+                let (model, bus) = disk_model_bus(handle);
+                let (read_bytes, _) = disk_perf(handle);
+                if model.is_empty() && read_bytes.is_none() {
+                    unsafe { CloseHandle(handle) };
+                    continue;
+                }
+                let rotational = disk_rotational(handle, bus);
+                disks.push(CachedDisk {
+                    number,
+                    model,
+                    bus,
+                    rotational,
+                    handle,
+                });
+            }
+            *guard = Some(disks);
         }
-        out
+        let disks = guard.as_ref().unwrap();
+        disks
+            .iter()
+            .map(|d| {
+                // 机械盘仅刷新轮读 perf；固态每轮读 OS 计数器。
+                let (read_bytes, write_bytes) = if d.rotational && !refresh {
+                    (None, None)
+                } else {
+                    disk_perf(d.handle)
+                };
+                DiskRow {
+                    number: d.number,
+                    model: d.model.clone(),
+                    letter: String::new(),
+                    bus: d.bus,
+                    rotational: d.rotational,
+                    read_bytes,
+                    write_bytes,
+                }
+            })
+            .collect()
+    }
+
+    /// 机械盘判定：StorageDeviceSeekPenaltyProperty（PropertyId=7）
+    /// 的 IncursSeekPenalty。NVMe 直接非机械；查不到按机械盘
+    /// 保守处理（宁可少读，不可误激活老盘）。
+    fn disk_rotational(handle: isize, bus: u32) -> bool {
+        if bus == 17 {
+            return false;
+        }
+        // STORAGE_PROPERTY_QUERY{ PropertyId=7, QueryType=0 }
+        let mut query = [0u8; 12];
+        query[0..4].copy_from_slice(&7u32.to_le_bytes());
+        let mut out = [0u8; 16];
+        match ioctl(handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut out) {
+            // DEVICE_SEEK_PENALTY_DESCRIPTOR: Version/Size u32 +
+            // IncursSeekPenalty BOOLEAN @8。
+            Some(n) if n >= 9 => out[8] != 0,
+            _ => true,
+        }
     }
 
     /// 型号 + 总线类型（STORAGE_DEVICE_DESCRIPTOR：ProductIdOffset +16，
@@ -1684,7 +1845,7 @@ mod win {
         )
     }
 
-    /// 硬盘温度（上层 30s 缓存刷新时调用）：优先复用上次成功路径，
+    /// 硬盘温度（仅启动首读/双击刷新时调用）：优先复用上次成功路径，
     /// 失败再走全链；返回 (温度, 成功路径)。路径集合按总线：
     /// NVMe=属性查询→健康日志；ATA 类总线=属性查询→PREDICT_FAILURE
     /// →ATA pass-through→SMART_RCV→SAT16/12（实机 AMD SATA 顺序，
@@ -2219,7 +2380,7 @@ mod win {
 
     /// --diag GPU 段：各 NVAPI 接口返回码与原始值 + NVML 功耗/PCIe。
     pub fn diag_gpu() -> String {
-        let Some(api) = NvApi::load() else {
+        let Some(mut api) = NvApi::load() else {
             return "nvapi=load failed\n".into();
         };
         let mut out = format!(
@@ -2267,7 +2428,44 @@ mod win {
         out
     }
 
+    /// 本进程累计 CPU 时间 ms（kernel+user，diag 自测用）。
+    pub fn process_cpu_ms() -> Option<u64> {
+        #[repr(C)]
+        #[derive(Default)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn GetProcessTimes(
+                process: isize,
+                creation: *mut FileTime,
+                exit: *mut FileTime,
+                kernel: *mut FileTime,
+                user: *mut FileTime,
+            ) -> i32;
+        }
+        let (mut c, mut e, mut k, mut u) = (
+            FileTime::default(),
+            FileTime::default(),
+            FileTime::default(),
+            FileTime::default(),
+        );
+        let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) };
+        if ok == 0 {
+            return None;
+        }
+        let to_ms = |ft: &FileTime| (((ft.high as u64) << 32) | ft.low as u64) / 10_000;
+        Some(to_ms(&k) + to_ms(&u))
+    }
+
     pub fn is_admin() -> bool {
+        static ADMIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ADMIN.get_or_init(is_admin_uncached)
+    }
+
+    fn is_admin_uncached() -> bool {
         #[link(name = "advapi32")]
         extern "system" {
             fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
@@ -2609,6 +2807,8 @@ mod win {
         processors: Vec<(u16, u8)>,
         bus_mhz: f64,
         prev_energy: Option<(u32, Instant)>,
+        /// 能量单位（静态 MSR，只读一次）。
+        energy_unit: Option<f64>,
         prev_aperf: Vec<Option<u64>>,
         prev_aperf_at: Option<Instant>,
         last_temp: Option<(Instant, f64)>,
@@ -2651,6 +2851,7 @@ mod win {
                     processors,
                     bus_mhz,
                     prev_energy: None,
+                    energy_unit: None,
                     prev_aperf: vec![None; count],
                     prev_aperf_at: None,
                     last_temp: None,
@@ -2659,7 +2860,7 @@ mod win {
             )
         }
 
-        pub fn read(&mut self) -> Option<super::CpuReading> {
+        pub fn read(&mut self, need_voltage: bool) -> Option<super::CpuReading> {
             let now = Instant::now();
             let mut r = super::CpuReading::default();
 
@@ -2668,7 +2869,9 @@ mod win {
                 if let Some(t) = self.zen.smn(0x0005_9800).and_then(super::amd_tctl_c) {
                     self.last_temp = Some((now, t));
                 }
-                r.voltage_v = self.smu_voltage();
+                if need_voltage {
+                    r.voltage_v = self.smu_voltage();
+                }
             }
             r.temp_c = self
                 .last_temp
@@ -2676,11 +2879,12 @@ mod win {
                 .map(|(_, t)| t);
 
             // 封装功耗：能量计数器差分（首轮只有基线）。
-            let unit = self
-                .zen
-                .msr(0xc001_0299)
-                .map(super::amd_energy_unit)
-                .unwrap_or(0.0);
+            let unit = *self.energy_unit.get_or_insert_with(|| {
+                self.zen
+                    .msr(0xc001_0299)
+                    .map(super::amd_energy_unit)
+                    .unwrap_or(0.0)
+            });
             if let Some(raw) = self.zen.msr(0xc001_029b) {
                 if let Some((prev, at)) = self.prev_energy.replace((raw as u32, now)) {
                     r.power_w = super::energy_watts(
@@ -2765,16 +2969,21 @@ mod win {
                     return None;
                 }
             }
-            let cells = bytes.min(4096).div_ceil(8);
+            // 只读电压通道覆盖到的表前缀，不整表读+Vec 转换。
+            let need_floats = match version {
+                0x0062_0105 => 309 + 8,
+                0x0062_0205 => 317 + 16,
+                _ => 64,
+            };
+            let cells = (need_floats * 4).min(bytes).div_ceil(8);
             let mut raw = [0u64; 512];
             if !module.call(b"ioctl_read_pm_table", &[], &mut raw[..cells]) {
                 return None;
             }
-            let table: Vec<f32> = raw[..cells]
-                .iter()
-                .flat_map(|v| [f32::from_bits(*v as u32), f32::from_bits((v >> 32) as u32)])
-                .collect();
-            super::smu_core_voltage(version, &table)
+            // u64 格内两 f32 小端排布与表布局一致，直接借用为 f32 切片。
+            let table: &[f32] =
+                unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<f32>(), cells * 2) };
+            super::smu_core_voltage(version, table)
         }
     }
 
@@ -3055,6 +3264,9 @@ mod win {
         memory_info_ex: Option<unsafe extern "C" fn(Dev, *mut u64) -> i32>,
         /// 热传感器掩码（加载时逐位探测的最大可用掩码，LHM 同法）。
         thermal_mask: u32,
+        /// ThermalSettings 连续无温度的下次重试时刻（Blackwell 该
+        /// 接口恒回 0，每轮白调；无温度时 60s 才重试一次）。
+        thermal_settings_retry: Option<Instant>,
     }
 
     impl NvApi {
@@ -3147,6 +3359,7 @@ mod win {
                     tach_reading: get(0x5F60_8315).map(|p| std::mem::transmute(p)),
                     memory_info_ex: get(0xC059_9498).map(|p| std::mem::transmute(p)),
                     thermal_mask,
+                    thermal_settings_retry: None,
                 })
             }
         }
@@ -3172,22 +3385,28 @@ mod win {
             thermal_call(f, self.handle, self.thermal_mask)
         }
 
-        fn read(&self) -> GpuReading {
-            let mut r = GpuReading {
-                name: self.name.clone(),
-                ..Default::default()
-            };
+        fn read(&mut self) -> GpuReading {
+            let mut r = GpuReading::default();
             // 温度：ThermalSettings（68B v2，target=All(15) 需第二参，
             // 走专用签名）；Blackwell 该接口可能回 0，回退热传感器[1]
             // （LHM 同处理）。
-            if let Some(f) = self.thermal_settings {
-                let f: unsafe extern "C" fn(Dev, i32, *mut u32) -> i32 =
-                    unsafe { std::mem::transmute(f) };
-                let mut words = [0u32; 17];
-                words[0] = super::nvapi_version(68, 2);
-                words[1] = 3;
-                if unsafe { f(self.handle, 15, words.as_mut_ptr()) } == 0 {
-                    r.temp_c = super::thermal_settings_core_temp(&words);
+            let settings_due = self
+                .thermal_settings_retry
+                .is_none_or(|at| Instant::now() >= at);
+            if settings_due {
+                if let Some(f) = self.thermal_settings {
+                    let f: unsafe extern "C" fn(Dev, i32, *mut u32) -> i32 =
+                        unsafe { std::mem::transmute(f) };
+                    let mut words = [0u32; 17];
+                    words[0] = super::nvapi_version(68, 2);
+                    words[1] = 3;
+                    if unsafe { f(self.handle, 15, words.as_mut_ptr()) } == 0 {
+                        r.temp_c = super::thermal_settings_core_temp(&words);
+                    }
+                }
+                if r.temp_c.is_none() {
+                    self.thermal_settings_retry =
+                        Some(Instant::now() + std::time::Duration::from_secs(60));
                 }
             }
             let temps = self.thermal_temps();
@@ -3572,7 +3791,7 @@ mod win {
     pub fn disk_letters() -> HashMap<u32, String> {
         HashMap::new()
     }
-    pub fn disk_rows() -> Vec<DiskRow> {
+    pub fn disk_rows(_refresh: bool) -> Vec<DiskRow> {
         Vec::new()
     }
     pub fn disk_temperature_for(
@@ -3594,6 +3813,9 @@ mod win {
     pub fn is_admin() -> bool {
         false
     }
+    pub fn process_cpu_ms() -> Option<u64> {
+        None
+    }
     pub fn diag_disks() -> String {
         "diag-disks: windows only\n".into()
     }
@@ -3602,7 +3824,7 @@ mod win {
         pub fn load() -> (Option<Self>, &'static str) {
             (None, "unknown")
         }
-        pub fn read(&mut self) -> Option<super::CpuReading> {
+        pub fn read(&mut self, _need_voltage: bool) -> Option<super::CpuReading> {
             None
         }
     }

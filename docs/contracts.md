@@ -58,8 +58,13 @@
 ### 动态键
 
 - 硬盘（最多 8 块，按盘符排序）：`SDISK{1..8}NAME` 型号、
-  `SDISK{1..8}LETTER` 盘符、`TDISK{1..8}` 温度 °C（F0，30 s
-  刷新）、`SDISK{1..8}R` / `SDISK{1..8}W` 读写速率 MB/s（F1）。
+  `SDISK{1..8}LETTER` 盘符、`TDISK{1..8}` 温度 °C（F0）、
+  `SDISK{1..8}R` / `SDISK{1..8}W` 读写速率 MB/s（F1）。
+  读取频率（保护老机械盘，原设计）：机械盘（seek-penalty
+  旋转介质判定，查不到按机械盘保守处理）只在启动时读一次，
+  之后双击存储卡片才刷新温度/速率，平时零读取、不阻止休眠；
+  SSD/NVMe 周期读取（温度 5 s、速率 2 Hz 走 OS 计数器）。
+  枚举/型号/盘符只在启动与双击时查，热插拔靠双击。
   温度路径：NVMe 健康日志 / Windows 温度查询，SATA 走 SMART
   （predict-failure、ATA pass-through、SAT 多路径回退）。
 - 网卡（按名称排序）：`SNIC{1..n}NAME`、`SNIC{1..n}DLRATE` /

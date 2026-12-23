@@ -11,7 +11,7 @@
 use crate::contract::{now_ms, AppMsg, HardwareSnapshot, Weather, WM_APP_HARDWARE, WM_APP_WEATHER};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// 硬件采集节奏。
@@ -254,6 +254,9 @@ pub struct PollControl {
     immediate_request: AtomicBool,
     /// HDD 请求的发出时刻：排队超过 HDD_REQUEST_MAX_AGE 未执行则丢弃。
     hdd_requested_at: Mutex<Option<Instant>>,
+    /// 唤醒条件变量：状态变化（暂停/恢复/HDD/天气目标/停机）即通知，
+    /// 轮询/天气线程睡到下一拍而非 50ms 轮询醒来（20Hz 空转唤醒）。
+    wake: (Mutex<()>, Condvar),
 }
 
 impl PollControl {
@@ -266,6 +269,7 @@ impl PollControl {
             hwnd: AtomicIsize::new(0),
             immediate_request: AtomicBool::new(false),
             hdd_requested_at: Mutex::new(None),
+            wake: (Mutex::new(()), Condvar::new()),
         }
     }
 
@@ -273,12 +277,24 @@ impl PollControl {
     /// 轮询线程在 ≤50ms 内醒来立即请求一次，不等退避剩余时间。
     /// 重复 set_paused(false)（窗口层 recompute_pause 会频繁调用）
     /// 不重复触发立即请求，避免绕过退避高频采集。
+    fn notify(&self) {
+        let _guard = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.wake.1.notify_all();
+    }
+
+    /// 睡 dur 或被状态变化唤醒（虚假唤醒由调用方循环复查状态）。
+    fn wait(&self, dur: Duration) {
+        let guard = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.wake.1.wait_timeout(guard, dur);
+    }
+
     pub fn set_paused(&self, paused: bool) {
         if paused {
             self.paused.store(true, Ordering::SeqCst);
         } else if self.paused.swap(false, Ordering::SeqCst) {
             self.immediate_request.store(true, Ordering::SeqCst);
         }
+        self.notify();
     }
 
     /// 请求一次硬盘手动刷新（双击硬盘卡片）；轮询线程优先于常规轮询执行。
@@ -289,6 +305,7 @@ impl PollControl {
             *guard = Some(Instant::now());
         }
         self.hdd_request.store(true, Ordering::SeqCst);
+        self.notify();
     }
 
     /// 设置天气省/市；目标变化时天气线程立即请求，之后每 10 分钟一次。
@@ -298,6 +315,7 @@ impl PollControl {
         if let Ok(mut guard) = self.weather_target.lock() {
             *guard = Some((province.to_string(), city.to_string()));
         }
+        self.notify();
     }
 
     /// 清除投递目标窗口：窗口销毁前调用。之后 post 一律丢弃，
@@ -308,6 +326,7 @@ impl PollControl {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.notify();
     }
 
     /// 把结果投递到目标窗口：发送前检查 stop 与 hwnd!=0，
@@ -388,7 +407,12 @@ pub fn spawn_poller(hwnd: isize, control: Arc<PollControl>) -> Option<std::threa
 fn collect_guarded(
     collector: &mut crate::collector::Collector,
     consecutive_panics: &mut u32,
+    refresh_disks: bool,
 ) -> (Result<HardwareSnapshot, String>, Duration) {
+    if refresh_disks {
+        // 双击存储卡片：本轮强制重读硬盘（平时硬盘零周期读取）。
+        collector.request_disk_refresh();
+    }
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| collector.collect())) {
         Ok(snap) => {
             *consecutive_panics = 0;
@@ -427,7 +451,7 @@ fn poller_loop(control: &PollControl) {
         // 暂停（锁屏/全部窗口隐藏）：不采集，50ms 检查恢复与停机。
         // HDD/立即请求标记保留，恢复后处理（HDD 过期则丢弃，见下）。
         if control.paused.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(50));
+            control.wait(Duration::from_secs(3600));
             continue;
         }
         // 恢复可见的立即请求：不等原节奏/退避剩余时间。
@@ -448,8 +472,9 @@ fn poller_loop(control: &PollControl) {
             {
                 continue;
             }
-            // HDD 手动刷新即采一轮全量快照（同常规采集）。
-            let (result, panic_backoff) = collect_guarded(&mut collector, &mut collector_panics);
+            // HDD 手动刷新：全量快照 + 强制重读硬盘静态/温度。
+            let (result, panic_backoff) =
+                collect_guarded(&mut collector, &mut collector_panics, true);
             control.post(WM_APP_HARDWARE, AppMsg::HddRefresh(result));
             // 无论成败，常规轮询至少等一个节奏，避免紧跟一次重复采集；
             // collector panic 时按退避延后。
@@ -460,7 +485,8 @@ fn poller_loop(control: &PollControl) {
         // 2) 硬件轮询到期。
         if Instant::now() >= next_hardware_due {
             let started = Instant::now();
-            let (result, panic_backoff) = collect_guarded(&mut collector, &mut collector_panics);
+            let (result, panic_backoff) =
+                collect_guarded(&mut collector, &mut collector_panics, false);
             match &result {
                 Ok(_) => {
                     // 按采集开始时刻计节奏：单轮慢于 500ms 时下一拍紧跟，
@@ -476,12 +502,9 @@ fn poller_loop(control: &PollControl) {
             continue;
         }
 
-        // 空闲等待：睡到下一拍，但 ≤50ms 检查一次停机/暂停/HDD/立即请求，
-        // 退避等待因此可被 set_paused(false) 在 50ms 内唤醒。
-        let wait = next_hardware_due
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(50));
-        std::thread::sleep(wait.max(Duration::from_millis(1)));
+        // 空闲等待：睡到下一拍，停机/暂停/HDD/立即请求经条件变量即时唤醒。
+        let wait = next_hardware_due.saturating_duration_since(Instant::now());
+        control.wait(wait.max(Duration::from_millis(1)));
     }
 }
 
@@ -510,14 +533,14 @@ fn weather_loop(control: &PollControl) {
                 last_weather = None;
                 control.post(WM_APP_WEATHER, AppMsg::WeatherCleared);
             }
-            std::thread::sleep(Duration::from_millis(50));
+            control.wait(Duration::from_secs(3600));
             continue;
         };
         had_target = true;
 
         // 暂停时不请求天气（与旧版一致）；目标变化在恢复后立即生效。
         if control.paused.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(50));
+            control.wait(Duration::from_secs(3600));
             continue;
         }
 
@@ -526,7 +549,10 @@ fn weather_loop(control: &PollControl) {
                 .map(|at| at.elapsed() >= WEATHER_INTERVAL)
                 .unwrap_or(true);
         if !due {
-            std::thread::sleep(Duration::from_millis(50));
+            let wait = attempted_at
+                .map(|at| WEATHER_INTERVAL.saturating_sub(at.elapsed()))
+                .unwrap_or(Duration::from_secs(1));
+            control.wait(wait.max(Duration::from_millis(1)));
             continue;
         }
 

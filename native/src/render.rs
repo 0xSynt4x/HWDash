@@ -93,9 +93,10 @@ mod imp {
     };
     use windows::Win32::Graphics::DirectWrite::{
         DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
-        DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
-        DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+        IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
     };
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
@@ -267,6 +268,9 @@ mod imp {
         /// 复用的裁剪 layer（避免每帧每卡新建中间表面）。
         layer_cache: Vec<ID2D1Layer>,
         formats: HashMap<(u8, bool, i32), IDWriteTextFormat>,
+        /// 文本布局缓存（格式键+文本+盒尺寸 → layout+度量）：标签与
+        /// 重复数值不再每帧 CreateTextLayout。超 512 清空重建。
+        layouts: HashMap<((u8, bool, i32), String, u32, u32), (IDWriteTextLayout, f32, f32)>,
         clips: Vec<ClipEntry>,
         target: ID2D1DCRenderTarget,
         d2d_factory: ID2D1Factory,
@@ -329,6 +333,7 @@ mod imp {
                 brushes: HashMap::new(),
                 layer_cache: Vec::new(),
                 formats: HashMap::new(),
+                layouts: HashMap::new(),
                 clips: Vec::new(),
                 target,
                 d2d_factory,
@@ -762,15 +767,20 @@ mod imp {
             }
         }
 
-        fn text_format(&mut self, style: &TextStyle) -> Option<IDWriteTextFormat> {
-            // 字号取整到 0.5，避免缓存膨胀；绘制尺寸差可忽略。
+        fn format_key(style: &TextStyle) -> (u8, bool, i32) {
             let size_key = (style.size.max(1.0) * 2.0).round() as i32;
             let family_key = match style.family {
                 FontFamily::Ui => 0u8,
                 FontFamily::Mono => 1,
                 FontFamily::Digital => 2,
             };
-            let key = (family_key, style.bold, size_key);
+            (family_key, style.bold, size_key)
+        }
+
+        fn text_format(&mut self, style: &TextStyle) -> Option<IDWriteTextFormat> {
+            // 字号取整到 0.5，避免缓存膨胀；绘制尺寸差可忽略。
+            let key = Self::format_key(style);
+            let size_key = key.2;
             if let Some(f) = self.formats.get(&key) {
                 return Some(f.clone());
             }
@@ -833,26 +843,52 @@ mod imp {
             Some(format)
         }
 
+        fn layout(
+            &mut self,
+            s: &str,
+            style: &TextStyle,
+            w: f32,
+            h: f32,
+        ) -> Option<(IDWriteTextLayout, f32, f32)> {
+            let key = (
+                Self::format_key(style),
+                s.to_string(),
+                w.to_bits(),
+                h.to_bits(),
+            );
+            if let Some(hit) = self.layouts.get(&key) {
+                return Some(hit.clone());
+            }
+            let format = self.text_format(style)?;
+            let text: Vec<u16> = s.encode_utf16().collect();
+            let layout = unsafe { self.dwrite.CreateTextLayout(&text, &format, w, h) }.ok()?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            let _ = unsafe { layout.GetMetrics(&mut metrics) };
+            let entry = (layout, metrics.width, metrics.height);
+            if self.layouts.len() > 512 {
+                self.layouts.clear();
+            }
+            self.layouts.insert(key, entry.clone());
+            Some(entry)
+        }
+
         /// 在 rect 内按 align 水平对齐、垂直居中绘制单行文本（超出省略号截断）。
         pub fn text(&mut self, rect: RectF, s: &str, style: &TextStyle) {
             if self.failed || s.is_empty() || rect.w <= 0.0 || rect.h <= 0.0 {
                 return;
             }
-            let (Some(format), Some(brush)) = (self.text_format(style), self.brush(style.color))
-            else {
+            let Some(brush) = self.brush(style.color) else {
                 return;
             };
-            let text: Vec<u16> = s.encode_utf16().collect();
-            let layout = unsafe { self.dwrite.CreateTextLayout(&text, &format, rect.w, rect.h) };
-            let Ok(layout) = layout else { return };
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            let _ = unsafe { layout.GetMetrics(&mut metrics) };
+            let Some((layout, width, height)) = self.layout(s, style, rect.w, rect.h) else {
+                return;
+            };
             let x = match style.align {
                 TextAlign::Left => rect.x,
-                TextAlign::Center => rect.x + (rect.w - metrics.width) / 2.0,
-                TextAlign::Right => rect.x + rect.w - metrics.width,
+                TextAlign::Center => rect.x + (rect.w - width) / 2.0,
+                TextAlign::Right => rect.x + rect.w - width,
             };
-            let y = rect.y + (rect.h - metrics.height) / 2.0;
+            let y = rect.y + (rect.h - height) / 2.0;
             unsafe {
                 self.target
                     .DrawTextLayout(v2(x, y), &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE)
@@ -861,22 +897,11 @@ mod imp {
 
         pub fn measure_text(&mut self, s: &str, style: &TextStyle) -> (f32, f32) {
             let fallback = (s.chars().count() as f32 * style.size * 0.6, style.size);
-            let Some(format) = self.text_format(style) else {
-                return fallback;
-            };
-            let text: Vec<u16> = s.encode_utf16().collect();
             // 给足宽度测自然宽；trimming 只在超宽时触发，这里不会截断。
-            let Ok(layout) = (unsafe {
-                self.dwrite
-                    .CreateTextLayout(&text, &format, 100_000.0, 100_000.0)
-            }) else {
-                return fallback;
-            };
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
-                return fallback;
+            match self.layout(s, style, 100_000.0, 100_000.0) {
+                Some((_, width, height)) => (width, height),
+                None => fallback,
             }
-            (metrics.width, metrics.height)
         }
     }
 }

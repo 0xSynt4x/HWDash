@@ -1032,6 +1032,72 @@ mod win {
         counters: Arc<EventCounters>,
     }
 
+    // TDH 属性名静态宽串：此前每事件每属性 wide() 分配 Vec，
+    // 游戏时数千事件/秒即数千次分配。
+    const NAME_HCONTEXT: &[u16] = &[
+        b'h' as u16,
+        b'C' as u16,
+        b'o' as u16,
+        b'n' as u16,
+        b't' as u16,
+        b'e' as u16,
+        b'x' as u16,
+        b't' as u16,
+        0,
+    ];
+    const NAME_DMA_SEQ: &[u16] = &[
+        b'u' as u16,
+        b'l' as u16,
+        b'Q' as u16,
+        b'u' as u16,
+        b'e' as u16,
+        b'u' as u16,
+        b'e' as u16,
+        b'S' as u16,
+        b'u' as u16,
+        b'b' as u16,
+        b'm' as u16,
+        b'i' as u16,
+        b't' as u16,
+        b'S' as u16,
+        b'e' as u16,
+        b'q' as u16,
+        b'u' as u16,
+        b'e' as u16,
+        b'n' as u16,
+        b'c' as u16,
+        b'e' as u16,
+        0,
+    ];
+    const NAME_QUEUE_SEQ: &[u16] = &[
+        b'S' as u16,
+        b'u' as u16,
+        b'b' as u16,
+        b'm' as u16,
+        b'i' as u16,
+        b't' as u16,
+        b'S' as u16,
+        b'e' as u16,
+        b'q' as u16,
+        b'u' as u16,
+        b'e' as u16,
+        b'n' as u16,
+        b'c' as u16,
+        b'e' as u16,
+        0,
+    ];
+    const NAME_BRESENT: &[u16] = &[
+        b'b' as u16,
+        b'P' as u16,
+        b'r' as u16,
+        b'e' as u16,
+        b's' as u16,
+        b'e' as u16,
+        b'n' as u16,
+        b't' as u16,
+        0,
+    ];
+
     /// TDH 按名取标量属性（QueuePacket 的 hContext 等）。
     unsafe fn tdh_scalar<T: Copy>(record: *const EVENT_RECORD, name: &[u16]) -> Option<T> {
         let desc = PROPERTY_DATA_DESCRIPTOR {
@@ -1046,6 +1112,31 @@ mod win {
             return None;
         }
         Some(std::ptr::read_unaligned(buf.as_ptr().cast::<T>()))
+    }
+
+    /// TDH 一次取 hContext(u64)+seq(u32)：单次 TdhGetProperty
+    /// 两描述符，省一半 TDH 解析调用。
+    unsafe fn tdh_context_seq(record: *const EVENT_RECORD, seq_name: &[u16]) -> Option<(u64, u32)> {
+        let descs = [
+            PROPERTY_DATA_DESCRIPTOR {
+                PropertyName: NAME_HCONTEXT.as_ptr() as u64,
+                ArrayIndex: u32::MAX,
+                Reserved: 0,
+            },
+            PROPERTY_DATA_DESCRIPTOR {
+                PropertyName: seq_name.as_ptr() as u64,
+                ArrayIndex: u32::MAX,
+                Reserved: 0,
+            },
+        ];
+        let mut buf = [0u8; 12];
+        if TdhGetProperty(record, None, &descs, &mut buf) != 0 {
+            return None;
+        }
+        Some((
+            u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            u32::from_le_bytes(buf[8..12].try_into().unwrap()),
+        ))
     }
 
     unsafe extern "system" fn event_callback(record: *mut EVENT_RECORD) {
@@ -1103,7 +1194,7 @@ mod win {
                     return;
                 }
                 if matches!(id, DXGK_CONTEXT_START | DXGK_CONTEXT_DCSTART) {
-                    if let Some(h_context) = tdh_scalar::<u64>(record, &wide("hContext")) {
+                    if let Some(h_context) = tdh_scalar::<u64>(record, NAME_HCONTEXT) {
                         // DCStart 头 pid 是采集进程而非归属进程，传 0。
                         let owner = if id == DXGK_CONTEXT_START { pid } else { 0 };
                         lock_agg(&ctx.agg).on_context_start(h_context, owner);
@@ -1117,9 +1208,7 @@ mod win {
                     } else {
                         ctx.counters.dma_stop.fetch_add(1, Ordering::Relaxed);
                     }
-                    let h_context: Option<u64> = tdh_scalar(record, &wide("hContext"));
-                    let seq: Option<u32> = tdh_scalar(record, &wide("ulQueueSubmitSequence"));
-                    let (Some(h_context), Some(seq)) = (h_context, seq) else {
+                    let Some((h_context, seq)) = tdh_context_seq(record, NAME_DMA_SEQ) else {
                         ctx.counters
                             .queue_parse_fail
                             .fetch_add(1, Ordering::Relaxed);
@@ -1149,9 +1238,7 @@ mod win {
                 } else {
                     ctx.counters.queue_stop.fetch_add(1, Ordering::Relaxed);
                 }
-                let h_context: Option<u64> = tdh_scalar(record, &wide("hContext"));
-                let seq: Option<u32> = tdh_scalar(record, &wide("SubmitSequence"));
-                let (Some(h_context), Some(seq)) = (h_context, seq) else {
+                let Some((h_context, seq)) = tdh_context_seq(record, NAME_QUEUE_SEQ) else {
                     ctx.counters
                         .queue_parse_fail
                         .fetch_add(1, Ordering::Relaxed);
@@ -1159,7 +1246,7 @@ mod win {
                 };
                 let mut agg = lock_agg(&ctx.agg);
                 if id == DXGK_QUEUE_PACKET_START {
-                    let is_present: i32 = tdh_scalar(record, &wide("bPresent")).unwrap_or(0);
+                    let is_present: i32 = tdh_scalar(record, NAME_BRESENT).unwrap_or(0);
                     agg.on_queue_submit(pid, h_context, seq, is_present != 0, ts);
                 } else if is_queue_start {
                     // WAIT/SIGNAL 监控包只作阻塞，不计工作。
@@ -1454,6 +1541,8 @@ mod win {
         events_at_start: u64,
         restarts: u32,
         descendant_cache: Option<(u32, Instant, Vec<u32>)>,
+        /// dwm.exe PID 缓存（30s）：此前每轮查询全进程快照找 dwm。
+        dwm_cache: Option<(Instant, Option<u32>)>,
         /// --diag 专用会话名（带 PID 唯一名），不停同名会话。
         diag_name: Option<String>,
     }
@@ -1473,6 +1562,7 @@ mod win {
                 events_at_start: 0,
                 restarts: 0,
                 descendant_cache: None,
+                dwm_cache: None,
                 diag_name: None,
             }
         }
@@ -1583,7 +1673,14 @@ mod win {
             } else {
                 Vec::new()
             };
-            let dwm = dwm_pid();
+            let dwm = match self.dwm_cache {
+                Some((at, pid)) if at.elapsed() < Duration::from_secs(30) => pid,
+                _ => {
+                    let pid = dwm_pid();
+                    self.dwm_cache = Some((Instant::now(), pid));
+                    pid
+                }
+            };
             lock_agg(&self.agg).query_with_dwm(fg_pid, &descendants, dwm, now_ts)
         }
 
@@ -1675,13 +1772,11 @@ mod win {
             let mut found = None;
             if Process32FirstW(snapshot, &mut entry).is_ok() {
                 loop {
-                    let name: String = entry
-                        .szExeFile
+                    let is_dwm = entry.szExeFile[..8]
                         .iter()
-                        .take_while(|&&c| c != 0)
-                        .map(|&c| c as u8 as char)
-                        .collect();
-                    if name.eq_ignore_ascii_case("dwm.exe") {
+                        .zip(b"dwm.exe\0".iter())
+                        .all(|(&c, &b)| c == b as u16);
+                    if is_dwm {
                         found = Some(entry.th32ProcessID);
                         break;
                     }
