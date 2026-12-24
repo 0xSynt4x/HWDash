@@ -1,15 +1,15 @@
 # HWDash 数据与行为契约
 
 单 exe 架构：Rust 原生窗口 + 内嵌采集层（`native/src/collector.rs`、
-`native/src/frames.rs`），无 sidecar、无本地 HTTP 服务。共享类型在
+`native/src/frames.rs`）。共享类型在
 `native/src/contract.rs`；接口变更先改本文再改代码。
 采集设计背景见 `docs/rust-collector-plan.md`（已实施完成）。
 
 ## 数据契约
 
 - 采集层在后台线程以 500 ms 节奏产出硬件快照：全部值为字符串的
-  有序键值对（`HardwareSnapshot`），键名、键序与格式化口径沿用旧
-  sidecar 契约，卡片层只认这份快照。任何子项采集失败只让对应键
+  有序键值对（`HardwareSnapshot`），键名、键序与格式化口径以
+  本文为准，卡片层只认这份快照。任何子项采集失败只让对应键
   回落缺失口径，绝不整体报错、不编造读数。
 - 缺失口径：数值键无数据填 `"0"`（PCIe 有 GPU 无数据填 `"0.00"`）；
   电压/主板/硬盘温度无数据填 `"--"`；`TDIMM1..4` 无数据填空串。

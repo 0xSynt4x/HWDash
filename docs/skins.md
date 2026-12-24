@@ -97,7 +97,7 @@ docs/skins.md。已拍板设计不得推翻，确需改变时先说明理由。
 4. 不可违背：只在现有 Win32 + Direct2D 前端内换皮/改布局，不换
    UI 框架、不做前后端分离；单 exe、软件光栅显存 0、平时零落盘（仅报错
    写 hwdash-error.log 一行，配置落 exe 同目录 config/）、周期行为
-   不超过 2Hz、不引入 WebView2/sidecar/.NET/本地 HTTP 服务；
+   不超过 2Hz；
    新增依赖/字体/图片先报体积与许可，我确认后再加。
 5. 验证：cargo fmt --check、cargo check --target
    x86_64-pc-windows-msvc、cargo test 全过。然后告诉我怎么截图

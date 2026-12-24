@@ -1,12 +1,11 @@
 # HWDash 验收状态
 
-当前形态：Rust 单 exe（原生窗口 + 内嵌采集层），无 C# sidecar、
-无 LibreHardwareMonitor、无 PresentMon、无 .NET 依赖。
+当前形态：Rust 单 exe（原生窗口 + 内嵌采集层）。
 数据契约见 `docs/contracts.md`。
 
 ## 已实机验证（用户机器：Ryzen 7 9800X3D + RTX 5070 Ti + IT8696E）
 
-- Rust 采集层与旧 sidecar 并行逐键对照对齐：CPU 温度/电压/功耗/
+- 采集层逐项实机对齐：CPU 温度/电压/功耗/
   频率、主板 CHIP/VRM/电压/双风扇、GPU 核心与显存温度/电压/
   功耗/频率/PCIe/风扇、内存与 DDR5 DIMM 温度、网卡速率与累计、
   硬盘温度（NVMe/SATA SMART）与读写速率、ETW 帧指标
@@ -24,8 +23,8 @@
       硬件覆盖与降级），无实机验证。
 - [ ] 24 小时长跑内存/句柄；驱动重置后界面自动恢复。
 - [ ] perMachine 干净安装 + 原目录覆盖升级（配置保留并迁移进
-      `config/`、旧声明目录清理为单文件 `THIRD-PARTY-LICENSES.txt`、旧版
-      sidecar/PresentMon 文件清理）。
+      `config/`、旧声明目录清理为单文件 `THIRD-PARTY-LICENSES.txt`、
+      旧版本残留文件清理）。
 - [ ] 跨 DPI 显示器拖动、锁屏/全隐藏暂停采集的长时表现。
 
 ## 已知简化

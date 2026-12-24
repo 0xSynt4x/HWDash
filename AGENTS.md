@@ -4,8 +4,8 @@
 
 ## 项目
 
-- **原生 Win32 硬件监控面板，Rust 单 exe**（`native/`），跑在副屏上。Direct2D 软件光栅渲染到内存位图、分层窗口呈现，不占显存，无 WebView2。
-- **采集内嵌**（`native/src/collector.rs` + `frames.rs`）：PawnIO 直读（AMD Zen CPU SMN/SMU、主板 IT8696E、DDR5 DIMM 温度 SMBus）+ NVAPI（NVIDIA GPU 温度/电压/频率/风扇/显存）+ NVML（整卡功耗/PCIe 吞吐，dll 私有驻留约 20MB，NVAPI 口径不可用故保留）+ Windows API（内存/网卡/硬盘 NVMe·SATA SMART/CPU 负载）+ ETW 帧指标。无 C# sidecar、无 LibreHardwareMonitor、无 PresentMon、无 .NET 依赖，不要再引入。
+- **原生 Win32 硬件监控面板，Rust 单 exe**（`native/`），跑在副屏上。Direct2D 软件光栅渲染到内存位图、分层窗口呈现，不占显存。
+- **采集内嵌**（`native/src/collector.rs` + `frames.rs`）：PawnIO 直读（AMD Zen CPU SMN/SMU、主板 IT8696E、DDR5 DIMM 温度 SMBus）+ NVAPI（NVIDIA GPU 温度/电压/频率/风扇/显存）+ NVML（整卡功耗/PCIe 吞吐，dll 私有驻留约 20MB，NVAPI 口径不可用故保留）+ Windows API（内存/网卡/硬盘 NVMe·SATA SMART/CPU 负载）+ ETW 帧指标。不要引入浏览器内核、独立采集进程或本地服务。
 - 硬件覆盖：AMD Zen CPU（SMU PM 表按表版本精确匹配，未知版本不套相邻布局）、NVIDIA GPU、主板仅 IT8696E。Intel CPU、AMD/Intel GPU、其他 SuperIO 未覆盖，对应键显示缺失，不编造读数。
 - PawnIO 官方安装器嵌入 exe（`scripts/fetch-pawnio.ps1` 构建前下载+哈希校验到 `native/resources/pawnio/`，gitignore 不进仓库，build.rs 嵌入；CI 设 HWDASH_REQUIRE_PAWNIO_SETUP=1 保证真嵌入）：设置开关打开时才释放临时文件静默安装、装完即删（驱动已装默认开、未装默认关，关闭停用采集不卸载）；卸载不移除 PawnIO。驱动缺失时内核传感器显示缺失、其余正常。PawnIO 模块 .bin 以 `include_bytes!` 嵌入、只调用只读入口；模块为 LGPL-2.1-or-later，声明在 `native/resources/pawnio/NOTICE.md` + `COPYING`，分发必须随包保留。
 
