@@ -36,9 +36,14 @@
 
 未覆盖的硬件对应读数显示缺失，不会套用相邻型号的布局编造数值。
 
-## 在其他硬件上运行（移植）
+## 适配你的硬件、增加皮肤（欢迎 PR）
 
-当前覆盖范围以作者机器为准。在 Intel CPU、AMD/Intel GPU 或其他 SuperIO 主板上想读全传感器，按 [docs/porting.md](docs/porting.md) 自行适配：先跑 `--diag` 看识别与缺口，再按缺口加数据路径（IntelMSR / ADLX / SuperIO 寄存器表），并与 HWiNFO 实机对照验证。文档末尾附一段可直接丢给 AI 编程助手的 prompt。适配时不得违背 [docs/design-decisions.md](docs/design-decisions.md) 的既定规范（零落盘、2Hz 上限、机械盘双击刷新、传感器不编造、PawnIO 开关安装）。
+当前覆盖范围以作者机器为准，但**欢迎 Pull Request**，两条路都行：
+
+- **硬件适配**：在 Intel CPU、AMD/Intel GPU 或其他 SuperIO 主板上想读全传感器，按 [docs/porting.md](docs/porting.md) 适配：先跑 `--diag` 看识别与缺口，再按缺口加数据路径（IntelMSR / ADLX / SuperIO 寄存器表），并与 HWiNFO 实机对照验证。验证通过后欢迎提 PR 回主线，附 diag 关键段与对照结论，让同硬件的人开箱可用。
+- **皮肤与前端**：采集层与界面之间隔着一份快照契约（[docs/contracts.md](docs/contracts.md)），加一套主题配色只改三处，卡片布局/样式、乃至整个换前端也换得动。做法、合入条件与 PR 要求见 [docs/skins.md](docs/skins.md)。
+
+两份文档末尾各附一段可直接丢给 AI 编程助手的 prompt，把仓库交给你的 AI 就能动手。适配与换肤都不得违背 [docs/design-decisions.md](docs/design-decisions.md) 的既定规范（单 exe、软件渲染显存 0、零落盘、2Hz 上限、机械盘双击刷新、传感器不编造、PawnIO 开关安装）；违背规范的方案欢迎在自己的 fork 里做，默认不合入主线。
 
 ## 使用
 
@@ -91,7 +96,7 @@ powershell -ExecutionPolicy Bypass -File native\build-release.ps1
 native/           Rust 单 exe（窗口、渲染、卡片、设置、配置、采集层）
   resources/      PawnIO 签名模块与许可声明
   installer/      NSIS 安装脚本
-docs/             数据契约、设计决策、移植指南、验收状态、采集层设计记录
+docs/             数据契约、设计决策、硬件适配与皮肤指南、验收状态、采集层设计记录
 scripts/          版本递增与资源占用测量脚本
 ```
 
