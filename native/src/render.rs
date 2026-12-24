@@ -318,7 +318,7 @@ mod imp {
         layer_cache: Vec<ID2D1Layer>,
         formats: HashMap<(u8, bool, i32), IDWriteTextFormat>,
         /// 文本布局缓存（格式键+文本+盒尺寸 → layout+度量）：标签与
-        /// 重复数值不再每帧 CreateTextLayout。超 512 清空重建。
+        /// 重复数值不再每帧 CreateTextLayout。超 256 清空重建。
         layouts: HashMap<((u8, bool, i32), String, u32, u32), (IDWriteTextLayout, f32, f32)>,
         clips: Vec<ClipEntry>,
         target: ID2D1DCRenderTarget,
@@ -919,7 +919,7 @@ mod imp {
             let mut metrics = DWRITE_TEXT_METRICS::default();
             let _ = unsafe { layout.GetMetrics(&mut metrics) };
             let entry = (layout, metrics.width, metrics.height);
-            if self.layouts.len() > 512 {
+            if self.layouts.len() > 256 {
                 self.layouts.clear();
             }
             self.layouts.insert(key, entry.clone());

@@ -54,7 +54,13 @@ const QUERY_WINDOW_MS: f64 = 1000.0;
 /// GPU 执行区间保留时长（100ns 单位，2 秒）。
 const INTERVAL_KEEP_100NS: i64 = 20_000_000;
 /// 最多跟踪的 GPU 上下文数（超出淘汰最久未活动的，防无界增长）。
-const MAX_CONTEXTS: usize = 1024;
+pub(crate) const MAX_CONTEXTS: usize = 256;
+/// 每上下文未完成包上限（正常队列深度远小于此；完成事件丢失时
+/// 丢最旧，防单上下文容量被峰值撑大后长期滞留）。
+const MAX_QUEUE_PACKETS: usize = 1024;
+/// 每进程已交付 GPU 区间上限（Present 定期修剪之外再封顶：进程
+/// 不再 Present 但 GPU 持续干活时区间只进不出，必须有硬上限）。
+const MAX_PID_INTERVALS: usize = 4096;
 /// 查询时效：最新帧超过 2 秒（100ns 单位）视为无帧回 "0"，
 /// 不拿暂停/切走前的旧帧冒充当前帧率。
 const QUERY_STALE_100NS: i64 = 20_000_000;
@@ -505,6 +511,9 @@ impl Aggregator {
         self.intervals_delivered += done.len() as u64;
         if let Some(st) = self.pids.get_mut(&pid) {
             st.intervals.extend(done);
+            while st.intervals.len() > MAX_PID_INTERVALS {
+                st.intervals.pop_front();
+            }
         }
     }
 
@@ -595,7 +604,7 @@ impl Aggregator {
         ctx.last_update = ts;
         ctx.queue.push_back((submit_sequence, ts, flag));
         // 队列异常堆积（完成事件丢失）时丢最旧的，防无界增长。
-        while ctx.queue.len() > 4096 {
+        while ctx.queue.len() > MAX_QUEUE_PACKETS {
             ctx.queue.pop_front();
             self.evictions += 1;
         }
@@ -849,6 +858,36 @@ impl Aggregator {
     /// 定位 GPU Busy=0 时看：matched>0 而 total=0 是区间生成问题；
     /// total>0 而 delivered=0 是归因/交付问题；delivered>0 而
     /// 五键仍 0 是归帧窗口问题（对照 pid_top 里帧与区间是否同 pid）。
+    /// 周期回收容器峰值容量：VecDeque/HashMap 的 retain/drain 只删
+    /// 元素不缩容量，打游戏时被峰值撑大的容量会长期滞留（实机
+    /// 6 小时匿名堆多涨约 36MB 的头号嫌疑）。容量远大于长度时
+    /// shrink_to_fit，正常负载下几乎不触发重分配。
+    pub fn compact_capacities(&mut self) {
+        fn shrink<T>(q: &mut VecDeque<T>) {
+            if q.capacity() > q.len() * 4 + 64 {
+                q.shrink_to_fit();
+            }
+        }
+        for ctx in self.contexts.values_mut() {
+            shrink(&mut ctx.queue);
+            shrink(&mut ctx.done);
+        }
+        for st in self.pids.values_mut() {
+            shrink(&mut st.ring);
+            shrink(&mut st.intervals);
+        }
+        shrink(&mut self.global_intervals);
+        if self.contexts.capacity() > self.contexts.len() * 4 + 64 {
+            self.contexts.shrink_to_fit();
+        }
+        if self.context_pids.capacity() > self.context_pids.len() * 4 + 64 {
+            self.context_pids.shrink_to_fit();
+        }
+        if self.pids.capacity() > self.pids.len() * 4 + 64 {
+            self.pids.shrink_to_fit();
+        }
+    }
+
     pub fn diag_stats(&self) -> String {
         let pending: usize = self.contexts.values().map(|c| c.done.len()).sum();
         let mut rows: Vec<(u32, usize, usize, usize)> = self
@@ -1644,6 +1683,8 @@ mod win {
         dwm_cache: Option<(Instant, Option<u32>)>,
         /// --diag 专用会话名（带 PID 唯一名），不停同名会话。
         diag_name: Option<String>,
+        /// query 计数：每 120 次（2Hz 约 60s）回收聚合器峰值容量。
+        queries: u64,
     }
 
     impl FrameSource {
@@ -1663,6 +1704,7 @@ mod win {
                 descendant_cache: None,
                 dwm_cache: None,
                 diag_name: None,
+                queries: 0,
             }
         }
 
@@ -1778,7 +1820,12 @@ mod win {
                     pid
                 }
             };
-            lock_agg(&self.agg).query_with_dwm(fg_pid, &descendants, dwm, now_ts)
+            self.queries = self.queries.wrapping_add(1);
+            let mut agg = lock_agg(&self.agg);
+            if self.queries % 120 == 0 {
+                agg.compact_capacities();
+            }
+            agg.query_with_dwm(fg_pid, &descendants, dwm, now_ts)
         }
 
         fn descendants(&mut self, root: u32) -> Vec<u32> {
@@ -2243,6 +2290,26 @@ mod tests {
             .contexts
             .contains_key(&(0x10000 + MAX_CONTEXTS as u64 + 9, false)));
     }
+    #[test]
+    fn compact_capacities_shrinks_peak_and_intervals_capped() {
+        let mut agg = Aggregator::new();
+        let (pid, ctx) = (7u32, 0x7000u64);
+        agg.on_context_start(ctx, pid);
+        agg.on_present_start(pid, 0);
+        // 撑大队列与区间：提交远超上限的包并全部完成交付。
+        for seq in 1..=(MAX_PID_INTERVALS as u32 + 500) {
+            agg.on_dma_enqueue(pid, ctx, seq, seq as i64 * MS);
+            agg.on_dma_complete(ctx, seq, seq as i64 * MS + MS / 2);
+        }
+        let st = agg.pids.get(&pid).unwrap();
+        assert!(st.intervals.len() <= MAX_PID_INTERVALS);
+        let queue_cap_before = agg.contexts[&(ctx, true)].queue.capacity();
+        agg.compact_capacities();
+        let queue_cap_after = agg.contexts[&(ctx, true)].queue.capacity();
+        assert!(queue_cap_after <= queue_cap_before);
+        assert!(queue_cap_after < 1024);
+    }
+
     /// Edge 形态：主进程有 UI 帧但无 GPU 区间，GPU 子进程有
     /// 视频帧+区间。查询应选子进程帧环，GPU Busy 不显示 --。
     #[test]

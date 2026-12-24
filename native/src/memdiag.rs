@@ -220,10 +220,11 @@ pub fn format_target(t: &TargetReport) -> String {
 /// == memory == 段全文（纯格式化）。
 pub fn format_section(targets: &[TargetReport], self_baseline: &TargetReport) -> String {
     let mut out = format!(
-        "== memory ==\nconfig etw_buffer_kb={} etw_buffers={}..{} global_intervals_cap=4096 contexts_cap=256 ring_cap=240\n",
+        "== memory ==\nconfig etw_buffer_kb={} etw_buffers={}..{} global_intervals_cap=4096 contexts_cap={} ring_cap=240\n",
         crate::frames::ETW_BUFFER_KB,
         crate::frames::ETW_MIN_BUFFERS,
-        crate::frames::ETW_MAX_BUFFERS
+        crate::frames::ETW_MAX_BUFFERS,
+        crate::frames::MAX_CONTEXTS
     );
     if targets.is_empty() {
         out.push_str("no running HWDash instance found (start the installed HWDash first, then run --diag)\n");
