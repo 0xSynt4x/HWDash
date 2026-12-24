@@ -41,7 +41,7 @@
 当前覆盖范围以作者机器为准，但**欢迎 Pull Request**，两条路都行：
 
 - **硬件适配**：在 Intel CPU、AMD/Intel GPU 或其他 SuperIO 主板上想读全传感器，按 [docs/porting.md](docs/porting.md) 适配：先跑 `--diag` 看识别与缺口，再按缺口加数据路径（IntelMSR / ADLX / SuperIO 寄存器表），并与 HWiNFO 实机对照验证。验证通过后欢迎提 PR 回主线，附 diag 关键段与对照结论，让同硬件的人开箱可用。
-- **皮肤与前端**：采集层与界面之间隔着一份快照契约（[docs/contracts.md](docs/contracts.md)），加一套主题配色只改三处，卡片布局/样式、乃至整个换前端也换得动。做法、合入条件与 PR 要求见 [docs/skins.md](docs/skins.md)。
+- **皮肤与布局**：在现有 Win32 + Direct2D 前端内加一套主题配色只改三处，卡片布局/样式也能改。做法与 PR 要求见 [docs/skins.md](docs/skins.md)。换 UI 框架、前后端分离不收 PR，欢迎在自己的 fork 里做。
 
 两份文档末尾各附一段可直接丢给 AI 编程助手的 prompt，把仓库交给你的 AI 就能动手。适配与换肤都不得违背 [docs/design-decisions.md](docs/design-decisions.md) 的既定规范（单 exe、软件渲染显存 0、零落盘、2Hz 上限、机械盘双击刷新、传感器不编造、PawnIO 开关安装）；违背规范的方案欢迎在自己的 fork 里做，默认不合入主线。
 
