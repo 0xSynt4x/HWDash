@@ -1,6 +1,6 @@
 [package]
 name = "hwdash-native"
-version = "0.7.5"
+version = "0.8.0"
 edition = "2021"
 description = "HWDash native Win32 frontend (Direct2D software rendering)"
 license = "MIT"
@@ -14,6 +14,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # 天气 HTTPS 走系统 TLS（Windows=Schannel），不捆绑 crypto 库，包体积最小
 ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }
+# 米家插座 miio 帧：MD5 派生 key/iv + AES-128-CBC（与 vanward-remote 同版本）
+md-5 = "0.10"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-numerics = "0.3"

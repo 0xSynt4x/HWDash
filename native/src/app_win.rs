@@ -52,10 +52,10 @@ use crate::cards;
 use crate::config;
 use crate::contract::{
     AppMsg, AppState, CardKind, Color, ConnStatus, RectF, Settings, WidgetState, WidgetStates,
-    WindowState, WM_APP_HARDWARE, WM_APP_WEATHER,
+    WindowState, WM_APP_HARDWARE, WM_APP_PLUG, WM_APP_WEATHER,
 };
 use crate::data::{spawn_poller, PollControl};
-use crate::render::{RenderError, Renderer};
+use crate::render::{reset_factories, RenderError, Renderer};
 use crate::settings_ui::{SettingsAction, SettingsUi};
 use crate::window::{self, Tray};
 
@@ -255,6 +255,7 @@ fn is_critical_msg(msg: u32) -> bool {
         msg,
         WM_APP_HARDWARE
             | WM_APP_WEATHER
+            | WM_APP_PLUG
             | WM_WTSSESSION_CHANGE
             | WM_CLOSE
             | WM_DPICHANGED
@@ -271,7 +272,7 @@ fn is_critical_msg(msg: u32) -> bool {
 const PENDING_CAP: usize = 64;
 
 fn is_coalescible_msg(msg: u32) -> bool {
-    matches!(msg, WM_APP_HARDWARE | WM_APP_WEATHER)
+    matches!(msg, WM_APP_HARDWARE | WM_APP_WEATHER | WM_APP_PLUG)
 }
 
 /// 回收一条暂存消息持有的 Box（轮询类消息 lParam 为 Box<AppMsg>）。
@@ -1133,7 +1134,25 @@ impl App {
                 renderer.begin(Color::rgba(0.0, 0.0, 0.0, 0.0));
                 cards::draw_main(&mut renderer, &self.state, canvas);
                 let result = renderer.end();
-                self.main_renderer = Some(renderer);
+                // 每 7200 帧（2Hz 约 1 小时）销毁主渲染器并重建
+                // D2D/DWrite 工厂：字形/表面缓存只涨不缩，清缓存
+                // 压不住重建下限（实机 26 小时私有涨约 17MB）。
+                // 下一帧按需重建，代价是一帧重建开销。分离卡/
+                // 设置窗渲染器若存活会保活旧工厂，关闭后释放。
+                // 工厂重建只在无其他渲染器存活时做：分离卡/设置
+                // 窗的布局可能引用嵌入字体集合，提前注销 loader
+                // 有 use-after-free 风险；有存活者就顺延到下个周期。
+                let others_alive = self.cards.iter().any(|c| c.renderer.is_some())
+                    || self
+                        .settings_win
+                        .as_ref()
+                        .is_some_and(|sw| sw.renderer.is_some());
+                if renderer.paints() >= 7200 && !others_alive {
+                    drop(renderer);
+                    reset_factories();
+                } else {
+                    self.main_renderer = Some(renderer);
+                }
                 result
             }
             WinKind::Card(card_kind) => {
@@ -2044,7 +2063,7 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
             }
             Some(LRESULT(0))
         }
-        WM_APP_HARDWARE | WM_APP_WEATHER => {
+        WM_APP_HARDWARE | WM_APP_WEATHER | WM_APP_PLUG => {
             // 回收 Box<AppMsg>（发送方 data.rs 约定；lParam 为 Box 指针）。
             if lparam.0 != 0 {
                 let msg_box = unsafe { Box::from_raw(lparam.0 as *mut AppMsg) };
@@ -2243,6 +2262,7 @@ impl App {
                             cpu.clamp(0.0, 500.0),
                             gpu.clamp(0.0, 600.0),
                             fps.clamp(0.0, 300.0),
+                            self.state.plug_w.unwrap_or(0.0).clamp(0.0, 1000.0),
                         );
                     }
                     // 网卡自动选择（只做一次）：未选且存在 SNIC1NAME 时选 0 落盘。
@@ -2284,6 +2304,10 @@ impl App {
             AppMsg::WeatherCleared => {
                 self.state.weather = None;
                 self.state.weather_error = None;
+            }
+            AppMsg::Plug(result) => {
+                // 读不到就清成 None 显示 `--`，不拿旧值冒充当前功耗。
+                self.state.plug_w = result.ok();
             }
         }
         self.invalidate_monitors();

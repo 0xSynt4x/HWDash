@@ -94,7 +94,7 @@ mod imp {
     use windows::Win32::Graphics::DirectWrite::{
         DWriteCreateFactory, IDWriteFactory, IDWriteFactory3, IDWriteFactory5,
         IDWriteFontCollection, IDWriteInMemoryFontFileLoader, IDWriteTextFormat, IDWriteTextLayout,
-        DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_SIMULATIONS_NONE, DWRITE_FONT_STRETCH_NORMAL,
+        DWRITE_FACTORY_TYPE_ISOLATED, DWRITE_FONT_SIMULATIONS_NONE, DWRITE_FONT_STRETCH_NORMAL,
         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
         DWRITE_WORD_WRAPPING_NO_WRAP,
@@ -167,11 +167,37 @@ mod imp {
             let d2d: ID2D1Factory =
                 unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
                     .map_err(|e| e.to_string())?;
-            let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
-                .map_err(|e| e.to_string())?;
+            // ISOLATED 而非 SHARED：字形缓存归本工厂所有，
+            // reset_factories 销毁工厂时能真正释放（SHARED 是
+            // 进程级单例，drop 不释放、只涨不缩）。
+            let dwrite: IDWriteFactory =
+                unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED) }
+                    .map_err(|e| e.to_string())?;
             *slot = Some((d2d.clone(), dwrite.clone()));
             Ok((d2d, dwrite))
         })
+    }
+
+    /// 销毁共享工厂与嵌入字体集合（调用方须先 drop 所有
+    /// Renderer，否则旧工厂被其克隆引用保活、缓存不释放）。
+    /// 下次 factories() 重建。实机证据：私有可写区域 26 小时
+    /// 涨约 17MB，清渲染缓存只能清一部分，字形/表面缓存的
+    /// 重建下限在抬，须连工厂一起周期重建。
+    pub fn reset_factories() {
+        DIGITAL_FONT.with(|cell| {
+            if let Some(Some((loader, _collection))) = cell.borrow_mut().take() {
+                FACTORIES.with(|f| {
+                    if let Some((_, dwrite)) = f.borrow().as_ref() {
+                        unsafe {
+                            let _ = dwrite.UnregisterFontFileLoader(&loader);
+                        }
+                    }
+                });
+            }
+        });
+        FACTORIES.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
     }
 
     /// Digital-7 Mono 嵌入字体（freeware，署名见 resources/fonts/NOTICE.md）：
@@ -318,7 +344,7 @@ mod imp {
         layer_cache: Vec<ID2D1Layer>,
         formats: HashMap<(u8, bool, i32), IDWriteTextFormat>,
         /// 文本布局缓存（格式键+文本+盒尺寸 → layout+度量）：标签与
-        /// 重复数值不再每帧 CreateTextLayout。超 256 清空重建。
+        /// 重复数值不再每帧 CreateTextLayout。超 128 清空重建。
         layouts: HashMap<((u8, bool, i32), String, u32, u32), (IDWriteTextLayout, f32, f32)>,
         clips: Vec<ClipEntry>,
         target: ID2D1DCRenderTarget,
@@ -331,6 +357,11 @@ mod imp {
         height: u32,
         scale: f32,
         drawing: bool,
+        /// 已呈现帧数：每 1200 帧（2Hz 约 10 分钟）释放一次
+        /// 布局/画刷/格式/layer 缓存。D2D/DWrite 内部表面与
+        /// 字形缓存只涨不缩（实机 8 小时私有区域多出约 28MB
+        /// 的 1-2MB 表面），定期释放后下一帧按需重建。
+        paints: u64,
         /// BindDC/EndDraw/DIB 创建失败后置位，end() 以 DeviceLost
         /// 上报，调用方丢弃并重建整个 Renderer（沿用旧重建路径）。
         failed: bool,
@@ -394,6 +425,7 @@ mod imp {
                 height,
                 scale: 1.0,
                 drawing: false,
+                paints: 0,
                 failed: false,
             })
         }
@@ -482,7 +514,7 @@ mod imp {
             match entry {
                 ClipEntry::Layer(layer) => {
                     unsafe { self.target.PopLayer() };
-                    if self.layer_cache.len() < 4 {
+                    if self.layer_cache.len() < 2 {
                         self.layer_cache.push(layer);
                     }
                 }
@@ -561,7 +593,18 @@ mod imp {
             if self.mode == Mode::Layered {
                 self.present_layered()?;
             }
+            self.paints = self.paints.wrapping_add(1);
+            if self.paints % 1200 == 0 {
+                self.layouts.clear();
+                self.brushes.clear();
+                self.formats.clear();
+                self.layer_cache.clear();
+            }
             Ok(())
+        }
+
+        pub fn paints(&self) -> u64 {
+            self.paints
         }
 
         fn present_layered(&mut self) -> Result<(), RenderError> {
@@ -919,7 +962,7 @@ mod imp {
             let mut metrics = DWRITE_TEXT_METRICS::default();
             let _ = unsafe { layout.GetMetrics(&mut metrics) };
             let entry = (layout, metrics.width, metrics.height);
-            if self.layouts.len() > 256 {
+            if self.layouts.len() > 128 {
                 self.layouts.clear();
             }
             self.layouts.insert(key, entry.clone());
@@ -997,6 +1040,9 @@ mod imp {
         pub fn end(&mut self) -> Result<(), RenderError> {
             Ok(())
         }
+        pub fn paints(&self) -> u64 {
+            0
+        }
         pub fn fill_rounded(&mut self, rect: RectF, radius: f32, color: Color) {
             let _ = (rect, radius, color);
         }
@@ -1038,7 +1084,11 @@ mod imp {
     }
 }
 
+#[cfg(windows)]
+pub use imp::reset_factories;
 pub use imp::Renderer;
+#[cfg(not(windows))]
+pub fn reset_factories() {}
 
 /// 存活 DIB 总字节（本进程；diag 外部测时不可见，保留供后续自报）。
 #[allow(dead_code)]

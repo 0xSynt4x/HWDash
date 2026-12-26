@@ -29,6 +29,11 @@ pub struct Region {
     pub committed: bool,
     pub reserved: bool,
     pub ty: RegionType,
+    /// MEMORY_BASIC_INFORMATION.Protect 原始值。
+    pub protect: u32,
+    /// mapped 区域的映射文件名（GetMappedFileNameW），无名
+    /// section（ETW 缓冲/共享表面等）为 None。
+    pub mapped_name: Option<String>,
     /// 逐页 (valid, shared)，长度 = size/PAGE_SIZE；未查询时为空。
     pub pages: Vec<(bool, bool)>,
 }
@@ -60,6 +65,15 @@ pub struct Attribution {
     pub reserved: u64,
     /// 最大 commit 区域 (size, type, resident)，降序 top10。
     pub top_regions: Vec<(u64, RegionType, u64)>,
+    /// 私有区域个数与最大 15 个 (size, resident)：堆之外私有
+    /// 内存（栈/DIB 表面/字形缓存/驱动映射）的构成看这里。
+    pub private_region_count: u64,
+    pub top_private_regions: Vec<(u64, u64)>,
+    /// 区域普查：(type, protect, count, commit, resident)，
+    /// commit 降序。涨的是哪类区域看这里。
+    pub census: Vec<(RegionType, u32, u64, u64, u64)>,
+    /// 最大 mapped 区域 (size, resident, 文件名或 "-") top15。
+    pub top_mapped_regions: Vec<(u64, u64, String)>,
 }
 
 impl Attribution {
@@ -103,6 +117,29 @@ pub fn attribute(regions: &[Region], modules: &[ModuleRange]) -> Attribution {
         }
         let resident = r.pages.iter().filter(|&&(v, _)| v).count() as u64 * PAGE_SIZE;
         a.top_regions.push((r.size, r.ty, resident));
+        if r.ty == RegionType::Private {
+            a.private_region_count += 1;
+            a.top_private_regions.push((r.size, resident));
+        }
+        if r.ty == RegionType::Mapped {
+            a.top_mapped_regions.push((
+                r.size,
+                resident,
+                r.mapped_name.clone().unwrap_or_else(|| "-".to_string()),
+            ));
+        }
+        match a
+            .census
+            .iter_mut()
+            .find(|c| c.0 == r.ty && c.1 == r.protect)
+        {
+            Some(c) => {
+                c.2 += 1;
+                c.3 += r.size;
+                c.4 += resident;
+            }
+            None => a.census.push((r.ty, r.protect, 1, r.size, resident)),
+        }
         match r.ty {
             RegionType::Private => a.commit_private += r.size,
             RegionType::Mapped => a.commit_mapped += r.size,
@@ -132,16 +169,20 @@ pub fn attribute(regions: &[Region], modules: &[ModuleRange]) -> Attribution {
     }
     a.top_regions.sort_by(|x, y| y.0.cmp(&x.0));
     a.top_regions.truncate(10);
+    a.top_private_regions.sort_by(|x, y| y.0.cmp(&x.0));
+    a.top_private_regions.truncate(15);
+    a.top_mapped_regions.sort_by(|x, y| y.0.cmp(&x.0));
+    a.top_mapped_regions.truncate(15);
+    a.census.sort_by(|x, y| y.3.cmp(&x.3));
     a
 }
 
-/// 目标进程名是否 HWDash 实例（正式/对照/开发名，大小写不敏感）。
+/// 目标进程名是否 HWDash 实例：hwdash 开头的 exe 都算（正式版
+/// HWDash.exe、对照版、verify 版、开发名 hwdash-native.exe），
+/// 大小写不敏感。diag 自身靠 pid 排除，不靠名字。
 pub fn is_hwdash_exe(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "hwdash.exe" | "hwdash-对照版.exe" | "hwdash-native.exe"
-    )
+    lower.starts_with("hwdash") && lower.ends_with(".exe")
 }
 
 pub fn mb(bytes: u64) -> String {
@@ -161,6 +202,9 @@ pub struct TargetReport {
     pub handles: u32,
     pub threads: u32,
     pub attribution: Attribution,
+    /// 堆枚举（外部 ToolHelp）：每堆 (总块字节, 空闲块字节, 块数)。
+    /// 空闲占大头=碎片滞留；占用占大头=真有数据在存。
+    pub heaps: Vec<(u64, u64, u64)>,
 }
 
 pub fn format_target(t: &TargetReport) -> String {
@@ -200,6 +244,29 @@ pub fn format_target(t: &TargetReport) -> String {
         mb(a.image_resident),
         mb(a.other_resident)
     ));
+    if !t.heaps.is_empty() {
+        let total: u64 = t.heaps.iter().map(|h| h.0).sum();
+        let free: u64 = t.heaps.iter().map(|h| h.1).sum();
+        let blocks: u64 = t.heaps.iter().map(|h| h.2).sum();
+        out.push_str(&format!(
+            "heaps count={} total_mb={} free_mb={} used_mb={} blocks={}\n",
+            t.heaps.len(),
+            mb(total),
+            mb(free),
+            mb(total.saturating_sub(free)),
+            blocks
+        ));
+        let mut sorted = t.heaps.clone();
+        sorted.sort_by_key(|h| std::cmp::Reverse(h.0));
+        for (heap_total, heap_free, heap_blocks) in sorted.into_iter().take(10) {
+            out.push_str(&format!(
+                "  heap total_mb={} free_mb={} blocks={}\n",
+                mb(heap_total),
+                mb(heap_free),
+                heap_blocks
+            ));
+        }
+    }
     out.push_str("top_regions_mb (commit/resident/type):\n");
     for (size, ty, resident) in &a.top_regions {
         let ty = match ty {
@@ -209,6 +276,31 @@ pub fn format_target(t: &TargetReport) -> String {
             RegionType::Other => "other",
         };
         out.push_str(&format!("  {}/{}/{} \n", mb(*size), mb(*resident), ty));
+    }
+    out.push_str(&format!(
+        "private_regions count={} top15_mb (commit/resident):\n",
+        a.private_region_count
+    ));
+    for (size, resident) in &a.top_private_regions {
+        out.push_str(&format!("  {}/{} \n", mb(*size), mb(*resident)));
+    }
+    out.push_str("region_census (type/protect/count/commit_mb/resident_mb):\n");
+    for (ty, protect, count, commit, resident) in &a.census {
+        let ty = match ty {
+            RegionType::Private => "private",
+            RegionType::Mapped => "mapped",
+            RegionType::Image => "image",
+            RegionType::Other => "other",
+        };
+        out.push_str(&format!(
+            "  {ty}/0x{protect:02x} count={count} commit={} resident={}\n",
+            mb(*commit),
+            mb(*resident)
+        ));
+    }
+    out.push_str("top_mapped_regions_mb (commit/resident/name):\n");
+    for (size, resident, name) in &a.top_mapped_regions {
+        out.push_str(&format!("  {}/{} {name}\n", mb(*size), mb(*resident)));
     }
     out.push_str("module_private_resident_mb (top25):\n");
     for (name, bytes) in a.modules_sorted().into_iter().take(25) {
@@ -253,17 +345,18 @@ mod win {
     use super::*;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE};
     use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
+        CreateToolhelp32Snapshot, Heap32First, Heap32ListFirst, Heap32ListNext, Heap32Next,
+        Process32FirstW, Process32NextW, HEAPENTRY32, HEAPLIST32, LF32_FREE, PROCESSENTRY32W,
+        TH32CS_SNAPHEAPLIST, TH32CS_SNAPPROCESS,
     };
     use windows::Win32::System::Memory::{
         VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE,
         MEM_RESERVE,
     };
     use windows::Win32::System::ProcessStatus::{
-        EnumProcessModulesEx, GetModuleBaseNameW, GetModuleInformation, GetProcessMemoryInfo,
-        QueryWorkingSetEx, LIST_MODULES_ALL, MODULEINFO, PROCESS_MEMORY_COUNTERS,
-        PROCESS_MEMORY_COUNTERS_EX, PSAPI_WORKING_SET_EX_INFORMATION,
+        EnumProcessModulesEx, GetMappedFileNameW, GetModuleBaseNameW, GetModuleInformation,
+        GetProcessMemoryInfo, QueryWorkingSetEx, LIST_MODULES_ALL, MODULEINFO,
+        PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX, PSAPI_WORKING_SET_EX_INFORMATION,
     };
     use windows::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentProcessId, GetProcessHandleCount, OpenProcess,
@@ -420,12 +513,27 @@ mod win {
                     done += chunk;
                 }
             }
+            let mapped_name = if committed && ty == RegionType::Mapped {
+                let mut buf = [0u16; 512];
+                let n = unsafe {
+                    GetMappedFileNameW(handle, base as *const core::ffi::c_void, &mut buf)
+                } as usize;
+                if n > 0 {
+                    Some(String::from_utf16_lossy(&buf[..n.min(buf.len())]))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             regions.push(Region {
                 base,
                 size,
                 committed,
                 reserved: mbi.State == MEM_RESERVE,
                 ty,
+                protect: mbi.Protect.0,
+                mapped_name,
                 pages,
             });
             addr = (base + size) as usize;
@@ -434,6 +542,62 @@ mod win {
             }
         }
         regions
+    }
+
+    /// 外部枚举目标进程各堆的块总/空闲字节（ToolHelp 快照，
+    /// 只读）。迭代设上限，防目标进程堆损坏时死循环。
+    fn heaps_of(pid: u32) -> Vec<(u64, u64, u64)> {
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPHEAPLIST, pid) else {
+                return out;
+            };
+            let mut list = HEAPLIST32 {
+                dwSize: std::mem::size_of::<HEAPLIST32>(),
+                ..Default::default()
+            };
+            if Heap32ListFirst(snapshot, &mut list).is_ok() {
+                let mut seen_heaps = std::collections::HashSet::new();
+                for _ in 0..256 {
+                    if !seen_heaps.insert(list.th32HeapID) {
+                        break;
+                    }
+                    let mut entry = HEAPENTRY32 {
+                        dwSize: std::mem::size_of::<HEAPENTRY32>(),
+                        ..Default::default()
+                    };
+                    let (mut total, mut free, mut blocks) = (0u64, 0u64, 0u64);
+                    if Heap32First(&mut entry, pid, list.th32HeapID).is_ok() {
+                        let mut last_addr = 0usize;
+                        for _ in 0..500_000 {
+                            // 地址不前进说明遍历卡住（目标堆状态
+                            // 变化或 API 语义差异），立刻停，绝不
+                            // 让 diag 无限转圈不写文件。
+                            if entry.dwAddress <= last_addr {
+                                break;
+                            }
+                            last_addr = entry.dwAddress;
+                            total += entry.dwBlockSize as u64;
+                            if entry.dwFlags.0 & LF32_FREE.0 != 0 {
+                                free += entry.dwBlockSize as u64;
+                            }
+                            blocks += 1;
+                            entry.dwSize = std::mem::size_of::<HEAPENTRY32>();
+                            if Heap32Next(&mut entry).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    out.push((total, free, blocks));
+                    list.dwSize = std::mem::size_of::<HEAPLIST32>();
+                    if Heap32ListNext(snapshot, &mut list).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snapshot);
+        }
+        out
     }
 
     fn measure(label: String, pid: u32, threads: u32, handle: HANDLE) -> TargetReport {
@@ -468,6 +632,7 @@ mod win {
         let modules = modules_of(handle);
         let regions = regions_of(handle);
         t.attribution = attribute(&regions, &modules);
+        t.heaps = heaps_of(pid);
         t
     }
 
@@ -522,6 +687,8 @@ mod tests {
             committed: true,
             reserved: false,
             ty,
+            protect: 0x04,
+            mapped_name: None,
             pages: pages.to_vec(),
         }
     }
@@ -555,6 +722,8 @@ mod tests {
                 committed: false,
                 reserved: true,
                 ty: RegionType::Private,
+                protect: 0x04,
+                mapped_name: None,
                 pages: vec![],
             },
         ];
@@ -576,7 +745,7 @@ mod tests {
         assert!(is_hwdash_exe("HWDash.exe"));
         assert!(is_hwdash_exe("HWDash-对照版.exe"));
         assert!(is_hwdash_exe("hwdash-native.exe"));
-        assert!(!is_hwdash_exe("HWDash-verify.exe"));
+        assert!(is_hwdash_exe("HWDash-verify.exe"));
         assert!(!is_hwdash_exe("explorer.exe"));
     }
 

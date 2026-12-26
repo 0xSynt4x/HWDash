@@ -96,10 +96,14 @@
 ## 状态契约
 
 - `AppState`（contract.rs）：设置、草稿（配色预览）、硬件快照、
-  连接状态、天气、60 点历史曲线、已分离卡片。
+  连接状态、天气、插座整机功耗（`plug_w`，None 显示 `--`）、
+  60 点历史曲线、已分离卡片。
 - 卡片 ID：`cpu/gpu/system/memory/network/storage/frames/uptime`
   （历史卡 palette kind 为 `history`，widget ID 为 `uptime`）。
-  UPTIME 三项是 CPU 功耗 / GPU 功耗 / FPS。
+  UPTIME 四项是 CPU 功耗 / GPU 功耗 / FPS / PLUG（米家插座
+  cuco.plug.v3 整机功耗，局域网 miio 只读 siid11/piid2，1 秒一读，
+  曲线量程 600W；token 读 vanward-remote 的
+  `%APPDATA%\heater-remote\mijia.json` 按 MAC 匹配，只读不写）。
 
 ## 文件契约
 

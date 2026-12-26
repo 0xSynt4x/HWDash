@@ -8,7 +8,9 @@
 //! - 规范：平时不写磁盘，只有报错才往 exe 同目录 hwdash-error.log
 //!   写一行（并行对照模式为 hwdash-error-parallel.log）。
 
-use crate::contract::{now_ms, AppMsg, HardwareSnapshot, Weather, WM_APP_HARDWARE, WM_APP_WEATHER};
+use crate::contract::{
+    now_ms, AppMsg, HardwareSnapshot, Weather, WM_APP_HARDWARE, WM_APP_PLUG, WM_APP_WEATHER,
+};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -389,6 +391,13 @@ pub fn spawn_poller(hwnd: isize, control: Arc<PollControl>) -> Option<std::threa
     {
         log_line(&format!("[HWDash] failed to spawn weather thread: {e}"));
     }
+    let plug_control = Arc::clone(&control);
+    if let Err(e) = std::thread::Builder::new()
+        .name("hwdash-plug".to_string())
+        .spawn(move || plug_loop(&plug_control))
+    {
+        log_line(&format!("[HWDash] failed to spawn plug thread: {e}"));
+    }
     match std::thread::Builder::new()
         .name("hwdash-poller".to_string())
         .spawn(move || poller_loop(&control))
@@ -505,6 +514,50 @@ fn poller_loop(control: &PollControl) {
         // 空闲等待：睡到下一拍，停机/暂停/HDD/立即请求经条件变量即时唤醒。
         let wait = next_hardware_due.saturating_duration_since(Instant::now());
         control.wait(wait.max(Duration::from_millis(1)));
+    }
+}
+
+/// 插座线程：每秒只问功率一个数（用户 2026-12-27 定）。独立线程，
+/// UDP 超时不阻塞硬件轮询；暂停（锁屏/全隐藏）时不问，与天气一致。
+/// token 文件缺失时每 30 秒重试加载（文件补上后自动恢复）；
+/// 连续失败退避到 5 秒一问，避免离线时高频打局域网，恢复后回 1 秒。
+fn plug_loop(control: &PollControl) {
+    let mut client: Option<crate::plug::PlugClient> = None;
+    let mut failures: u32 = 0;
+    loop {
+        if control.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if control.paused.load(Ordering::SeqCst) {
+            control.wait(Duration::from_secs(3600));
+            continue;
+        }
+        let started = Instant::now();
+        if client.is_none() {
+            match crate::plug::PlugClient::load() {
+                Ok(c) => client = Some(c),
+                Err(e) => {
+                    control.post(WM_APP_PLUG, AppMsg::Plug(Err(e)));
+                    control.wait(Duration::from_secs(30));
+                    continue;
+                }
+            }
+        }
+        let result = client.as_mut().expect("just loaded").read_power();
+        match &result {
+            Ok(_) => failures = 0,
+            Err(_) => failures = failures.saturating_add(1),
+        }
+        control.post(WM_APP_PLUG, AppMsg::Plug(result));
+        let interval = if failures >= 3 {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(1)
+        };
+        let wait = interval.saturating_sub(started.elapsed());
+        if !wait.is_zero() {
+            control.wait(wait);
+        }
     }
 }
 

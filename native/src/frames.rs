@@ -42,9 +42,12 @@ use std::collections::{HashMap, VecDeque};
 /// 每进程帧环容量（与 sidecar FrameRing 一致：240 帧 ≈ 4 秒 @60fps）。
 const RING_CAPACITY: usize = 240;
 /// ETW 缓冲配置（KB/个数），diag 内存段报告用。
-pub const ETW_BUFFER_KB: u32 = 16;
-pub const ETW_MIN_BUFFERS: u32 = 4;
-pub const ETW_MAX_BUFFERS: u32 = 32;
+/// 缓冲量级对照 PresentMon（64KB/块、256 块起）：此前
+/// 16KB×4..32 在游戏事件洪流下灌满丢事件、内核反复分配。
+/// 取 64KB×32..128（映射上限 8MB，驻留按实际使用）。
+pub const ETW_BUFFER_KB: u32 = 64;
+pub const ETW_MIN_BUFFERS: u32 = 32;
+pub const ETW_MAX_BUFFERS: u32 = 128;
 /// 最多跟踪进程数（与 sidecar MaxTrackedPids 一致）。
 const MAX_TRACKED_PIDS: usize = 32;
 /// 帧环保留窗口（ms，与 sidecar Trim(2000) 一致）。
@@ -971,10 +974,9 @@ mod win {
         TdhGetProperty, CONTROLTRACE_HANDLE, ENABLE_TRACE_PARAMETERS,
         ENABLE_TRACE_PARAMETERS_VERSION_2, EVENT_ENABLE_PROPERTY_IGNORE_KEYWORD_0,
         EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_TYPE_EVENT_ID, EVENT_RECORD,
-        EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
-        EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE,
-        PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROPERTY_DATA_DESCRIPTOR,
-        WNODE_FLAG_TRACED_GUID,
+        EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
+        EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD,
+        PROCESS_TRACE_MODE_REAL_TIME, PROPERTY_DATA_DESCRIPTOR, WNODE_FLAG_TRACED_GUID,
     };
 
     /// 回调入口原始事件计数（--diag 定位用）。计数在回调最前面，
@@ -1284,6 +1286,17 @@ mod win {
                         c.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                if !matches!(
+                    id,
+                    DXGI_PRESENT_START
+                        | DXGI_PRESENT_STOP
+                        | DXGI_PRESENT_MPO_START
+                        | DXGI_PRESENT_MPO_STOP
+                        | D3D9_PRESENT_START
+                        | D3D9_PRESENT_STOP
+                ) {
+                    return;
+                }
                 let mut agg = lock_agg(&ctx.agg);
                 match (provider == DXGI_GUID, id) {
                     (true, DXGI_PRESENT_START)
@@ -1501,8 +1514,9 @@ mod win {
                 boxed.props.BufferSize = super::ETW_BUFFER_KB; // KB（事件已内核过滤，量小；64KB×64 上限映射过大）
                 boxed.props.MinimumBuffers = super::ETW_MIN_BUFFERS;
                 boxed.props.MaximumBuffers = super::ETW_MAX_BUFFERS;
-                boxed.props.LogFileMode =
-                    EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING;
+                // 不设 NO_PER_PROCESSOR_BUFFERING：与 PresentMon
+                // 一致用每处理器缓冲，游戏多核事件不抢同一块。
+                boxed.props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
                 boxed.props.FlushTimer = 1;
                 boxed.props.LoggerNameOffset = std::mem::offset_of!(Props, name) as u32;
                 let mut control = CONTROLTRACE_HANDLE { Value: 0 };

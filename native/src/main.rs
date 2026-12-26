@@ -14,6 +14,7 @@ mod contract;
 mod data;
 mod frames;
 mod memdiag;
+mod plug;
 mod render;
 mod settings_ui;
 mod window;

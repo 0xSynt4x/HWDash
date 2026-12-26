@@ -497,6 +497,9 @@ pub struct History {
     pub cpu: VecDeque<f32>,
     pub gpu: VecDeque<f32>,
     pub fps: VecDeque<f32>,
+    /// 插座整机功耗 W；1 秒一读，入历史时按硬件节奏（500ms）采样
+    /// 最新值，与其余三条共用时间轴。未读到时为 0（贴底）。
+    pub plug: VecDeque<f32>,
     pub capacity: usize,
 }
 
@@ -506,17 +509,19 @@ impl Default for History {
             cpu: VecDeque::new(),
             gpu: VecDeque::new(),
             fps: VecDeque::new(),
+            plug: VecDeque::new(),
             capacity: 60,
         }
     }
 }
 
 impl History {
-    pub fn push(&mut self, cpu: f32, gpu: f32, fps: f32) {
+    pub fn push(&mut self, cpu: f32, gpu: f32, fps: f32, plug: f32) {
         for (q, v) in [
             (&mut self.cpu, cpu),
             (&mut self.gpu, gpu),
             (&mut self.fps, fps),
+            (&mut self.plug, plug),
         ] {
             q.push_back(v);
             while q.len() > self.capacity {
@@ -536,6 +541,8 @@ pub struct AppState {
     pub last_error: Option<String>,
     pub weather: Option<Weather>,
     pub weather_error: Option<String>,
+    /// 插座整机功耗 W（1 秒一读）；None = 未读到/离线，显示 `--`。
+    pub plug_w: Option<f32>,
     pub history: History,
     /// 已分离（有持久化记录）的卡片 id，主面板据此隐藏对应卡片。
     pub detached: Vec<String>,
@@ -553,6 +560,7 @@ impl AppState {
             last_error: None,
             weather: None,
             weather_error: None,
+            plug_w: None,
             history: History::default(),
             detached: Vec::new(),
             first_data_shown: false,
@@ -577,10 +585,14 @@ pub enum AppMsg {
     /// 天气目标被清空（省/市任一为空）：窗口线程应清掉已显示的天气。
     /// 经 WM_APP_WEATHER 通道发送。
     WeatherCleared,
+    /// 插座整机功耗（W）；Err = 本轮没读到，窗口线程清成 `--`。
+    /// 经 WM_APP_PLUG 通道发送。
+    Plug(Result<f32, String>),
 }
 
 pub const WM_APP_HARDWARE: u32 = 0x8000 + 1; // WM_APP + 1
 pub const WM_APP_WEATHER: u32 = 0x8000 + 2;
+pub const WM_APP_PLUG: u32 = 0x8000 + 3;
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()

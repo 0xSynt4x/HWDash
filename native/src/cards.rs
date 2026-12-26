@@ -5,7 +5,7 @@
 //! 与任务描述的两处出入（以 sidecar 实际键名为准，不编造字段）：
 //! - sidecar 无 1%/0.1% Low、硬盘容量/占用、网卡 IP 键（见 docs/contracts.md），
 //!   Storage 只画盘符/温度/读写速率；Network 只画速率/累计下载。
-//! - UPTIME 卡三读数/三曲线 = CPU 功耗 / GPU 功耗 / FPS（量程 150W/350W/144），
+//! - UPTIME 卡四读数/四曲线 = CPU 功耗 / GPU 功耗 / FPS / 插座整机功耗（量程 150W/350W/144/600W），
 //!   Frames 卡 = FrameTime/GPU Busy/GPU Lat/CPU Busy 四列（均与旧版一致）。
 use crate::contract::{AppState, CardKind, Color, ConnStatus, RectF, Settings};
 use crate::render::{FontFamily, Renderer, TextAlign, TextStyle};
@@ -39,6 +39,7 @@ struct Extras {
     chart_cpu: Color,
     chart_gpu: Color,
     chart_fps: Color,
+    chart_plug: Color,
 }
 
 fn hex(s: &str) -> Color {
@@ -115,6 +116,7 @@ fn extras_for(settings: &Settings) -> Extras {
             chart_cpu: hex("#d500f9"),
             chart_gpu: hex("#00b0ff"),
             chart_fps: hex("#ffd600"),
+            chart_plug: hex("#00a152"),
         },
         "tesla" => Extras {
             accent2: hex("#34c759"),
@@ -124,6 +126,7 @@ fn extras_for(settings: &Settings) -> Extras {
             chart_cpu: hex("#ff3b30"),
             chart_gpu: hex("#007aff"),
             chart_fps: hex("#34c759"),
+            chart_plug: hex("#ff9500"),
         },
         "ferrari" => Extras {
             accent2: hex("#000000"),
@@ -133,6 +136,7 @@ fn extras_for(settings: &Settings) -> Extras {
             chart_cpu: hex("#ef1a2d"),
             chart_gpu: hex("#000000"),
             chart_fps: hex("#ffd700"),
+            chart_plug: hex("#009444"),
         },
         _ => Extras {
             accent2: hex("#00ff88"),
@@ -142,6 +146,7 @@ fn extras_for(settings: &Settings) -> Extras {
             chart_cpu: hex("#91ade8"),
             chart_gpu: hex("#83c0a6"),
             chart_fps: hex("#dec784"),
+            chart_plug: hex("#d8a2c8"),
         },
     }
 }
@@ -2149,17 +2154,26 @@ fn draw_history(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
         1.0,
     );
 
-    // 三读数：CPU W / GPU W / FPS（旧版 UptimeCard 原文）。
-    let readings: [(&str, String, &str, Color); 3] = [
+    // 四读数：CPU W / GPU W / FPS / PLUG W（插座整机功耗，
+    // 2026-12-27 用户定加第四列；读不到显示 -- 且不带单位）。
+    let plug = ctx.state.plug_w;
+    let readings: [(&str, String, &str, Color); 4] = [
         ("CPU", ctx.disp("PCPUPKG", "0"), "W", ctx.extras.chart_cpu),
         ("GPU", ctx.disp("PGPU1", "0"), "W", ctx.extras.chart_gpu),
         ("FPS", ctx.disp("SRTSSFPS", "0"), "", ctx.extras.chart_fps),
+        (
+            "PLUG",
+            plug.map(|w| format!("{w:.0}"))
+                .unwrap_or_else(|| "--".to_string()),
+            if plug.is_some() { "W" } else { "" },
+            ctx.extras.chart_plug,
+        ),
     ];
     let read_y = rect.y + 32.0;
     let (reading_h, graph) = history_layout(rect, landscape, left_w);
     // 读数区字号/间距随高度缩放（自然高 42 时 scale=1）。
     let scale = (reading_h / 42.0).clamp(0.5, 1.0);
-    let col_w = ((left_w - 20.0).max(0.0)) / 3.0;
+    let col_w = ((left_w - 20.0).max(0.0)) / 4.0;
     for (i, (label, value, unit, color)) in readings.iter().enumerate() {
         let cx = inner_x + i as f32 * col_w;
         if i > 0 {
@@ -2217,12 +2231,14 @@ fn draw_history(r: &mut Renderer, ctx: &Ctx, rect: RectF) {
     if graph.w < 20.0 || graph.h < 8.0 {
         return;
     }
-    // 只画三条曲线：无背景填充、无网格横线（实机反馈）。
+    // 只画曲线：无背景填充、无网格横线（实机反馈）。
+    // PLUG 量程 600W（整机：CPU 150 + GPU 350 + 其余，封顶钳住）。
     let history = &ctx.state.history;
-    let series: [(&VecDeque<f32>, f32, Color); 3] = [
+    let series: [(&VecDeque<f32>, f32, Color); 4] = [
         (&history.cpu, 150.0, ctx.extras.chart_cpu),
         (&history.gpu, 350.0, ctx.extras.chart_gpu),
         (&history.fps, 144.0, ctx.extras.chart_fps),
+        (&history.plug, 600.0, ctx.extras.chart_plug),
     ];
     for (values, max, color) in series {
         let points = series_points(values, graph, max, history.capacity);
