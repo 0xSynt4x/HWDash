@@ -497,7 +497,7 @@ pub struct History {
     pub cpu: VecDeque<f32>,
     pub gpu: VecDeque<f32>,
     pub fps: VecDeque<f32>,
-    /// 插座整机功耗 W；1 秒一读，入历史时按硬件节奏（500ms）采样
+    /// 插座整机功耗 W；3 秒一读，入历史时按硬件节奏（500ms）采样
     /// 最新值，与其余三条共用时间轴。未读到时为 0（贴底）。
     pub plug: VecDeque<f32>,
     pub capacity: usize,
@@ -541,7 +541,7 @@ pub struct AppState {
     pub last_error: Option<String>,
     pub weather: Option<Weather>,
     pub weather_error: Option<String>,
-    /// 插座整机功耗 W（1 秒一读）；None = 未读到/离线，显示 `--`。
+    /// 插座整机功耗 W（3 秒一读）；None = 未读到/离线，显示 `--`。
     pub plug_w: Option<f32>,
     pub history: History,
     /// 已分离（有持久化记录）的卡片 id，主面板据此隐藏对应卡片。

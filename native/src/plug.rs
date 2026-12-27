@@ -26,7 +26,7 @@ const TRAILER: usize = 16;
 const PLUG_MAC: [u8; 6] = [0xCC, 0x4D, 0x75, 0x5D, 0xEC, 0x4D];
 /// 上次已知地址；只是提示，问不到就扫网段重新定位。
 const PLUG_HINT: &str = "192.168.2.4";
-/// 单次收包超时。hello + 命令两趟，最坏约 800ms，不拖 1 秒节奏太久。
+/// 单次收包超时。hello + 命令两趟，最坏约 800ms，不拖 3 秒节奏太久。
 const TIMEOUT: Duration = Duration::from_millis(400);
 /// 扫网段时听回包的时长。
 const SCAN_LISTEN: Duration = Duration::from_millis(600);
@@ -173,7 +173,7 @@ fn token_file() -> PathBuf {
 }
 
 /// 插座只读客户端。`addr` 是已定位的地址，问不到时由调用方决定
-/// 何时重新定位（扫描有代价，不每秒扫）。
+/// 何时重新定位（扫描有代价，不频繁扫）。
 pub struct PlugClient {
     token: [u8; 16],
     addr: Option<String>,

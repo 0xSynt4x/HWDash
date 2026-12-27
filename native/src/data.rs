@@ -517,10 +517,11 @@ fn poller_loop(control: &PollControl) {
     }
 }
 
-/// 插座线程：每秒只问功率一个数（用户 2026-12-27 定）。独立线程，
+/// 插座线程：每 3 秒只问功率一个数。插座自身读数约 2.4 秒才刷新
+/// 一次（用户 2026-12-27 本机实测），问得更勤只是拿旧数。独立线程，
 /// UDP 超时不阻塞硬件轮询；暂停（锁屏/全隐藏）时不问，与天气一致。
 /// token 文件缺失时每 30 秒重试加载（文件补上后自动恢复）；
-/// 连续失败退避到 5 秒一问，避免离线时高频打局域网，恢复后回 1 秒。
+/// 连续失败退避到 5 秒一问，避免离线时高频打局域网，恢复后回 3 秒。
 fn plug_loop(control: &PollControl) {
     let mut client: Option<crate::plug::PlugClient> = None;
     let mut failures: u32 = 0;
@@ -552,7 +553,7 @@ fn plug_loop(control: &PollControl) {
         let interval = if failures >= 3 {
             Duration::from_secs(5)
         } else {
-            Duration::from_secs(1)
+            Duration::from_secs(3)
         };
         let wait = interval.saturating_sub(started.elapsed());
         if !wait.is_zero() {
